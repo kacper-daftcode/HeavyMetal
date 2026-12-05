@@ -1,5 +1,6 @@
 #include "hm/server_backend.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -23,7 +24,11 @@ RunResult run_single(
     hm::ContinuousBatchScheduler& sched,
     const std::vector<int32_t>& prompt_ids,
     uint32_t max_tokens,
-    bool mtp_enabled
+    bool mtp_enabled,
+    float temperature = 0.0f,
+    float top_p = 0.95f,
+    int32_t top_k = 20,
+    uint64_t seed = 42
 ) {
     RunResult r;
     const auto t0 = std::chrono::steady_clock::now();
@@ -32,7 +37,10 @@ RunResult run_single(
     hm::InferenceRequest req;
     req.priority = hm::RequestPriority::Interactive;
     req.prompt_ids = prompt_ids;
-    req.sampling_params.temperature = 0.0f; // greedy for bit-exact parity!
+    req.sampling_params.temperature = temperature;
+    req.sampling_params.top_p = top_p;
+    req.sampling_params.top_k = top_k;
+    req.sampling_params.seed = seed;
     req.sampling_params.max_tokens = max_tokens;
     req.sampling_params.stop_token_ids = {248046, 248044};
     req.mtp_enabled = mtp_enabled;
@@ -103,7 +111,8 @@ int main(int argc, char** argv) {
         scfg.prefill_chunk = 4096;
         scfg.interactive_prefill_chunk = 512;
         scfg.max_seq_len = 8192;
-        scfg.mtp_max_active_slots = 2; // Adaptive MTP3: K=3 for C<=2, unified batched decode for C=4..8!
+        scfg.mtp_max_active_slots = 8; // Adaptive batched MTP3 across C=1..8
+        scfg.mtp_adaptive_k = true;    // C<=2: K=3, C<=4: K=1, C>=5: K=0 (keeps M<=8 in fast gemv_m8!)
 
         hm::ContinuousBatchScheduler sched(&engine, engine.prefix_cache(), scfg);
 
@@ -170,9 +179,32 @@ int main(int argc, char** argv) {
         std::printf("  Sample output: %.160s...\n", engine.tokenizer().decode(r_mtp3.tokens).c_str());
 
         // --------------------------------------------------------------------
-        // [2] Real Continuous Batching C=4 & C=8 with MTP3 (K=3)
+        // [1b] Stochastic MTP3 (temperature=1.0, top_p=0.95, top_k=20)
         // --------------------------------------------------------------------
-        std::printf("\n[2] Real Continuous Batching (C=4 and C=8) with Unified MTP3 (K=3)\n");
+        std::printf("\n[1b] Stochastic MTP3 (temperature=1.0, top_p=0.95, top_k=20, C=1, %u tok)\n", gen_n);
+        auto r_stoch = run_single(engine, sched_nocache, p_ids, gen_n, /*mtp_enabled=*/true,
+                                  /*temperature=*/1.0f, /*top_p=*/0.95f, /*top_k=*/20, /*seed=*/42);
+        const double stoch_dec_ms = std::max(1.0, r_stoch.elapsed_ms - r_stoch.ttft_ms);
+        const size_t stoch_dec_toks = (r_stoch.tokens.size() > 1) ? (r_stoch.tokens.size() - 1) : 0;
+        const double stoch_tok_s = 1000.0 * double(stoch_dec_toks) / stoch_dec_ms;
+        const double stoch_accept_rate = r_stoch.mtp_drafted > 0
+            ? (100.0 * double(r_stoch.mtp_accepted) / double(r_stoch.mtp_drafted))
+            : 0.0;
+        std::printf("  Stochastic MTP3 : %6.1f tok/s (TTFT %.1f ms, decode %.1f ms, %zu tok) | accept=%llu/%llu (%.1f%%) | vs M=1=%.2fx\n",
+                    stoch_tok_s, r_stoch.ttft_ms, stoch_dec_ms, r_stoch.tokens.size(),
+                    static_cast<unsigned long long>(r_stoch.mtp_accepted),
+                    static_cast<unsigned long long>(r_stoch.mtp_drafted),
+                    stoch_accept_rate, stoch_tok_s / std::max(1e-6, m1_tok_s));
+        std::printf("  Sample output   : %.160s...\n", engine.tokenizer().decode(r_stoch.tokens).c_str());
+        if (r_stoch.tokens.empty() || (r_stoch.tokens.size() > 1 && r_stoch.mtp_drafted == 0)) {
+            std::fprintf(stderr, "FAILED: Stochastic MTP3 produced empty output or did not draft tokens!\n");
+            return 1;
+        }
+
+        // --------------------------------------------------------------------
+        // [2] Real Continuous Batching C=4 & C=8 with Adaptive MTP3
+        // --------------------------------------------------------------------
+        std::printf("\n[2] Real Continuous Batching (C=4 and C=8) with Adaptive MTP3\n");
         const std::vector<std::string> batch_prompts = {
             "Explain how Metal 4.1 NAX tensor cores accelerate matrix multiplication in two sentences.",
             "List five advantages of unified memory on Apple Silicon for MoE inference.",
@@ -226,12 +258,18 @@ int main(int argc, char** argv) {
                 : wall_ms;
             const uint64_t d_dr = mb1.total_mtp_drafted - mb0.total_mtp_drafted;
             const uint64_t d_ac = mb1.total_mtp_accepted - mb0.total_mtp_accepted;
-            std::printf("  C=%u concurrent | total=%u tok | decode=%.1f ms -> %6.1f tok/s agg (%5.1f tok/s/slot) | wall=%.1f ms | MTP accept=%.1f%%\n",
+            std::printf("  C=%u concurrent | total=%u tok | decode=%.1f ms -> %6.1f tok/s agg (%5.1f tok/s/slot) | wall=%.1f ms | MTP=%llu/%llu (%.1f%%)\n",
                         C, tot_tok, dec_ms,
                         1000.0 * double(tot_tok) / dec_ms,
                         1000.0 * double(tot_tok) / (dec_ms * double(C)),
                         wall_ms,
+                        static_cast<unsigned long long>(d_ac),
+                        static_cast<unsigned long long>(d_dr),
                         d_dr > 0 ? (100.0 * double(d_ac) / double(d_dr)) : 0.0);
+            if (C <= 4 && d_dr == 0) {
+                std::fprintf(stderr, "FAILED: C=%u batched MTP3 did not draft any tokens!\n", C);
+                return 1;
+            }
         }
 
         // --------------------------------------------------------------------
@@ -263,29 +301,48 @@ int main(int argc, char** argv) {
         // Reference Uncached Turn 2 (no prefix cache)
         auto r_t2_ref = run_single(engine, sched_nocache, t2_ids, 24, /*mtp_enabled=*/false);
 
-        size_t l1_l2_diffs = 0;
+        size_t l1_l2_diffs = (r_t2_l1.tokens.size() > r_t2_l2.tokens.size())
+            ? (r_t2_l1.tokens.size() - r_t2_l2.tokens.size())
+            : (r_t2_l2.tokens.size() - r_t2_l1.tokens.size());
         for (size_t i = 0; i < std::min(r_t2_l1.tokens.size(), r_t2_l2.tokens.size()); ++i) {
             if (r_t2_l1.tokens[i] != r_t2_l2.tokens[i]) ++l1_l2_diffs;
         }
+        size_t l1_ref_diffs = (r_t2_l1.tokens.size() > r_t2_ref.tokens.size())
+            ? (r_t2_l1.tokens.size() - r_t2_ref.tokens.size())
+            : (r_t2_ref.tokens.size() - r_t2_l1.tokens.size());
+        for (size_t i = 0; i < std::min(r_t2_l1.tokens.size(), r_t2_ref.tokens.size()); ++i) {
+            if (r_t2_l1.tokens[i] != r_t2_ref.tokens[i]) ++l1_ref_diffs;
+        }
+        const std::string ans_l1 = engine.tokenizer().decode(r_t2_l1.tokens);
         const std::string ans_l2 = engine.tokenizer().decode(r_t2_l2.tokens);
+        const std::string ans_ref = engine.tokenizer().decode(r_t2_ref.tokens);
 
         std::printf("  Turn 1 (cold, %zu tok) : TTFT=%6.1f ms | cached=%u | L2_pages=%llu L2_anchors=%llu (%.1f MiB)\n",
                     t1_ids.size(), r_t1.ttft_ms, r_t1.cached_tokens,
                     static_cast<unsigned long long>(ps1.l2_pages_indexed),
                     static_cast<unsigned long long>(ps1.l2_anchors_indexed),
                     double(ps1.l2_bytes_used) / (1024.0 * 1024.0));
-        std::printf("  Turn 2 (uncached ref)   : TTFT=%6.1f ms\n", r_t2_ref.ttft_ms);
-        std::printf("  Turn 2 (L1 RAM hit)     : TTFT=%6.1f ms | cached=%u/%zu tok | speedup=%.1fx\n",
-                    r_t2_l1.ttft_ms, r_t2_l1.cached_tokens, t2_ids.size(),
+        std::printf("  Turn 2 (uncached ref)   : TTFT=%6.1f ms | %zu tok\n",
+                    r_t2_ref.ttft_ms, r_t2_ref.tokens.size());
+        std::printf("  Turn 2 (L1 RAM hit)     : TTFT=%6.1f ms | cached=%u/%zu tok | L1<->ref diffs=%zu | speedup=%.1fx\n",
+                    r_t2_l1.ttft_ms, r_t2_l1.cached_tokens, t2_ids.size(), l1_ref_diffs,
                     r_t2_ref.ttft_ms / std::max(0.1, r_t2_l1.ttft_ms));
         std::printf("  Turn 2 (L2 NVMe cold)   : TTFT=%6.1f ms | cached=%u/%zu tok | L1<->L2 diffs=%zu | speedup=%.1fx\n",
                     r_t2_l2.ttft_ms, r_t2_l2.cached_tokens, t2_ids.size(), l1_l2_diffs,
                     r_t2_ref.ttft_ms / std::max(0.1, r_t2_l2.ttft_ms));
         std::printf("  Turn 2 answer: %s\n", ans_l2.c_str());
 
+        // Strict 0-diff L1<->L2 bit-exact parity + accuracy verification on both cached (L1/L2) and uncached (ref)
+        // Note: Turn 1 chunks at anchor_interval=512 while uncached ref uses prefill_chunk=4096 (honest TTFT speedup),
+        // which can legitimately differ by 1-ULP tie-breaks between GEMV vs NAX chunking paths.
         if (r_t2_l1.cached_tokens == 0 || r_t2_l2.cached_tokens == 0 ||
-            ans_l2.find("546") == std::string::npos) {
-            std::fprintf(stderr, "FAILED: Prefix Cache hit or semantic accuracy check failed!\n");
+            r_t2_l1.tokens.empty() || r_t2_ref.tokens.empty() ||
+            l1_l2_diffs != 0 ||
+            ans_l1.find("546") == std::string::npos ||
+            ans_ref.find("546") == std::string::npos) {
+            std::fprintf(stderr,
+                         "FAILED: Prefix Cache parity/accuracy check failed (l1_cached=%u, l2_cached=%u, l1_l2_diffs=%zu, l1_ref_diffs=%zu)!\n",
+                         r_t2_l1.cached_tokens, r_t2_l2.cached_tokens, l1_l2_diffs, l1_ref_diffs);
             return 1;
         }
 

@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "hm/kernels.hpp"
 #include "hm/loader.hpp"
 #include "hm/metal_context.hpp"
 #include "hm/quant_spec.hpp"
@@ -266,6 +267,68 @@ static void test_engine2_dense(const hm::MetalContext& ctx) {
             CHECK_COS("hm_nax_i8_dynamic (M=130, 122-TOPS)", ref, got, 0.9997);
         }
     }
+
+    // Verify bit-exact parity of hm_dequant_affine8_g64_fast vs hm_dequant_affine8_g64 (0 bit diffs!)
+    {
+        auto check_deq_fast = [&](uint32_t n_rows, uint32_t k_cols, uint32_t ng_override, const char* label) {
+            std::vector<hm::bf16_t> w_src(size_t(n_rows) * k_cols);
+            for (auto& v : w_src) v = hm::float_to_bf16_rne(nd(rng));
+            std::vector<uint8_t> wq(size_t(n_rows) * k_cols);
+            std::vector<hm::AffineScaleBias> wsb(size_t(n_rows) * (k_cols / 64u));
+            hm::quantize_rows_affine8(w_src.data(), n_rows, k_cols, wq.data(), wsb.data());
+
+            const uint32_t ng = (ng_override > 0u) ? ng_override : uint32_t(wsb.size());
+            id<MTLBuffer> bQ = make_buf(dev, wq.data(), wq.size());
+            id<MTLBuffer> bSB = make_buf(dev, wsb.data(), wsb.size() * sizeof(hm::AffineScaleBias));
+            id<MTLBuffer> bRef = make_buf(dev, nullptr, size_t(ng) * 64u * 2u);
+            id<MTLBuffer> bFast = make_buf(dev, nullptr, size_t(ng) * 64u * 2u);
+            std::memset([bRef contents], 0xAA, size_t(ng) * 64u * 2u);
+            std::memset([bFast contents], 0x55, size_t(ng) * 64u * 2u);
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_dequant_affine8_g64")];
+            [enc setBuffer:bQ offset:0 atIndex:0];
+            [enc setBuffer:bSB offset:0 atIndex:1];
+            [enc setBuffer:bRef offset:0 atIndex:2];
+            [enc setBytes:&ng length:sizeof(ng) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(((NSUInteger(ng) + 255u) / 256u) * 256u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_dequant_affine8_g64_fast")];
+            [enc setBuffer:bQ offset:0 atIndex:0];
+            [enc setBuffer:bSB offset:0 atIndex:1];
+            [enc setBuffer:bFast offset:0 atIndex:2];
+            [enc setBytes:&ng length:sizeof(ng) atIndex:3];
+            [enc dispatchThreads:MTLSizeMake(((NSUInteger(ng) * 4u + 255u) / 256u) * 256u, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                std::fprintf(stderr, "Command buffer failed for %s\n", label);
+                std::exit(1);
+            }
+
+            const auto* p_ref = static_cast<const uint16_t*>([bRef contents]);
+            const auto* p_fast = static_cast<const uint16_t*>([bFast contents]);
+            const size_t n_elems = size_t(ng) * 64u;
+            size_t bit_diffs = 0;
+            for (size_t i = 0; i < n_elems; ++i) {
+                if (p_ref[i] != p_fast[i]) ++bit_diffs;
+            }
+            std::printf("  %-44s bit_diffs=%zu / %zu\n", label, bit_diffs, n_elems);
+            if (bit_diffs != 0) {
+                std::fprintf(stderr, "FAILED %s: expected 0 bit diffs, got %zu\n", label, bit_diffs);
+                std::exit(1);
+            }
+        };
+
+        check_deq_fast(512, 512, 0, "hm_dequant_affine8_g64_fast (ng=4096)");
+        check_deq_fast(257, 256, 1027, "hm_dequant_affine8_g64_fast (ng=1027 tail)");
+    }
 }
 
 // ============================================================================
@@ -478,16 +541,18 @@ static void test_engine1_moe(const hm::MetalContext& ctx, bool is_6b, uint32_t M
         [enc dispatchThreadgroupsWithIndirectBuffer:bIndirect indirectBufferOffset:9 * 4
                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
-    // Stage 5: Deterministic gather + shared_gate * shared_out
+    // Stage 5: Vectorized uint4 deterministic gather + shared_gate * shared_out
     {
         MoeGatherArgs ga{M, H, TOPK, 1u};
+        const uint32_t g_vecs = (H + 7u) >> 3u;
+        const uint32_t g_tg = std::min<uint32_t>(64u, std::max<uint32_t>(1u, g_vecs));
         [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_moe_gather_add_shared")];
         [enc setBuffer:bSlotOut offset:0 atIndex:0];
         [enc setBuffer:bShOut offset:0 atIndex:1];
         [enc setBuffer:bSgOut offset:0 atIndex:2];
         [enc setBuffer:bY offset:0 atIndex:3];
         [enc setBytes:&ga length:sizeof(ga) atIndex:4];
-        [enc dispatchThreads:MTLSizeMake(H, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc dispatchThreads:MTLSizeMake(g_vecs, M, 1) threadsPerThreadgroup:MTLSizeMake(g_tg, 1, 1)];
     }
 
     [enc endEncoding];
@@ -808,6 +873,635 @@ static void test_engine3_hc_and_gdn(const hm::MetalContext& ctx) {
 }
 
 // ============================================================================
+// Test 3C: Engine 3 — Fused Hyper-Connection Projections (M=1,4,16,64; inject=true/false)
+// ============================================================================
+static void test_engine3_hc_fused(const hm::MetalContext& ctx) {
+    std::printf("[M1 Test 3C] Engine 3 — Fused 4-Stream HC (down_inject_fused + up_mix_fused)\n");
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
+    id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)ctx.mtl_queue_raw();
+    hm::KernelDispatcher kd(ctx);
+
+    constexpr uint32_t H = 2048, HC = 4, LR = 256, H_ALL = H * HC;
+    std::mt19937 rng(505);
+    std::normal_distribution<float> nd(0.0f, 0.2f);
+
+    // Pre-generate shared weight matrices at exact Qwen4 dimensions
+    std::vector<hm::bf16_t> w_di_full((LR + HC) * H_ALL);
+    std::vector<hm::bf16_t> w_up(H_ALL * LR);
+    for (auto& v : w_di_full) v = hm::float_to_bf16_rne(nd(rng) * 0.05f);
+    for (auto& v : w_up) v = hm::float_to_bf16_rne(nd(rng) * 0.1f);
+
+    std::vector<float> w_di_f(w_di_full.size()), w_up_f(w_up.size());
+    for (size_t i = 0; i < w_di_full.size(); ++i) w_di_f[i] = hm::bf16_to_float(w_di_full[i]);
+    for (size_t i = 0; i < w_up.size(); ++i) w_up_f[i] = hm::bf16_to_float(w_up[i]);
+
+    id<MTLBuffer> bWdi = make_buf(dev, w_di_full.data(), w_di_full.size() * 2);
+    id<MTLBuffer> bWup = make_buf(dev, w_up.data(), w_up.size() * 2);
+
+    hm::HmqTensorEntry e_up;
+    e_up.name = "test.hc_up";
+    e_up.dtype = hm::DType::BF16;
+    e_up.shape = {int64_t(H_ALL), int64_t(LR)};
+    hm::LoadedTensor lt_up;
+    lt_up.entry = &e_up;
+    lt_up.mtl_buffer_raw = (__bridge void*)bWup;
+    lt_up.data_offset = 0;
+
+    const uint32_t test_ms[] = {1u, 4u, 16u, 64u};
+    for (uint32_t M : test_ms) {
+        std::vector<hm::bf16_t> h_norm(size_t(M) * H_ALL);
+        std::vector<float> h_norm_f(size_t(M) * H_ALL);
+        for (size_t i = 0; i < h_norm.size(); ++i) {
+            h_norm[i] = hm::float_to_bf16_rne(nd(rng));
+            h_norm_f[i] = hm::bf16_to_float(h_norm[i]);
+        }
+        id<MTLBuffer> bHnorm = make_buf(dev, h_norm.data(), h_norm.size() * 2);
+
+        for (bool has_inject : {true, false}) {
+            const uint32_t N_di = LR + (has_inject ? HC : 0u);
+            hm::HmqTensorEntry e_di;
+            e_di.name = "test.hc_di";
+            e_di.dtype = hm::DType::BF16;
+            e_di.shape = {int64_t(N_di), int64_t(H_ALL)};
+            hm::LoadedTensor lt_di;
+            lt_di.entry = &e_di;
+            lt_di.mtl_buffer_raw = (__bridge void*)bWdi;
+            lt_di.data_offset = 0;
+
+            // Exact CPU reference
+            std::vector<float> down_act_ref(size_t(M) * LR);
+            std::vector<float> inj_ref(size_t(M) * HC, 0.0f);
+            std::vector<float> mixed_ref(size_t(M) * H, 0.0f);
+            const float inv_hc = 1.0f / float(HC);
+
+            for (uint32_t m = 0; m < M; ++m) {
+                const float* hn_m = h_norm_f.data() + size_t(m) * H_ALL;
+                for (uint32_t r = 0; r < LR; ++r) {
+                    const float* w_r = w_di_f.data() + size_t(r) * H_ALL;
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < H_ALL; ++k) acc += hn_m[k] * w_r[k];
+                    down_act_ref[size_t(m) * LR + r] =
+                        hm::bf16_to_float(hm::float_to_bf16_rne(cpu_silu(acc * inv_hc)));
+                }
+                if (has_inject) {
+                    for (uint32_t s = 0; s < HC; ++s) {
+                        const float* w_r = w_di_f.data() + size_t(LR + s) * H_ALL;
+                        float acc = 0.0f;
+                        for (uint32_t k = 0; k < H_ALL; ++k) acc += hn_m[k] * w_r[k];
+                        inj_ref[size_t(m) * HC + s] = 2.0f * cpu_sigmoid(acc * inv_hc);
+                    }
+                }
+                const float* da_m = down_act_ref.data() + size_t(m) * LR;
+                for (uint32_t d = 0; d < H; ++d) {
+                    float mix = 0.0f;
+                    for (uint32_t s = 0; s < HC; ++s) {
+                        const float* wu_r = w_up_f.data() + size_t(s * H + d) * LR;
+                        float logit = 0.0f;
+                        for (uint32_t k = 0; k < LR; ++k) logit += da_m[k] * wu_r[k];
+                        mix += cpu_sigmoid(logit) * hn_m[s * H + d];
+                    }
+                    mixed_ref[size_t(m) * H + d] =
+                        hm::bf16_to_float(hm::float_to_bf16_rne(mix * inv_hc));
+                }
+            }
+
+            id<MTLBuffer> bDownAct = make_buf(dev, nullptr, size_t(M) * LR * 2);
+            id<MTLBuffer> bInjW = has_inject ? make_buf(dev, nullptr, size_t(M) * HC * 4) : nil;
+            id<MTLBuffer> bMixed = make_buf(dev, nullptr, size_t(M) * H * 2);
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            kd.encode_hc_down_inject_fused(
+                (__bridge void*)enc,
+                (__bridge void*)bHnorm, 0,
+                lt_di,
+                (__bridge void*)bDownAct, 0,
+                has_inject ? (__bridge void*)bInjW : nullptr, 0,
+                M, has_inject, H, HC, LR
+            );
+            kd.encode_hc_up_mix_fused(
+                (__bridge void*)enc,
+                (__bridge void*)bDownAct, 0,
+                lt_up,
+                (__bridge void*)bHnorm, 0,
+                (__bridge void*)bMixed, 0,
+                M, H, HC, LR
+            );
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                std::fprintf(stderr, "Fused HC command buffer failed (M=%u, inj=%d)\n", M, int(has_inject));
+                std::exit(1);
+            }
+
+            std::vector<float> da_got(size_t(M) * LR), mixed_got(size_t(M) * H);
+            const auto* dap = static_cast<const hm::bf16_t*>([bDownAct contents]);
+            const auto* mp = static_cast<const hm::bf16_t*>([bMixed contents]);
+            for (size_t i = 0; i < da_got.size(); ++i) da_got[i] = hm::bf16_to_float(dap[i]);
+            for (size_t i = 0; i < mixed_got.size(); ++i) mixed_got[i] = hm::bf16_to_float(mp[i]);
+
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "HC down_act fused (M=%u, inj=%d)", M, int(has_inject));
+            CHECK_COS(lbl, down_act_ref, da_got, 0.99999);
+            if (has_inject) {
+                std::vector<float> inj_got(size_t(M) * HC);
+                std::memcpy(inj_got.data(), [bInjW contents], inj_got.size() * 4);
+                std::snprintf(lbl, sizeof(lbl), "HC inject_w fused (M=%u, inj=1)", M);
+                CHECK_COS(lbl, inj_ref, inj_got, 0.99999);
+            }
+            std::snprintf(lbl, sizeof(lbl), "HC up_mix fused (M=%u, inj=%d)", M, int(has_inject));
+            CHECK_COS(lbl, mixed_ref, mixed_got, 0.99999);
+        }
+    }
+}
+
+// ============================================================================
+// Test 3D: Engine 3 — Chunked WY-Transform GDN Prefill vs Sequential (M=32,64,130,512)
+// ============================================================================
+static void test_engine3_gdn_wy_prefill(const hm::MetalContext& ctx) {
+    std::printf("[M1 Test 3D] Engine 3 — Chunked WY-Transform GDN Prefill vs Sequential\n");
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
+    id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)ctx.mtl_queue_raw();
+    hm::KernelDispatcher kd(ctx);
+
+    constexpr uint32_t CONV_DIM = 8192, Z_DIM = 4096, QKVZ_DIM = 12288;
+    constexpr uint32_t NK = 16, NV = 32, HD = 128;
+    std::mt19937 rng(606);
+    std::normal_distribution<float> nd(0.0f, 0.2f);
+
+    const uint32_t test_ms[] = {32u, 64u, 130u, 512u};
+    for (uint32_t M : test_ms) {
+        std::vector<hm::bf16_t> qkv_conv(size_t(M) * CONV_DIM), ab(size_t(M) * 64u);
+        std::vector<hm::bf16_t> A_log(NV), dt_bias(NV);
+        std::vector<float> S_init(size_t(NV) * HD * HD);
+
+        for (auto& v : qkv_conv) v = hm::float_to_bf16_rne(nd(rng));
+        for (auto& v : ab) v = hm::float_to_bf16_rne(nd(rng) * 1.5f);
+        for (uint32_t hv = 0; hv < NV; ++hv) {
+            // Span a realistic range of decay rates across heads
+            A_log[hv] = hm::float_to_bf16_rne(-2.5f + 0.1f * float(hv) + nd(rng) * 0.2f);
+            dt_bias[hv] = hm::float_to_bf16_rne(0.2f + nd(rng));
+        }
+        for (auto& v : S_init) v = nd(rng) * 0.1f;
+
+        id<MTLBuffer> bQkv = make_buf(dev, qkv_conv.data(), qkv_conv.size() * 2);
+        id<MTLBuffer> bAB = make_buf(dev, ab.data(), ab.size() * 2);
+        id<MTLBuffer> bAlog = make_buf(dev, A_log.data(), A_log.size() * 2);
+        id<MTLBuffer> bDtb = make_buf(dev, dt_bias.data(), dt_bias.size() * 2);
+        id<MTLBuffer> bS_seq = make_buf(dev, S_init.data(), S_init.size() * 4);
+        id<MTLBuffer> bS_wy = make_buf(dev, S_init.data(), S_init.size() * 4);
+        id<MTLBuffer> bCore_seq = make_buf(dev, nullptr, size_t(M) * Z_DIM * 2);
+        id<MTLBuffer> bCore_wy = make_buf(dev, nullptr, size_t(M) * Z_DIM * 2);
+
+        hm::HmqTensorEntry e_alog, e_dtb;
+        e_alog.name = "test.A_log"; e_alog.dtype = hm::DType::BF16; e_alog.shape = {NV};
+        e_dtb.name = "test.dt_bias"; e_dtb.dtype = hm::DType::BF16; e_dtb.shape = {NV};
+        hm::LoadedTensor lt_alog{&e_alog, nullptr, nullptr, (__bridge void*)bAlog, 0, 0};
+        hm::LoadedTensor lt_dtb{&e_dtb, nullptr, nullptr, (__bridge void*)bDtb, 0, 0};
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        // 1) Sequential GPU reference (hm_gdn_delta_recurrent)
+        GdnStepArgs sa{M, NK, NV, HD, CONV_DIM, 64u, 1e-6f, 0u};
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_gdn_delta_recurrent")];
+        [enc setBuffer:bQkv offset:0 atIndex:0];
+        [enc setBuffer:bAB offset:0 atIndex:1];
+        [enc setBuffer:bAlog offset:0 atIndex:2];
+        [enc setBuffer:bDtb offset:0 atIndex:3];
+        [enc setBuffer:bS_seq offset:0 atIndex:4];
+        [enc setBuffer:bCore_seq offset:0 atIndex:5];
+        [enc setBytes:&sa length:sizeof(sa) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(4, NV, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        // 2) Chunked WY-Transform prefill (hm_gdn_delta_wy_prefill via KernelDispatcher)
+        kd.encode_gdn_delta_wy_prefill(
+            (__bridge void*)enc,
+            (__bridge void*)bQkv, 0,
+            (__bridge void*)bAB, 0,
+            lt_alog, lt_dtb,
+            (__bridge void*)bS_wy, 0,
+            (__bridge void*)bCore_wy, 0,
+            M, 1e-6f, NK, NV, HD, CONV_DIM, 64u
+        );
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            std::fprintf(stderr, "GDN WY prefill command buffer failed (M=%u)\n", M);
+            std::exit(1);
+        }
+
+        std::vector<float> core_seq(size_t(M) * Z_DIM), core_wy(size_t(M) * Z_DIM);
+        std::vector<float> S_seq(S_init.size()), S_wy(S_init.size());
+        const auto* p_seq = static_cast<const hm::bf16_t*>([bCore_seq contents]);
+        const auto* p_wy = static_cast<const hm::bf16_t*>([bCore_wy contents]);
+        for (size_t i = 0; i < core_seq.size(); ++i) {
+            core_seq[i] = hm::bf16_to_float(p_seq[i]);
+            core_wy[i] = hm::bf16_to_float(p_wy[i]);
+        }
+        std::memcpy(S_seq.data(), [bS_seq contents], S_seq.size() * 4);
+        std::memcpy(S_wy.data(), [bS_wy contents], S_wy.size() * 4);
+
+        char lbl[96];
+        std::snprintf(lbl, sizeof(lbl), "GDN WY vs seq core_out (M=%u)", M);
+        CHECK_COS(lbl, core_seq, core_wy, 0.99999);
+        std::snprintf(lbl, sizeof(lbl), "GDN WY vs seq final S (M=%u)", M);
+        CHECK_COS(lbl, S_seq, S_wy, 0.99999);
+
+        // Also cross-check against exact CPU FP32 recurrence for M = 32 and M = 130 (tail chunk)
+        if (M == 32u || M == 130u) {
+            std::vector<float> S_cpu = S_init;
+            std::vector<float> core_cpu(size_t(M) * Z_DIM);
+            for (uint32_t hv = 0; hv < NV; ++hv) {
+                const uint32_t hk = hv / 2u;
+                const float neg_exp_A = -std::exp(hm::bf16_to_float(A_log[hv]));
+                const float dtb = hm::bf16_to_float(dt_bias[hv]);
+                float* sh = S_cpu.data() + size_t(hv) * HD * HD;
+                for (uint32_t t = 0; t < M; ++t) {
+                    float qv[HD], kv[HD], vv[HD];
+                    float qsq = 0.0f, ksq = 0.0f;
+                    for (uint32_t i = 0; i < HD; ++i) {
+                        qv[i] = hm::bf16_to_float(qkv_conv[size_t(t) * CONV_DIM + hk * HD + i]);
+                        kv[i] = hm::bf16_to_float(qkv_conv[size_t(t) * CONV_DIM + NK * HD + hk * HD + i]);
+                        vv[i] = hm::bf16_to_float(qkv_conv[size_t(t) * CONV_DIM + 2u * NK * HD + hv * HD + i]);
+                        qsq += qv[i] * qv[i];
+                        ksq += kv[i] * kv[i];
+                    }
+                    const float qinv = 1.0f / std::sqrt(qsq + 1e-6f) / std::sqrt(float(HD));
+                    const float kinv = 1.0f / std::sqrt(ksq + 1e-6f);
+                    for (uint32_t i = 0; i < HD; ++i) { qv[i] *= qinv; kv[i] *= kinv; }
+                    const float g = neg_exp_A * cpu_softplus(hm::bf16_to_float(ab[size_t(t) * 64u + hv]) + dtb);
+                    const float decay = std::exp(g);
+                    const float beta = cpu_sigmoid(hm::bf16_to_float(ab[size_t(t) * 64u + NV + hv]));
+
+                    float kv_mem[HD]{};
+                    for (uint32_t k = 0; k < HD; ++k) {
+                        for (uint32_t v = 0; v < HD; ++v) {
+                            sh[k * HD + v] *= decay;
+                            kv_mem[v] += sh[k * HD + v] * kv[k];
+                        }
+                    }
+                    float delta[HD];
+                    for (uint32_t v = 0; v < HD; ++v) delta[v] = (vv[v] - kv_mem[v]) * beta;
+
+                    float core[HD]{};
+                    for (uint32_t k = 0; k < HD; ++k) {
+                        for (uint32_t v = 0; v < HD; ++v) {
+                            sh[k * HD + v] += kv[k] * delta[v];
+                            core[v] += sh[k * HD + v] * qv[k];
+                        }
+                    }
+                    for (uint32_t v = 0; v < HD; ++v) {
+                        core_cpu[size_t(t) * Z_DIM + hv * HD + v] =
+                            hm::bf16_to_float(hm::float_to_bf16_rne(core[v]));
+                    }
+                }
+            }
+            std::snprintf(lbl, sizeof(lbl), "GDN WY vs CPU ref core_out (M=%u)", M);
+            CHECK_COS(lbl, core_cpu, core_wy, 0.99999);
+            std::snprintf(lbl, sizeof(lbl), "GDN WY vs CPU ref final S (M=%u)", M);
+            CHECK_COS(lbl, S_cpu, S_wy, 0.99999);
+        }
+    }
+
+    // End-to-end encode_gdn_core auto-dispatch check at M = 64 (conv1d + WY + RMSNormGated)
+    {
+        const uint32_t M = 64u;
+        std::vector<hm::bf16_t> qkvz(size_t(M) * QKVZ_DIM), conv_w(CONV_DIM * 4u), conv_st(CONV_DIM * 3u);
+        std::vector<hm::bf16_t> ab(size_t(M) * 64u), A_log(NV), dt_bias(NV), norm_w(HD);
+        std::vector<float> S_init(size_t(NV) * HD * HD);
+        for (auto& v : qkvz) v = hm::float_to_bf16_rne(nd(rng));
+        for (auto& v : conv_w) v = hm::float_to_bf16_rne(nd(rng));
+        for (auto& v : conv_st) v = hm::float_to_bf16_rne(nd(rng));
+        for (auto& v : ab) v = hm::float_to_bf16_rne(nd(rng));
+        for (auto& v : A_log) v = hm::float_to_bf16_rne(-1.0f + nd(rng));
+        for (auto& v : dt_bias) v = hm::float_to_bf16_rne(0.5f + nd(rng));
+        for (auto& v : norm_w) v = hm::float_to_bf16_rne(1.0f + nd(rng) * 0.2f);
+        for (auto& v : S_init) v = nd(rng) * 0.1f;
+
+        id<MTLBuffer> bQkvz = make_buf(dev, qkvz.data(), qkvz.size() * 2);
+        id<MTLBuffer> bCw = make_buf(dev, conv_w.data(), conv_w.size() * 2);
+        id<MTLBuffer> bCst_seq = make_buf(dev, conv_st.data(), conv_st.size() * 2);
+        id<MTLBuffer> bCst_wy = make_buf(dev, conv_st.data(), conv_st.size() * 2);
+        id<MTLBuffer> bQkvC_seq = make_buf(dev, nullptr, size_t(M) * CONV_DIM * 2);
+        id<MTLBuffer> bQkvC_wy = make_buf(dev, nullptr, size_t(M) * CONV_DIM * 2);
+        id<MTLBuffer> bAB = make_buf(dev, ab.data(), ab.size() * 2);
+        id<MTLBuffer> bAlog = make_buf(dev, A_log.data(), A_log.size() * 2);
+        id<MTLBuffer> bDtb = make_buf(dev, dt_bias.data(), dt_bias.size() * 2);
+        id<MTLBuffer> bS_seq = make_buf(dev, S_init.data(), S_init.size() * 4);
+        id<MTLBuffer> bS_wy = make_buf(dev, S_init.data(), S_init.size() * 4);
+        id<MTLBuffer> bCore_seq = make_buf(dev, nullptr, size_t(M) * Z_DIM * 2);
+        id<MTLBuffer> bCore_wy = make_buf(dev, nullptr, size_t(M) * Z_DIM * 2);
+        id<MTLBuffer> bNw = make_buf(dev, norm_w.data(), norm_w.size() * 2);
+        id<MTLBuffer> bOut_seq = make_buf(dev, nullptr, size_t(M) * Z_DIM * 2);
+        id<MTLBuffer> bOut_wy = make_buf(dev, nullptr, size_t(M) * Z_DIM * 2);
+
+        hm::HmqTensorEntry e_cw, e_alog, e_dtb, e_nw;
+        e_cw.dtype = hm::DType::BF16; e_alog.dtype = hm::DType::BF16;
+        e_dtb.dtype = hm::DType::BF16; e_nw.dtype = hm::DType::BF16;
+        hm::LoadedTensor lt_cw{&e_cw, nullptr, nullptr, (__bridge void*)bCw, 0, 0};
+        hm::LoadedTensor lt_alog{&e_alog, nullptr, nullptr, (__bridge void*)bAlog, 0, 0};
+        hm::LoadedTensor lt_dtb{&e_dtb, nullptr, nullptr, (__bridge void*)bDtb, 0, 0};
+        hm::LoadedTensor lt_nw{&e_nw, nullptr, nullptr, (__bridge void*)bNw, 0, 0};
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        // Reference sequential path
+        GdnConvArgs ca{M, CONV_DIM, QKVZ_DIM, 4u};
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_gdn_conv1d_silu")];
+        [enc setBuffer:bQkvz offset:0 atIndex:0];
+        [enc setBuffer:bCw offset:0 atIndex:1];
+        [enc setBuffer:bCst_seq offset:0 atIndex:2];
+        [enc setBuffer:bQkvC_seq offset:0 atIndex:3];
+        [enc setBytes:&ca length:sizeof(ca) atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(CONV_DIM, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        GdnStepArgs sa{M, NK, NV, HD, CONV_DIM, 64u, 1e-6f, 0u};
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_gdn_delta_recurrent")];
+        [enc setBuffer:bQkvC_seq offset:0 atIndex:0];
+        [enc setBuffer:bAB offset:0 atIndex:1];
+        [enc setBuffer:bAlog offset:0 atIndex:2];
+        [enc setBuffer:bDtb offset:0 atIndex:3];
+        [enc setBuffer:bS_seq offset:0 atIndex:4];
+        [enc setBuffer:bCore_seq offset:0 atIndex:5];
+        [enc setBytes:&sa length:sizeof(sa) atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(4, NV, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        GdnNormGateArgs nga{M, NV, HD, QKVZ_DIM, CONV_DIM, 1e-6f, 0u, 0u};
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_gdn_rmsnorm_gated")];
+        [enc setBuffer:bCore_seq offset:0 atIndex:0];
+        [enc setBuffer:bQkvz offset:0 atIndex:1];
+        [enc setBuffer:bNw offset:0 atIndex:2];
+        [enc setBuffer:bOut_seq offset:0 atIndex:3];
+        [enc setBytes:&nga length:sizeof(nga) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(NV, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+        // Dispatcher auto-WY path (M = 64 >= 32)
+        kd.encode_gdn_core(
+            (__bridge void*)enc,
+            (__bridge void*)bQkvz, 0,
+            (__bridge void*)bAB, 0,
+            lt_cw, lt_alog, lt_dtb, lt_nw,
+            (__bridge void*)bCst_wy, 0,
+            (__bridge void*)bS_wy, 0,
+            (__bridge void*)bQkvC_wy, 0,
+            (__bridge void*)bCore_wy, 0,
+            (__bridge void*)bOut_wy, 0,
+            M, 1e-6f
+        );
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            std::fprintf(stderr, "encode_gdn_core M=64 command buffer failed!\n");
+            std::exit(1);
+        }
+
+        std::vector<float> y_seq(size_t(M) * Z_DIM), y_wy(size_t(M) * Z_DIM);
+        std::vector<float> S_seq(S_init.size()), S_wy(S_init.size());
+        const auto* ys = static_cast<const hm::bf16_t*>([bOut_seq contents]);
+        const auto* yw = static_cast<const hm::bf16_t*>([bOut_wy contents]);
+        for (size_t i = 0; i < y_seq.size(); ++i) {
+            y_seq[i] = hm::bf16_to_float(ys[i]);
+            y_wy[i] = hm::bf16_to_float(yw[i]);
+        }
+        std::memcpy(S_seq.data(), [bS_seq contents], S_seq.size() * 4);
+        std::memcpy(S_wy.data(), [bS_wy contents], S_wy.size() * 4);
+        CHECK_COS("encode_gdn_core auto-WY y_out (M=64)", y_seq, y_wy, 0.99999);
+        CHECK_COS("encode_gdn_core auto-WY final S (M=64)", S_seq, S_wy, 0.99999);
+    }
+
+    // Extreme Real-Qwen4 Stress Test (M = 64, 130, 512):
+    // Catches fast-decay G_cum cancellation (A_log up to +5.47, dt_bias up to +5.78, mixed extreme/mild g
+    // within a 32-token chunk), ultra-slow-decay correlated-key drift over 16 chunks (A_log down to -5.34,
+    // dt_bias down to -10.5), extreme q/k/v outlier channels up to +/-50.0, and decay=0/1 & beta=0/1 edges!
+    {
+        std::printf("[M1 Test 3D-Stress] Extreme Real-Qwen4 WY-GDN Precision Stress (4 Head Regimes)\n");
+        std::mt19937 srng(9001);
+        std::normal_distribution<float> snd(0.0f, 1.0f);
+
+        // Head-specific correlated key directions for Regime 1 (hk = 4..7)
+        std::vector<float> corr_dir(size_t(NK) * HD, 0.0f);
+        for (uint32_t hk = 0; hk < NK; ++hk) {
+            for (uint32_t d = 0; d < HD; ++d) {
+                corr_dir[size_t(hk) * HD + d] = snd(srng) * 0.5f + ((d % 19u == hk % 19u) ? 25.0f : 0.0f);
+            }
+        }
+
+        const uint32_t stress_ms[] = {64u, 130u, 512u};
+        for (uint32_t M : stress_ms) {
+            std::vector<hm::bf16_t> qkv_conv(size_t(M) * CONV_DIM), ab(size_t(M) * 64u);
+            std::vector<hm::bf16_t> A_log(NV), dt_bias(NV);
+            std::vector<float> S_init(size_t(NV) * HD * HD);
+
+            // Configure the 4 real-Qwen4 head regimes across hv = 0..31
+            for (uint32_t hv = 0; hv < NV; ++hv) {
+                float al = 0.0f, db = 0.0f;
+                if (hv < 8u) {
+                    // Regime 0: Extreme fast-decay Qwen4 heads (exp(A_log) up to ~237, dt_bias up to 5.7)
+                    al = std::min(5.47f, 2.0f + 0.5f * float(hv));
+                    db = 1.5f + 0.6f * float(hv);
+                } else if (hv < 16u) {
+                    // Regime 1: Ultra-slow decay + correlated keys (tests 16-chunk FP32 accumulation)
+                    al = -5.34f + 0.5f * float(hv - 8u);
+                    db = -10.5f + 1.2f * float(hv - 8u);
+                } else if (hv < 24u) {
+                    // Regime 2: Extreme outlier q/k/v channels up to +/-50.0 + large S_init
+                    al = -1.5f + 0.5f * float(hv - 16u);
+                    db = -1.0f + 0.5f * float(hv - 16u);
+                } else if (hv < 26u) {
+                    // Regime 3a: Saturated decay=0 / decay=1 alternation within chunks
+                    al = 4.0f;
+                    db = 5.0f;
+                } else if (hv == 26u) {
+                    // Regime 3b: beta ~= 0 (pure decay & inter-chunk S_init read)
+                    al = -3.0f;
+                    db = -2.0f;
+                } else if (hv == 27u) {
+                    // Regime 3c: beta == 1 (exact overwrite)
+                    al = 0.5f;
+                    db = 0.5f;
+                } else {
+                    // Regime 3d: Heavy-tailed Qwen4 mix (high A_log/dt_bias + +/-50 outliers)
+                    al = 3.0f + 0.6f * float(hv - 28u);
+                    db = 2.0f + 1.0f * float(hv - 28u);
+                }
+                A_log[hv] = hm::float_to_bf16_rne(al);
+                dt_bias[hv] = hm::float_to_bf16_rne(db);
+
+                const float s_scale = (hv >= 16u && hv < 24u) ? 2.5f : 0.4f;
+                for (uint32_t i = 0; i < HD * HD; ++i) {
+                    S_init[size_t(hv) * HD * HD + i] = snd(srng) * s_scale;
+                }
+            }
+
+            // Populate Q, K, V and (a, b) per token
+            for (uint32_t t = 0; t < M; ++t) {
+                const uint32_t pos = t & 31u;
+                for (uint32_t hk = 0; hk < NK; ++hk) {
+                    for (uint32_t d = 0; d < HD; ++d) {
+                        float qv = snd(srng) * 0.25f;
+                        float kv = snd(srng) * 0.25f;
+                        if (hk >= 4u && hk < 8u) {
+                            // Regime 1: strongly correlated keys across all 16 chunks
+                            kv = 0.85f * corr_dir[size_t(hk) * HD + d] + 0.15f * snd(srng);
+                            qv = 0.5f * corr_dir[size_t(hk) * HD + d] + 0.5f * snd(srng);
+                        } else if (hk >= 8u && hk < 12u) {
+                            // Regime 2: +/-50.0 outlier channels mixed with 0.05 baseline
+                            qv = ((d % 17u == (t + hk) % 17u) ? ((d & 1u) ? 50.0f : -50.0f) : snd(srng) * 0.05f);
+                            kv = ((d % 13u == (t + hk) % 13u) ? ((d & 1u) ? -50.0f : 50.0f) : snd(srng) * 0.05f);
+                        } else if (hk >= 14u) {
+                            // Regime 3d: heavy-tailed outliers up to +/-50.0
+                            if (d % 23u == (t % 23u)) { qv = 48.0f; kv = -48.0f; }
+                        }
+                        qkv_conv[size_t(t) * CONV_DIM + size_t(hk) * HD + d] = hm::float_to_bf16_rne(qv);
+                        qkv_conv[size_t(t) * CONV_DIM + size_t(NK + hk) * HD + d] = hm::float_to_bf16_rne(kv);
+                    }
+                }
+                for (uint32_t hv = 0; hv < NV; ++hv) {
+                    for (uint32_t d = 0; d < HD; ++d) {
+                        float vv = snd(srng) * 0.5f;
+                        if ((hv >= 16u && hv < 24u) || hv >= 28u) {
+                            if (d % 19u == ((t + hv) % 19u)) vv = (d & 1u) ? 50.0f : -50.0f;
+                        }
+                        qkv_conv[size_t(t) * CONV_DIM + size_t(2u * NK + hv) * HD + d] = hm::float_to_bf16_rne(vv);
+                    }
+
+                    const float db = hm::bf16_to_float(dt_bias[hv]);
+                    float a_val = snd(srng) * 1.5f;
+                    float b_val = snd(srng) * 1.5f;
+                    if (hv < 8u) {
+                        // Regime 0: extreme g (< -1000) in early chunk tokens, mild g in later tokens!
+                        a_val = (pos < 8u) ? (6.0f + std::fabs(snd(srng)) * 2.0f)
+                                           : (-(db + 4.5f) + snd(srng) * 1.5f);
+                        b_val = 0.5f + snd(srng) * 1.5f;
+                    } else if (hv < 16u) {
+                        // Regime 1: slow decay + high beta (~0.95..0.99)
+                        a_val = snd(srng) * 1.0f;
+                        b_val = 3.0f + snd(srng) * 1.0f;
+                    } else if (hv >= 24u && hv < 26u) {
+                        // Regime 3a: alternating exact decay=0 (g << -104) and exact decay=1 (g ~= 0)
+                        a_val = ((pos & 4u) == 0u) ? 10.0f : -25.0f;
+                    } else if (hv == 26u) {
+                        b_val = -20.0f; // beta ~= 0
+                    } else if (hv == 27u) {
+                        b_val = 20.0f;  // beta == 1
+                    } else if (hv >= 28u) {
+                        a_val = (pos % 7u == 0u) ? 8.0f : (-(db + 3.0f) + snd(srng) * 2.0f);
+                    }
+                    ab[size_t(t) * 64u + hv] = hm::float_to_bf16_rne(a_val);
+                    ab[size_t(t) * 64u + NV + hv] = hm::float_to_bf16_rne(b_val);
+                }
+            }
+
+            id<MTLBuffer> bQkv = make_buf(dev, qkv_conv.data(), qkv_conv.size() * 2);
+            id<MTLBuffer> bAB = make_buf(dev, ab.data(), ab.size() * 2);
+            id<MTLBuffer> bAlog = make_buf(dev, A_log.data(), A_log.size() * 2);
+            id<MTLBuffer> bDtb = make_buf(dev, dt_bias.data(), dt_bias.size() * 2);
+            id<MTLBuffer> bS_seq = make_buf(dev, S_init.data(), S_init.size() * 4);
+            id<MTLBuffer> bS_wy = make_buf(dev, S_init.data(), S_init.size() * 4);
+            id<MTLBuffer> bCore_seq = make_buf(dev, nullptr, size_t(M) * Z_DIM * 2);
+            id<MTLBuffer> bCore_wy = make_buf(dev, nullptr, size_t(M) * Z_DIM * 2);
+
+            hm::HmqTensorEntry e_alog, e_dtb;
+            e_alog.name = "stress.A_log"; e_alog.dtype = hm::DType::BF16; e_alog.shape = {NV};
+            e_dtb.name = "stress.dt_bias"; e_dtb.dtype = hm::DType::BF16; e_dtb.shape = {NV};
+            hm::LoadedTensor lt_alog{&e_alog, nullptr, nullptr, (__bridge void*)bAlog, 0, 0};
+            hm::LoadedTensor lt_dtb{&e_dtb, nullptr, nullptr, (__bridge void*)bDtb, 0, 0};
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            GdnStepArgs sa{M, NK, NV, HD, CONV_DIM, 64u, 1e-6f, 0u};
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_gdn_delta_recurrent")];
+            [enc setBuffer:bQkv offset:0 atIndex:0];
+            [enc setBuffer:bAB offset:0 atIndex:1];
+            [enc setBuffer:bAlog offset:0 atIndex:2];
+            [enc setBuffer:bDtb offset:0 atIndex:3];
+            [enc setBuffer:bS_seq offset:0 atIndex:4];
+            [enc setBuffer:bCore_seq offset:0 atIndex:5];
+            [enc setBytes:&sa length:sizeof(sa) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(4, NV, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            kd.encode_gdn_delta_wy_prefill(
+                (__bridge void*)enc,
+                (__bridge void*)bQkv, 0,
+                (__bridge void*)bAB, 0,
+                lt_alog, lt_dtb,
+                (__bridge void*)bS_wy, 0,
+                (__bridge void*)bCore_wy, 0,
+                M, 1e-6f, NK, NV, HD, CONV_DIM, 64u
+            );
+
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                std::fprintf(stderr, "GDN WY stress command buffer failed (M=%u)\n", M);
+                std::exit(1);
+            }
+
+            std::vector<float> core_seq(size_t(M) * Z_DIM), core_wy(size_t(M) * Z_DIM);
+            std::vector<float> S_seq(S_init.size()), S_wy(S_init.size());
+            const auto* p_seq = static_cast<const hm::bf16_t*>([bCore_seq contents]);
+            const auto* p_wy = static_cast<const hm::bf16_t*>([bCore_wy contents]);
+            for (size_t i = 0; i < core_seq.size(); ++i) {
+                core_seq[i] = hm::bf16_to_float(p_seq[i]);
+                core_wy[i] = hm::bf16_to_float(p_wy[i]);
+                if (!std::isfinite(core_wy[i])) {
+                    std::fprintf(stderr, "FAILED GDN WY stress (M=%u): non-finite core_wy[%zu]=%f\n", M, i, core_wy[i]);
+                    std::exit(1);
+                }
+            }
+            std::memcpy(S_seq.data(), [bS_seq contents], S_seq.size() * 4);
+            std::memcpy(S_wy.data(), [bS_wy contents], S_wy.size() * 4);
+            for (size_t i = 0; i < S_wy.size(); ++i) {
+                if (!std::isfinite(S_wy[i])) {
+                    std::fprintf(stderr, "FAILED GDN WY stress (M=%u): non-finite S_wy[%zu]=%f\n", M, i, S_wy[i]);
+                    std::exit(1);
+                }
+            }
+
+            char lbl[128];
+            std::snprintf(lbl, sizeof(lbl), "GDN WY Stress ALL core_out (M=%u)", M);
+            CHECK_COS(lbl, core_seq, core_wy, 0.99999);
+            std::snprintf(lbl, sizeof(lbl), "GDN WY Stress ALL final S (M=%u)", M);
+            CHECK_COS(lbl, S_seq, S_wy, 0.99999);
+
+            // Per-regime checks so extreme fast-decay or slow-decay heads cannot hide behind global cosine
+            const char* regime_names[4] = {"FastDecay", "SlowCorr", "Outlier50", "EdgeMix"};
+            for (uint32_t rg = 0; rg < 4u; ++rg) {
+                const uint32_t h0 = rg * 8u, h1 = h0 + 8u;
+                std::vector<float> r_cseq, r_cwy, r_sseq, r_swy;
+                r_cseq.reserve(size_t(M) * 8u * HD);
+                r_cwy.reserve(size_t(M) * 8u * HD);
+                for (uint32_t t = 0; t < M; ++t) {
+                    for (uint32_t hv = h0; hv < h1; ++hv) {
+                        const size_t off = size_t(t) * Z_DIM + size_t(hv) * HD;
+                        r_cseq.insert(r_cseq.end(), core_seq.begin() + off, core_seq.begin() + off + HD);
+                        r_cwy.insert(r_cwy.end(), core_wy.begin() + off, core_wy.begin() + off + HD);
+                    }
+                }
+                const size_t s_off0 = size_t(h0) * HD * HD;
+                const size_t s_off1 = size_t(h1) * HD * HD;
+                r_sseq.assign(S_seq.begin() + s_off0, S_seq.begin() + s_off1);
+                r_swy.assign(S_wy.begin() + s_off0, S_wy.begin() + s_off1);
+
+                std::snprintf(lbl, sizeof(lbl), "GDN WY Stress [%s] core (M=%u)", regime_names[rg], M);
+                CHECK_COS(lbl, r_cseq, r_cwy, 0.99999);
+                std::snprintf(lbl, sizeof(lbl), "GDN WY Stress [%s] S (M=%u)", regime_names[rg], M);
+                CHECK_COS(lbl, r_sseq, r_swy, 0.99999);
+            }
+        }
+    }
+}
+
+// ============================================================================
 // Real-Model Apple M5 Max Cold-DRAM Benchmarks on Qwen4-35B-A3B-HeavyMetal-6b8b!
 // ============================================================================
 static void run_m5max_benchmarks(const hm::MetalContext& ctx, const std::string& model_dir) {
@@ -1122,13 +1816,15 @@ static void run_m5max_benchmarks(const hm::MetalContext& ctx, const std::string&
                                           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 }
 
+                const uint32_t g_vecs = (H + 7u) >> 3u;
+                const uint32_t g_tg = std::min<uint32_t>(64u, std::max<uint32_t>(1u, g_vecs));
                 [enc setComputePipelineState:pGather];
                 [enc setBuffer:bSlotOut offset:0 atIndex:0];
                 [enc setBuffer:bShOut offset:0 atIndex:1];
                 [enc setBuffer:bSgOut offset:0 atIndex:2];
                 [enc setBuffer:bY offset:0 atIndex:3];
                 [enc setBytes:&ga length:sizeof(ga) atIndex:4];
-                [enc dispatchThreads:MTLSizeMake(H, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc dispatchThreads:MTLSizeMake(g_vecs, M, 1) threadsPerThreadgroup:MTLSizeMake(g_tg, 1, 1)];
             }
             [enc endEncoding];
             [cb commit];
@@ -1157,17 +1853,22 @@ static void run_m5max_benchmarks(const hm::MetalContext& ctx, const std::string&
     bench_moe(16, 8, 4);
     bench_moe(32, 8, 4);
 
-    // 3. Engine 3 Real-Model 30-Layer GDN (conv1d + delta_recurrent + rmsnorm_gated) at M=1 and M=4
-    auto bench_gdn = [&](uint32_t M, int iters) {
+    // 3. Engine 3 Real-Model 30-Layer GDN (conv1d + delta + rmsnorm_gated) at M=1, M=4, and M=512 (seq vs WY)
+    auto bench_gdn = [&](uint32_t M, bool use_wy, int iters) -> double {
         const uint32_t CONV_DIM = 8192, QKVZ_DIM = 12288, Z_DIM = 4096, NV = 32, NK = 16, HD = 128;
         id<MTLBuffer> bQkvz = make_buf(dev, nullptr, size_t(M) * QKVZ_DIM * 2);
         id<MTLBuffer> bQkvC = make_buf(dev, nullptr, size_t(M) * CONV_DIM * 2);
         id<MTLBuffer> bAB = make_buf(dev, nullptr, size_t(M) * 64 * 2);
         id<MTLBuffer> bCore = make_buf(dev, nullptr, size_t(M) * Z_DIM * 2);
         id<MTLBuffer> bOut = make_buf(dev, nullptr, size_t(M) * Z_DIM * 2);
+        // Fill with valid non-zero BF16 (~0.008) so math paths execute realistic non-denormal ops
+        std::memset([bQkvz contents], 0x3C, size_t(M) * QKVZ_DIM * 2);
+        std::memset([bAB contents], 0x3C, size_t(M) * 64 * 2);
         // 30 distinct layer states (60 MiB FP32 + 1.4 MiB conv states) so every layer hits cold DRAM!
         id<MTLBuffer> bS30 = make_buf(dev, nullptr, 30ull * NV * HD * HD * 4);
         id<MTLBuffer> bCst30 = make_buf(dev, nullptr, 30ull * CONV_DIM * 3 * 2);
+        std::memset([bS30 contents], 0, 30ull * NV * HD * HD * 4);
+        std::memset([bCst30 contents], 0, 30ull * CONV_DIM * 3 * 2);
 
         struct GdnW { hm::LoadedTensor cw, alog, dtb, nw; };
         std::vector<GdnW> gw;
@@ -1183,7 +1884,8 @@ static void run_m5max_benchmarks(const hm::MetalContext& ctx, const std::string&
         }
 
         id<MTLComputePipelineState> pConv = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_gdn_conv1d_silu");
-        id<MTLComputePipelineState> pDelta = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_gdn_delta_recurrent");
+        id<MTLComputePipelineState> pDelta = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw(
+            use_wy ? "hm_gdn_delta_wy_prefill" : "hm_gdn_delta_recurrent");
         id<MTLComputePipelineState> pNorm = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_gdn_rmsnorm_gated");
 
         GdnConvArgs ca{M, CONV_DIM, QKVZ_DIM, 4u};
@@ -1233,12 +1935,18 @@ static void run_m5max_benchmarks(const hm::MetalContext& ctx, const std::string&
         double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
         // 30 layers * 2 MiB state * 2 (R+W) = 120 MiB
         double gbps = (30.0 * 2.0 * 2.0 * 1024.0 * 1024.0 / 1e9) / (ms / 1e3);
-        std::printf("  [Engine 3] 30L GDN (conv+delta+norm) M=%-3u          : %6.2f ms | %5.1f GB/s state R+W\n",
-                    M, ms, gbps);
+        const char* mode = use_wy ? "WY-NAX" : "seq   ";
+        std::printf("  [Engine 3] 30L GDN (conv+delta+norm) %-6s M=%-3u   : %6.2f ms | %5.1f GB/s state R+W\n",
+                    mode, M, ms, gbps);
+        return ms;
     };
 
-    bench_gdn(1, 10);
-    bench_gdn(4, 10);
+    bench_gdn(1, false, 10);
+    bench_gdn(4, false, 10);
+    const double gdn_seq_512_ms = bench_gdn(512, false, 3);
+    const double gdn_wy_512_ms = bench_gdn(512, true, 5);
+    std::printf("  [Engine 3] 30L GDN M=512 prefill WY speedup         : %.2fx (%.2f ms -> %.2f ms)\n",
+                gdn_seq_512_ms / std::max(gdn_wy_512_ms, 1e-6), gdn_seq_512_ms, gdn_wy_512_ms);
 }
 
 int main(int argc, char** argv) {
@@ -1262,6 +1970,8 @@ int main(int argc, char** argv) {
         test_engine1_moe(ctx, false, 48, 8);
 
         test_engine3_hc_and_gdn(ctx);
+        test_engine3_hc_fused(ctx);
+        test_engine3_gdn_wy_prefill(ctx);
         std::printf("[test_m1_kernels] ALL ACCURACY TESTS PASSED!\n");
 
         if (do_bench) {

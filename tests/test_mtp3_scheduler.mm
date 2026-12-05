@@ -529,6 +529,115 @@ static void test_mtp_and_batched_gdn_kernels(const hm::MetalContext& ctx) {
             for (size_t i = 0; i < y8_got.size(); ++i) y8_got[i] = hm::bf16_to_float(yp[i]);
             CHECK_COS("encode_gdn_core_batched (C=8, var k_steps, M=26)", y8_ref, y8_got, 0.99999);
         }
+
+        // 1E. hm_gdn_state_rollback_batch: bit-exact multi-slot rollback across 4 slots with
+        //     accepted_counts = {0, 1, 2, 0} vs single-slot hm_gdn_state_snapshot_copy!
+        {
+            const uint32_t RB_C = 4;
+            const uint32_t HIST_PER_SLOT = 3;
+            const uint32_t BYTES_PER_SLOT = S_STATE_STRIDE * sizeof(float); // 2 MiB/slot (16-byte aligned)
+            const uint32_t rb_slot_ids[RB_C] = {5u, 1u, 7u, 2u};
+            const uint32_t rb_accepted[RB_C] = {0u, 1u, 2u, 0u};
+            const bool rb_active[MAX_SLOTS] = {false, true, true, false, false, true, false, true};
+
+            std::vector<uint32_t> hist_pool(size_t(MAX_SLOTS) * HIST_PER_SLOT * S_STATE_STRIDE);
+            for (uint32_t sl = 0; sl < MAX_SLOTS; ++sl) {
+                for (uint32_t h = 0; h < HIST_PER_SLOT; ++h) {
+                    const uint32_t tag = ((sl * HIST_PER_SLOT + h) << 24) | 0x00A00000u;
+                    const size_t base = (size_t(sl) * HIST_PER_SLOT + h) * S_STATE_STRIDE;
+                    for (uint32_t i = 0; i < S_STATE_STRIDE; ++i) {
+                        hist_pool[base + i] = tag ^ (i * 2654435761u + 31u);
+                    }
+                }
+            }
+
+            std::vector<uint32_t> dst_init(size_t(MAX_SLOTS) * S_STATE_STRIDE);
+            for (uint32_t sl = 0; sl < MAX_SLOTS; ++sl) {
+                const uint32_t sentinel = 0xD0000000u | (sl << 20);
+                const size_t base = size_t(sl) * S_STATE_STRIDE;
+                for (uint32_t i = 0; i < S_STATE_STRIDE; ++i) {
+                    dst_init[base + i] = sentinel | (i & 0xFFFFFu);
+                }
+            }
+
+            id<MTLBuffer> bHist = make_buf(dev, hist_pool.data(), hist_pool.size() * sizeof(uint32_t));
+            id<MTLBuffer> bDstBatch = make_buf(dev, dst_init.data(), dst_init.size() * sizeof(uint32_t));
+            id<MTLBuffer> bDstRef = make_buf(dev, dst_init.data(), dst_init.size() * sizeof(uint32_t));
+            id<MTLBuffer> bRbSlots = make_buf(dev, rb_slot_ids, sizeof(rb_slot_ids));
+            id<MTLBuffer> bRbAcc = make_buf(dev, rb_accepted, sizeof(rb_accepted));
+
+            // Execute multi-slot batched rollback in ONE dispatch
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                md.encode_gdn_state_rollback_batch(
+                    (__bridge void*)enc,
+                    (__bridge void*)bHist, 0,
+                    (__bridge void*)bDstBatch, 0,
+                    (__bridge void*)bRbSlots, 0,
+                    (__bridge void*)bRbAcc, 0,
+                    RB_C, BYTES_PER_SLOT, HIST_PER_SLOT
+                );
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                CHECK_TRUE([cb status] == MTLCommandBufferStatusCompleted, "hm_gdn_state_rollback_batch failed");
+            }
+
+            // Reference: single-slot hm_gdn_state_snapshot_copy per rejected slot
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                for (uint32_t b = 0; b < RB_C; ++b) {
+                    const uint64_t src_base = uint64_t(rb_slot_ids[b] * HIST_PER_SLOT + rb_accepted[b]) * BYTES_PER_SLOT;
+                    const uint64_t dst_base = uint64_t(rb_slot_ids[b]) * BYTES_PER_SLOT;
+                    md.encode_gdn_state_snapshot_copy(
+                        (__bridge void*)enc,
+                        (__bridge void*)bHist, 0,
+                        (__bridge void*)bDstRef, 0,
+                        src_base, dst_base,
+                        BYTES_PER_SLOT, BYTES_PER_SLOT,
+                        BYTES_PER_SLOT, /*num_layers=*/1
+                    );
+                }
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                CHECK_TRUE([cb status] == MTLCommandBufferStatusCompleted, "single-slot snapshot ref rollback failed");
+            }
+
+            const uint32_t* batch_out = static_cast<const uint32_t*>([bDstBatch contents]);
+            const uint32_t* ref_out = static_cast<const uint32_t*>([bDstRef contents]);
+
+            size_t vs_ref_mismatches = 0;
+            size_t vs_hist_mismatches = 0;
+            size_t untouched_corrupted = 0;
+
+            for (size_t i = 0; i < dst_init.size(); ++i) {
+                if (batch_out[i] != ref_out[i]) ++vs_ref_mismatches;
+            }
+            for (uint32_t b = 0; b < RB_C; ++b) {
+                const size_t h_base = (size_t(rb_slot_ids[b]) * HIST_PER_SLOT + rb_accepted[b]) * S_STATE_STRIDE;
+                const size_t d_base = size_t(rb_slot_ids[b]) * S_STATE_STRIDE;
+                for (uint32_t i = 0; i < S_STATE_STRIDE; ++i) {
+                    if (batch_out[d_base + i] != hist_pool[h_base + i]) ++vs_hist_mismatches;
+                }
+            }
+            for (uint32_t sl = 0; sl < MAX_SLOTS; ++sl) {
+                if (rb_active[sl]) continue;
+                const size_t d_base = size_t(sl) * S_STATE_STRIDE;
+                for (uint32_t i = 0; i < S_STATE_STRIDE; ++i) {
+                    if (batch_out[d_base + i] != dst_init[d_base + i]) ++untouched_corrupted;
+                }
+            }
+
+            std::printf("  %-52s vs_ref=%zu  vs_hist=%zu  untouched_leak=%zu\n",
+                        "hm_gdn_state_rollback_batch (4 slots, {0,1,2,0})",
+                        vs_ref_mismatches, vs_hist_mismatches, untouched_corrupted);
+            CHECK_TRUE(vs_ref_mismatches == 0, "hm_gdn_state_rollback_batch mismatched single-slot snapshot_copy!");
+            CHECK_TRUE(vs_hist_mismatches == 0, "hm_gdn_state_rollback_batch did not restore expected history slot!");
+            CHECK_TRUE(untouched_corrupted == 0, "hm_gdn_state_rollback_batch corrupted inactive slots!");
+        }
     }
 }
 
@@ -547,7 +656,7 @@ static void test_real_mtp3_drafter(const hm::MetalContext& ctx, const std::files
     hm::Mtp3Drafter drafter;
     hm::Mtp3Config mcfg{};
     mcfg.max_seq_len = 2048;
-    mcfg.max_slots = 2;
+    mcfg.max_slots = 4;
     mcfg.max_draft_k = 3;
     drafter.init(ctx, loader, mcfg);
     CHECK_TRUE(drafter.is_initialized(), "Mtp3Drafter failed to initialize");
@@ -649,6 +758,192 @@ static void test_real_mtp3_drafter(const hm::MetalContext& ctx, const std::files
     std::printf("  M5 Max REAL Mtp3Drafter K=3 GPU latency (fused 1-CB, full 248320 lm_head):\n");
     std::printf("    min=%.3f ms  median=%.3f ms  avg=%.3f ms  (%.3f ms / draft token)\n",
                 times_ms.front(), times_ms[ITERS / 2], avg_ms, times_ms[ITERS / 2] / 3.0);
+
+    // 2E. Verify Mtp3Drafter::draft_k_batch (C=4, K=3):
+    //     both greedy AND stochastic (return_dists=true) match single-slot draft_k token-for-token!
+    {
+        constexpr uint32_t BC = 4;
+        constexpr uint32_t BK = 3;
+        const std::array<uint32_t, BC> slot_prefill_lens = {10u, 12u, 8u, 11u};
+        const std::array<int32_t, BC> slot_committed_toks = {9707, 279, 264, 311};
+        const std::array<uint32_t, BC> batch_order = {2u, 0u, 3u, 1u}; // non-identity slot order
+
+        std::array<std::vector<hm::bf16_t>, BC> slot_h_last;
+        std::mt19937 brng(9001);
+        std::normal_distribution<float> bnd(0.0f, 0.5f);
+
+        for (uint32_t s = 0; s < BC; ++s) {
+            drafter.reset(s);
+            const uint32_t plen = slot_prefill_lens[s];
+            std::vector<hm::bf16_t> h_pref(size_t(plen) * 8192u);
+            for (auto& v : h_pref) v = hm::float_to_bf16_rne(bnd(brng));
+            std::vector<int32_t> p_toks(plen);
+            for (uint32_t t = 0; t < plen; ++t) {
+                p_toks[t] = static_cast<int32_t>(500 + s * 100 + t * 17);
+            }
+            drafter.prefill_mtp(h_pref.data(), p_toks.data(), plen, /*past_len=*/0, /*slot_id=*/s);
+            CHECK_TRUE(drafter.seq_len(s) == plen, "draft_k_batch prefill_mtp seq_len mismatch");
+
+            slot_h_last[s].resize(8192u);
+            for (auto& v : slot_h_last[s]) v = hm::float_to_bf16_rne(bnd(brng));
+        }
+
+        // 2E-1: Greedy C=4, K=3 parity (draft_k_batch vs single-slot draft_k)
+        std::array<hm::MtpDraftResult, BC> single_greedy;
+        for (uint32_t i = 0; i < BC; ++i) {
+            const uint32_t sid = batch_order[i];
+            single_greedy[i] = drafter.draft_k(
+                slot_h_last[sid].data(), slot_committed_toks[sid], slot_prefill_lens[sid],
+                BK, /*return_logits=*/false, nullptr, nullptr, nullptr, sid);
+            CHECK_TRUE(single_greedy[i].draft_tokens.size() == BK, "Single greedy draft_k size != 3");
+        }
+        for (uint32_t s = 0; s < BC; ++s) drafter.rollback_to(slot_prefill_lens[s], s);
+
+        std::vector<hm::MtpBatchDraftItem> greedy_items(BC);
+        for (uint32_t i = 0; i < BC; ++i) {
+            const uint32_t sid = batch_order[i];
+            greedy_items[i].slot_id = sid;
+            greedy_items[i].h_last_4stream = slot_h_last[sid].data();
+            greedy_items[i].committed_token = slot_committed_toks[sid];
+            greedy_items[i].pos = slot_prefill_lens[sid];
+            greedy_items[i].k = BK;
+            greedy_items[i].return_logits = false;
+            greedy_items[i].return_dists = false;
+        }
+        auto batch_greedy = drafter.draft_k_batch(greedy_items);
+        CHECK_TRUE(batch_greedy.size() == BC, "draft_k_batch greedy returned wrong result count");
+
+        for (uint32_t i = 0; i < BC; ++i) {
+            const uint32_t sid = batch_order[i];
+            CHECK_TRUE(drafter.seq_len(sid) == slot_prefill_lens[sid] + BK,
+                       "draft_k_batch greedy seq_len did not advance by K=3");
+            CHECK_TRUE(batch_greedy[i].draft_logits.empty(),
+                       "draft_k_batch greedy should not allocate draft_logits when return_logits=false");
+            CHECK_TRUE(batch_greedy[i].draft_tokens == single_greedy[i].draft_tokens,
+                       "draft_k_batch greedy tokens diverged from single-slot draft_k!");
+            CHECK_TRUE(batch_greedy[i].draft_logprobs.size() == BK, "draft_k_batch greedy logprobs size != 3");
+            for (uint32_t k = 0; k < BK; ++k) {
+                CHECK_TRUE(std::isfinite(batch_greedy[i].draft_logprobs[k]),
+                           "draft_k_batch greedy non-finite logprob");
+                const float lp_diff = std::fabs(batch_greedy[i].draft_logprobs[k] - single_greedy[i].draft_logprobs[k]);
+                CHECK_TRUE(lp_diff < 2e-2f,
+                           "draft_k_batch greedy logprob diverged from single-slot draft_k");
+            }
+        }
+        std::printf("  Mtp3Drafter::draft_k_batch greedy (C=4, K=3): 12/12 exact token match vs draft_k (%.3f ms): PASS\n",
+                    batch_greedy[0].draft_ms);
+
+        // 2E-2: Stochastic C=4, K=3 with return_dists=true (exact token-for-token parity + zero logits copy)
+        hm::SamplingParams sp_exact{};
+        sp_exact.temperature = 0.05f; // full stochastic FilteredDistribution path, immune to 1-ULP BF16 NAX tie flips
+        sp_exact.top_k = 20;
+        sp_exact.top_p = 0.95f;
+
+        for (uint32_t s = 0; s < BC; ++s) drafter.rollback_to(slot_prefill_lens[s], s);
+        std::array<hm::MtpDraftResult, BC> single_stoch;
+        for (uint32_t i = 0; i < BC; ++i) {
+            const uint32_t sid = batch_order[i];
+            std::mt19937_64 s_rng(54321ull + sid);
+            single_stoch[i] = drafter.draft_k(
+                slot_h_last[sid].data(), slot_committed_toks[sid], slot_prefill_lens[sid],
+                BK, /*return_logits=*/false, &sp_exact, &s_rng, nullptr, sid);
+            CHECK_TRUE(single_stoch[i].draft_tokens.size() == BK, "Single stochastic draft_k size != 3");
+            CHECK_TRUE(single_stoch[i].draft_dists.size() == BK, "Single stochastic draft_dists size != 3");
+        }
+
+        for (uint32_t s = 0; s < BC; ++s) drafter.rollback_to(slot_prefill_lens[s], s);
+        std::array<std::mt19937_64, BC> batch_rngs;
+        std::vector<hm::MtpBatchDraftItem> stoch_items(BC);
+        for (uint32_t i = 0; i < BC; ++i) {
+            const uint32_t sid = batch_order[i];
+            batch_rngs[i].seed(54321ull + sid);
+            stoch_items[i].slot_id = sid;
+            stoch_items[i].h_last_4stream = slot_h_last[sid].data();
+            stoch_items[i].committed_token = slot_committed_toks[sid];
+            stoch_items[i].pos = slot_prefill_lens[sid];
+            stoch_items[i].k = BK;
+            stoch_items[i].return_logits = false;
+            stoch_items[i].return_dists = true;
+            stoch_items[i].sampling = &sp_exact;
+            stoch_items[i].rng = &batch_rngs[i];
+        }
+        auto batch_stoch = drafter.draft_k_batch(stoch_items);
+        CHECK_TRUE(batch_stoch.size() == BC, "draft_k_batch stochastic returned wrong result count");
+
+        for (uint32_t i = 0; i < BC; ++i) {
+            const uint32_t sid = batch_order[i];
+            CHECK_TRUE(drafter.seq_len(sid) == slot_prefill_lens[sid] + BK,
+                       "draft_k_batch stochastic seq_len mismatch");
+            CHECK_TRUE(batch_stoch[i].draft_logits.empty(),
+                       "draft_k_batch with return_dists=true must NOT allocate draft_logits");
+            CHECK_TRUE(batch_stoch[i].draft_dists.size() == BK,
+                       "draft_k_batch with return_dists=true must populate K draft_dists");
+            CHECK_TRUE(batch_stoch[i].draft_tokens == single_stoch[i].draft_tokens,
+                       "draft_k_batch stochastic tokens diverged from single-slot draft_k!");
+            for (uint32_t k = 0; k < BK; ++k) {
+                const auto& dist = batch_stoch[i].draft_dists[k];
+                const int32_t tok = batch_stoch[i].draft_tokens[k];
+                CHECK_TRUE(!dist.dense && !dist.ids.empty() && dist.ids.size() <= 20u,
+                           "Expected sparse top-k FilteredDistribution in draft_dists");
+                CHECK_TRUE(dist.prob_of(tok) > 0.0, "Drafted token missing from its FilteredDistribution");
+                CHECK_TRUE(std::fabs(batch_stoch[i].draft_logprobs[k] - single_stoch[i].draft_logprobs[k]) < 5e-2f,
+                           "draft_k_batch stochastic logprob diverged from single-slot draft_k");
+            }
+        }
+        std::printf("  Mtp3Drafter::draft_k_batch stochastic (C=4, K=3, return_dists=true): 12/12 exact token match (%.3f ms): PASS\n",
+                    batch_stoch[0].draft_ms);
+
+        // 2E-3: High-temperature stochastic (T=0.8, top_k=20, top_p=0.95, return_dists=true) distribution parity
+        hm::SamplingParams sp_hi{};
+        sp_hi.temperature = 0.8f;
+        sp_hi.top_k = 20;
+        sp_hi.top_p = 0.95f;
+
+        for (uint32_t s = 0; s < BC; ++s) drafter.rollback_to(slot_prefill_lens[s], s);
+        std::array<hm::MtpDraftResult, BC> single_hi;
+        for (uint32_t i = 0; i < BC; ++i) {
+            const uint32_t sid = batch_order[i];
+            std::mt19937_64 hrng(77777ull + sid);
+            single_hi[i] = drafter.draft_k(
+                slot_h_last[sid].data(), slot_committed_toks[sid], slot_prefill_lens[sid],
+                BK, /*return_logits=*/false, &sp_hi, &hrng, nullptr, sid);
+        }
+
+        for (uint32_t s = 0; s < BC; ++s) drafter.rollback_to(slot_prefill_lens[s], s);
+        for (uint32_t i = 0; i < BC; ++i) {
+            const uint32_t sid = batch_order[i];
+            batch_rngs[i].seed(77777ull + sid);
+            stoch_items[i].sampling = &sp_hi;
+            stoch_items[i].rng = &batch_rngs[i];
+        }
+        auto batch_hi = drafter.draft_k_batch(stoch_items);
+        double max_step0_tv = 0.0;
+        for (uint32_t i = 0; i < BC; ++i) {
+            CHECK_TRUE(batch_hi[i].draft_logits.empty(), "High-temp return_dists=true must omit draft_logits");
+            CHECK_TRUE(batch_hi[i].draft_dists.size() == BK, "High-temp draft_dists size != 3");
+            for (uint32_t k = 0; k < BK; ++k) {
+                const auto& bd = batch_hi[i].draft_dists[k];
+                double psum = 0.0;
+                for (double pr : bd.probs) psum += pr;
+                CHECK_TRUE(std::fabs(psum - 1.0) < 1e-5, "FilteredDistribution probs do not sum to 1");
+                CHECK_TRUE(bd.prob_of(batch_hi[i].draft_tokens[k]) > 0.0, "High-temp drafted token has 0 prob");
+            }
+            // Step-0 distributions share identical input (h_last, committed_token) -> check L1/TV distance!
+            const auto& d_single = single_hi[i].draft_dists[0];
+            const auto& d_batch = batch_hi[i].draft_dists[0];
+            double l1 = 0.0;
+            for (size_t j = 0; j < d_single.ids.size(); ++j) {
+                l1 += std::fabs(d_single.probs[j] - d_batch.prob_of(d_single.ids[j]));
+            }
+            for (size_t j = 0; j < d_batch.ids.size(); ++j) {
+                if (d_single.prob_of(d_batch.ids[j]) == 0.0) l1 += d_batch.probs[j];
+            }
+            max_step0_tv = std::max(max_step0_tv, 0.5 * l1);
+        }
+        CHECK_TRUE(max_step0_tv < 0.05, "High-temp step-0 draft_dists diverged from single-slot draft_k!");
+        std::printf("  Mtp3Drafter::draft_k_batch stochastic T=0.8 dist parity: max_step0_TV=%.5f (< 0.05): PASS\n",
+                    max_step0_tv);
+    }
 }
 
 // ============================================================================
@@ -777,6 +1072,45 @@ static void test_speculative_verification() {
         }
         std::printf("  Monte Carlo Leviathan-2023 lossless check (200k samples): max|P_emp - P_target| = %.5f\n", max_tv);
         CHECK_TRUE(max_tv < 0.004, "Stochastic speculative sampling deviated from target distribution!");
+    }
+
+    // 3E. O(V) performance check for detail::sample_residual_distribution on full vocab (248,320)
+    //     with top_k=0, top_p=0.99, temperature=2.0 (proves the O(V^2) blowup is eliminated!)
+    {
+        constexpr size_t FULL_V = 248320;
+        hm::SamplingParams sp{};
+        sp.temperature = 2.0f;
+        sp.top_k = 0;
+        sp.top_p = 0.99f;
+
+        std::mt19937 lgen(20260512);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> p_logits(FULL_V), q_logits(FULL_V);
+        for (size_t i = 0; i < FULL_V; ++i) {
+            p_logits[i] = nd(lgen);
+            q_logits[i] = nd(lgen);
+        }
+
+        auto p_dist = hm::detail::build_filtered_distribution(p_logits.data(), FULL_V, sp, nullptr);
+        auto q_dist = hm::detail::build_filtered_distribution(q_logits.data(), FULL_V, sp, nullptr);
+        CHECK_TRUE(!p_dist.dense && !q_dist.dense, "Expected sparse FilteredDistributions for top_p=0.99");
+        CHECK_TRUE(p_dist.ids.size() > 100000 && q_dist.ids.size() > 100000,
+                   "Expected large sparse nucleus (>100k tokens) for top_k=0, top_p=0.99, temp=2.0");
+
+        std::mt19937_64 r_rng(987654321ull);
+        const auto t0 = std::chrono::steady_clock::now();
+        const int32_t sampled = hm::detail::sample_residual_distribution(p_dist, q_dist, r_rng);
+        const double elapsed_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+
+        CHECK_TRUE(sampled >= 0 && static_cast<size_t>(sampled) < FULL_V,
+                   "sample_residual_distribution returned out-of-range token");
+        CHECK_TRUE(p_dist.prob_of(sampled) > q_dist.prob_of(sampled),
+                   "Residual sampled token must have p(x) > q(x)");
+        CHECK_TRUE(elapsed_ms < 200.0,
+                   "sample_residual_distribution exceeded 200 ms on V=248320 (O(V^2) regression!)");
+        std::printf("  O(V) sample_residual_distribution (V=%zu, |p|=%zu, |q|=%zu): %.2f ms (< 200 ms): PASS\n",
+                    FULL_V, p_dist.ids.size(), q_dist.ids.size(), elapsed_ms);
     }
 }
 
@@ -1372,6 +1706,101 @@ static void test_continuous_batch_scheduler() {
         CHECK_TRUE(pcache->stats().l1_pages_in_use == 0, "Leaked L1 pages after mid-step cancel!");
         std::printf("  Non-blocking control plane mid-GPU-step: ctrl_latency=%.3f ms (vs 120 ms GPU step): PASS\n",
                     ctrl_ms);
+    }
+
+    // 4F. KV Exhaustion / Interactive Prefill Non-Starvation:
+    //     When an Interactive prefill slot cannot allocate L1 KV pages because the pool is full,
+    //     step() MUST fall through to active decoding slots in the SAME tick instead of livelocking!
+    {
+        auto pcache = make_prefix_cache(/*max_pages=*/5, /*anchor_interval=*/4096);
+        MockHeavyMetalBackend backend(4);
+        hm::SchedulerConfig scfg{};
+        scfg.max_slots = 2;
+        scfg.prefill_chunk = 128;
+        scfg.adaptive_tail_chunk = 128;
+        scfg.interactive_prefill_chunk = 2;
+        scfg.decode_steps_per_prefill = 1;
+        hm::ContinuousBatchScheduler sched(&backend, pcache.get(), scfg);
+
+        const auto p_dec = make_prompt(63, 801);   // 1 page initially; grows to 4 pages over 145 generated tokens
+        const auto p_inter = make_prompt(128, 802); // 2 pages; admitted while 4 pages free, then hits KV exhaustion at page 2!
+
+        std::vector<int32_t> out_dec, out_inter;
+        bool done_dec = false, done_inter = false;
+
+        hm::InferenceRequest r_dec{};
+        r_dec.priority = hm::RequestPriority::Interactive;
+        r_dec.prompt_ids = p_dec;
+        r_dec.sampling_params.temperature = 0.0f;
+        r_dec.sampling_params.max_tokens = 145;
+        r_dec.sampling_params.stop_token_ids = {MockHeavyMetalBackend::kStopTok};
+        r_dec.mtp_enabled = true;
+        r_dec.mtp_draft_k = 3;
+        r_dec.on_delta = [&](int32_t tok, bool fin, hm::FinishReason reason) {
+            if (tok >= 0) out_dec.push_back(tok);
+            if (fin) {
+                done_dec = true;
+                CHECK_TRUE(reason == hm::FinishReason::Length, "r_dec unexpected finish reason");
+            }
+        };
+        (void)sched.submit(r_dec);
+
+        // Step 1: r_dec prefills 63 tokens (owns 1 page, 4 free) and enters Decoding!
+        auto s0 = sched.step();
+        CHECK_TRUE(s0.ran_prefill && sched.metrics().decoding_slots == 1u,
+                   "r_dec failed to enter Decoding on step 1");
+
+        // Submit Interactive prefill request r_inter (cand_pages = 2+1 = 3 <= avail 4 - reserved 1) -> admitted on Step 2!
+        hm::InferenceRequest r_inter{};
+        r_inter.priority = hm::RequestPriority::Interactive;
+        r_inter.prompt_ids = p_inter;
+        r_inter.sampling_params.temperature = 0.0f;
+        r_inter.sampling_params.max_tokens = 8;
+        r_inter.sampling_params.stop_token_ids = {MockHeavyMetalBackend::kStopTok};
+        r_inter.mtp_enabled = false;
+        r_inter.on_delta = [&](int32_t tok, bool fin, hm::FinishReason reason) {
+            if (tok >= 0) out_inter.push_back(tok);
+            if (fin) {
+                done_inter = true;
+                CHECK_TRUE(reason == hm::FinishReason::Length, "r_inter unexpected finish reason");
+            }
+        };
+        (void)sched.submit(r_inter);
+
+        uint32_t steps = 0;
+        uint32_t kv_exhausted_fallthroughs = 0;
+        constexpr uint32_t kMaxSteps = 300;
+        while (sched.has_work() && steps < kMaxSteps) {
+            const auto ps_before = pcache->stats();
+            const uint32_t non_evict = std::min(ps_before.l1_pages_cached,
+                                                ps_before.l1_pages_in_use + ps_before.l1_pages_pinned);
+            const uint32_t avail_before = ps_before.l1_pages_free + (ps_before.l1_pages_cached - non_evict);
+            const auto m_before = sched.metrics();
+
+            auto st = sched.step();
+            ++steps;
+            CHECK_TRUE(st.did_work, "Scheduler stalled (did_work=false) during KV pressure — livelock regression!");
+
+            if (avail_before == 0u && m_before.prefilling_slots > 0u && m_before.decoding_slots > 0u &&
+                st.ran_decode_batch && !st.ran_prefill) {
+                ++kv_exhausted_fallthroughs;
+            }
+        }
+
+        CHECK_TRUE(!sched.has_work(), "Scheduler did not drain within bounded steps (livelock!)");
+        CHECK_TRUE(kv_exhausted_fallthroughs >= 1u,
+                   "Expected at least 1 KV-exhausted Interactive prefill -> decode fallthrough step!");
+        CHECK_TRUE(done_dec && done_inter, "Both decoding and interactive prefill requests must complete");
+        CHECK_TRUE(out_dec == MockHeavyMetalBackend::reference_generate(p_dec, 145),
+                   "r_dec output diverged under KV exhaustion!");
+        CHECK_TRUE(out_inter == MockHeavyMetalBackend::reference_generate(p_inter, 8),
+                   "r_inter output diverged after KV exhaustion recovery!");
+        const auto ps_end = pcache->stats();
+        CHECK_TRUE(ps_end.l1_pages_in_use == 0u &&
+                       ps_end.l1_pages_free + ps_end.l1_pages_cached == ps_end.l1_pages_total,
+                   "Leaked L1 KV pages after KV exhaustion recovery!");
+        std::printf("  KV exhaustion / Interactive prefill non-starvation: fallthroughs=%u, total_steps=%u: PASS\n",
+                    kv_exhausted_fallthroughs, steps);
     }
 }
 
