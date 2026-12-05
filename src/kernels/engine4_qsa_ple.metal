@@ -12,23 +12,28 @@ using namespace metal;
 inline float hm_e4_silu(float x) { return x / (1.0f + exp(-x)); }
 inline float hm_e4_sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 
-inline void hm_unpack_u4_bf16_8(uint4 v, thread float out[8]) {
+struct HmFloat8 {
+    float4 lo;
+    float4 hi;
+};
+
+inline __attribute__((always_inline)) HmFloat8 hm_unpack_u4_bf16_8(uint4 v) {
     const bfloat2 b0 = as_type<bfloat2>(v.x);
     const bfloat2 b1 = as_type<bfloat2>(v.y);
     const bfloat2 b2 = as_type<bfloat2>(v.z);
     const bfloat2 b3 = as_type<bfloat2>(v.w);
-    out[0] = float(b0.x); out[1] = float(b0.y);
-    out[2] = float(b1.x); out[3] = float(b1.y);
-    out[4] = float(b2.x); out[5] = float(b2.y);
-    out[6] = float(b3.x); out[7] = float(b3.y);
+    return HmFloat8{
+        float4(float(b0.x), float(b0.y), float(b1.x), float(b1.y)),
+        float4(float(b2.x), float(b2.y), float(b3.x), float(b3.y))
+    };
 }
 
-inline uint4 hm_pack_u4_bf16_8(thread const float in[8]) {
+inline __attribute__((always_inline)) uint4 hm_pack_u4_bf16_8(float4 lo, float4 hi) {
     uint4 v;
-    v.x = as_type<uint>(bfloat2(bfloat(in[0]), bfloat(in[1])));
-    v.y = as_type<uint>(bfloat2(bfloat(in[2]), bfloat(in[3])));
-    v.z = as_type<uint>(bfloat2(bfloat(in[4]), bfloat(in[5])));
-    v.w = as_type<uint>(bfloat2(bfloat(in[6]), bfloat(in[7])));
+    v.x = as_type<uint>(bfloat2(bfloat(lo.x), bfloat(lo.y)));
+    v.y = as_type<uint>(bfloat2(bfloat(lo.z), bfloat(lo.w)));
+    v.z = as_type<uint>(bfloat2(bfloat(hi.x), bfloat(hi.y)));
+    v.w = as_type<uint>(bfloat2(bfloat(hi.z), bfloat(hi.w)));
     return v;
 }
 
@@ -625,22 +630,36 @@ kernel void hm_qsa_indexer_compress(
         const uint tail_base_g = past_blocks * cr;
 
         // 1. Mean of compress_ratio (4) raw keys -> rounded to BF16 (matches PyTorch mean.to(bf16))
+        //    Supports D up to 256 with 128 threads in SSA registers (zero stack alloca).
         float sq = 0.0f;
-        float mk_reg[2]; // supports D up to 256 with 128 threads
-        uint idx_reg = 0u;
-        for (uint d = tid; d < D; d += 128u) {
+        float mk0 = 0.0f;
+        float mk1 = 0.0f;
+        if (tid < D) {
             float sum = 0.0f;
             for (uint s = 0u; s < cr; ++s) {
                 const uint g = g0 + s;
                 if (g < a.past_len) {
-                    sum += float(idx_tail_k[ulong(g - tail_base_g) * ulong(D) + ulong(d)]);
+                    sum += float(idx_tail_k[ulong(g - tail_base_g) * ulong(D) + ulong(tid)]);
                 } else {
-                    sum += float(k_idx_raw[ulong(g - a.past_len) * ulong(D) + ulong(d)]);
+                    sum += float(k_idx_raw[ulong(g - a.past_len) * ulong(D) + ulong(tid)]);
                 }
             }
-            const float mk = float(bfloat(sum / float(cr)));
-            mk_reg[idx_reg++] = mk;
-            sq = fma(mk, mk, sq);
+            mk0 = float(bfloat(sum / float(cr)));
+            sq = fma(mk0, mk0, sq);
+        }
+        const uint d1 = tid + 128u;
+        if (d1 < D) {
+            float sum = 0.0f;
+            for (uint s = 0u; s < cr; ++s) {
+                const uint g = g0 + s;
+                if (g < a.past_len) {
+                    sum += float(idx_tail_k[ulong(g - tail_base_g) * ulong(D) + ulong(d1)]);
+                } else {
+                    sum += float(k_idx_raw[ulong(g - a.past_len) * ulong(D) + ulong(d1)]);
+                }
+            }
+            mk1 = float(bfloat(sum / float(cr)));
+            sq = fma(mk1, mk1, sq);
         }
 
         const float sg_s = simd_sum(sq);
@@ -651,13 +670,20 @@ kernel void hm_qsa_indexer_compress(
 
         // 2. k_layernorm (1+w)
         device bfloat* dst = idx_k_comp + ulong(b) * ulong(D);
-        idx_reg = 0u;
-        for (uint d = tid; d < D; d += 128u) {
-            const float nv = float(bfloat(mk_reg[idx_reg++] * inv_rms * (1.0f + float(k_idx_norm_w[d]))));
-            if (d < a.rotary_dim) {
-                rot_smem[d] = nv;
+        if (tid < D) {
+            const float nv = float(bfloat(mk0 * inv_rms * (1.0f + float(k_idx_norm_w[tid]))));
+            if (tid < a.rotary_dim) {
+                rot_smem[tid] = nv;
             } else {
-                dst[d] = bfloat(nv);
+                dst[tid] = bfloat(nv);
+            }
+        }
+        if (d1 < D) {
+            const float nv = float(bfloat(mk1 * inv_rms * (1.0f + float(k_idx_norm_w[d1]))));
+            if (d1 < a.rotary_dim) {
+                rot_smem[d1] = nv;
+            } else {
+                dst[d1] = bfloat(nv);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -817,6 +843,68 @@ struct QsaIdxScoreArgs {
     uint append_tail;     // 0: stride=group_budget; 1: stride=group_budget+1, slot K = unfinished tail block or -1
 };
 
+inline __attribute__((always_inline)) float hm_qsa_score_block(
+    const threadgroup float (*q_smem)[128],
+    const device uint4* k_u4,
+    uint b,
+    uint sub,
+    uint n_vec,
+    float inv_sqrt_d
+) {
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    const ulong k_row = ulong(b) * ulong(n_vec);
+    for (uint v = sub; v < n_vec; v += 8u) {
+        const HmFloat8 kf = hm_unpack_u4_bf16_8(k_u4[k_row + ulong(v)]);
+        const uint base_d = v * 8u;
+
+        d0 = fma(q_smem[0][base_d + 0u], kf.lo.x, d0);
+        d1 = fma(q_smem[1][base_d + 0u], kf.lo.x, d1);
+        d2 = fma(q_smem[2][base_d + 0u], kf.lo.x, d2);
+        d3 = fma(q_smem[3][base_d + 0u], kf.lo.x, d3);
+
+        d0 = fma(q_smem[0][base_d + 1u], kf.lo.y, d0);
+        d1 = fma(q_smem[1][base_d + 1u], kf.lo.y, d1);
+        d2 = fma(q_smem[2][base_d + 1u], kf.lo.y, d2);
+        d3 = fma(q_smem[3][base_d + 1u], kf.lo.y, d3);
+
+        d0 = fma(q_smem[0][base_d + 2u], kf.lo.z, d0);
+        d1 = fma(q_smem[1][base_d + 2u], kf.lo.z, d1);
+        d2 = fma(q_smem[2][base_d + 2u], kf.lo.z, d2);
+        d3 = fma(q_smem[3][base_d + 2u], kf.lo.z, d3);
+
+        d0 = fma(q_smem[0][base_d + 3u], kf.lo.w, d0);
+        d1 = fma(q_smem[1][base_d + 3u], kf.lo.w, d1);
+        d2 = fma(q_smem[2][base_d + 3u], kf.lo.w, d2);
+        d3 = fma(q_smem[3][base_d + 3u], kf.lo.w, d3);
+
+        d0 = fma(q_smem[0][base_d + 4u], kf.hi.x, d0);
+        d1 = fma(q_smem[1][base_d + 4u], kf.hi.x, d1);
+        d2 = fma(q_smem[2][base_d + 4u], kf.hi.x, d2);
+        d3 = fma(q_smem[3][base_d + 4u], kf.hi.x, d3);
+
+        d0 = fma(q_smem[0][base_d + 5u], kf.hi.y, d0);
+        d1 = fma(q_smem[1][base_d + 5u], kf.hi.y, d1);
+        d2 = fma(q_smem[2][base_d + 5u], kf.hi.y, d2);
+        d3 = fma(q_smem[3][base_d + 5u], kf.hi.y, d3);
+
+        d0 = fma(q_smem[0][base_d + 6u], kf.hi.z, d0);
+        d1 = fma(q_smem[1][base_d + 6u], kf.hi.z, d1);
+        d2 = fma(q_smem[2][base_d + 6u], kf.hi.z, d2);
+        d3 = fma(q_smem[3][base_d + 6u], kf.hi.z, d3);
+
+        d0 = fma(q_smem[0][base_d + 7u], kf.hi.w, d0);
+        d1 = fma(q_smem[1][base_d + 7u], kf.hi.w, d1);
+        d2 = fma(q_smem[2][base_d + 7u], kf.hi.w, d2);
+        d3 = fma(q_smem[3][base_d + 7u], kf.hi.w, d3);
+    }
+    // Reduce across the 8 sub-lanes (within same 32-lane simdgroup!)
+    d0 += simd_shuffle_xor(d0, 4u); d0 += simd_shuffle_xor(d0, 2u); d0 += simd_shuffle_xor(d0, 1u);
+    d1 += simd_shuffle_xor(d1, 4u); d1 += simd_shuffle_xor(d1, 2u); d1 += simd_shuffle_xor(d1, 1u);
+    d2 += simd_shuffle_xor(d2, 4u); d2 += simd_shuffle_xor(d2, 2u); d2 += simd_shuffle_xor(d2, 1u);
+    d3 += simd_shuffle_xor(d3, 4u); d3 += simd_shuffle_xor(d3, 2u); d3 += simd_shuffle_xor(d3, 1u);
+    return (max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f)) * inv_sqrt_d;
+}
+
 // 5A. Fused zero-scratch 1-TG-per-query scorer + streaming bitonic top-512!
 //     Uses 8 threads per compressed block for 100% coalesced uint4 reads (32 blocks / iter).
 //     Grid: (M, 1, 1), TG: (256, 1, 1), TG-SRAM: ~10 KiB.
@@ -874,35 +962,11 @@ kernel void hm_qsa_indexer_score_topk_fused(
     const uint sub = tid & 7u;       // 0..7
     const device uint4* k_u4 = (const device uint4*)idx_k_comp;
 
-    auto score_block = [&](uint b) -> float {
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        for (uint v = sub; v < n_vec; v += 8u) {
-            float kf[8];
-            hm_unpack_u4_bf16_8(k_u4[ulong(b) * ulong(n_vec) + ulong(v)], kf);
-            const uint base_d = v * 8u;
-            #pragma unroll
-            for (uint r = 0u; r < 8u; ++r) {
-                const float kv = kf[r];
-                const uint d = base_d + r;
-                d0 = fma(q_smem[0][d], kv, d0);
-                d1 = fma(q_smem[1][d], kv, d1);
-                d2 = fma(q_smem[2][d], kv, d2);
-                d3 = fma(q_smem[3][d], kv, d3);
-            }
-        }
-        // Reduce across the 8 sub-lanes (within same 32-lane simdgroup!)
-        d0 += simd_shuffle_xor(d0, 4u); d0 += simd_shuffle_xor(d0, 2u); d0 += simd_shuffle_xor(d0, 1u);
-        d1 += simd_shuffle_xor(d1, 4u); d1 += simd_shuffle_xor(d1, 2u); d1 += simd_shuffle_xor(d1, 1u);
-        d2 += simd_shuffle_xor(d2, 4u); d2 += simd_shuffle_xor(d2, 2u); d2 += simd_shuffle_xor(d2, 1u);
-        d3 += simd_shuffle_xor(d3, 4u); d3 += simd_shuffle_xor(d3, 2u); d3 += simd_shuffle_xor(d3, 1u);
-        return (max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f)) * inv_sqrt_d;
-    };
-
     // Phase 1: Score initial 512 blocks [0..511] (16 iterations x 32 blocks = 512)
     for (uint it = 0u; it < 16u; ++it) {
         const uint b = it * 32u + grp;
         if (b < complete_groups) {
-            const float sc = score_block(b);
+            const float sc = hm_qsa_score_block(q_smem, k_u4, b, sub, n_vec, inv_sqrt_d);
             if (sub == 0u) {
                 tg_sc[b] = sc;
                 tg_id[b] = b;
@@ -925,7 +989,7 @@ kernel void hm_qsa_indexer_score_topk_fused(
         for (uint it = 0u; it < 8u; ++it) {
             const uint b = base + it * 32u + grp;
             if (b < complete_groups) {
-                const float sc = score_block(b);
+                const float sc = hm_qsa_score_block(q_smem, k_u4, b, sub, n_vec, inv_sqrt_d);
                 if (sub == 0u && hm_score_better(sc, b, thr_sc, thr_id)) {
                     const uint slot = atomic_fetch_add_explicit(&tg_cand_cnt, 1u, memory_order_relaxed);
                     tg_sc[512u + slot] = sc;
@@ -997,28 +1061,8 @@ kernel void hm_qsa_indexer_score(
     if (b >= a.max_blocks) return;
 
     const device uint4* k_u4 = (const device uint4*)idx_k_comp;
-    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-    for (uint v = sub; v < n_vec; v += 8u) {
-        float kf[8];
-        hm_unpack_u4_bf16_8(k_u4[ulong(b) * ulong(n_vec) + ulong(v)], kf);
-        const uint base_d = v * 8u;
-        #pragma unroll
-        for (uint r = 0u; r < 8u; ++r) {
-            const float kv = kf[r];
-            const uint d = base_d + r;
-            d0 = fma(q_smem[0][d], kv, d0);
-            d1 = fma(q_smem[1][d], kv, d1);
-            d2 = fma(q_smem[2][d], kv, d2);
-            d3 = fma(q_smem[3][d], kv, d3);
-        }
-    }
-    d0 += simd_shuffle_xor(d0, 4u); d0 += simd_shuffle_xor(d0, 2u); d0 += simd_shuffle_xor(d0, 1u);
-    d1 += simd_shuffle_xor(d1, 4u); d1 += simd_shuffle_xor(d1, 2u); d1 += simd_shuffle_xor(d1, 1u);
-    d2 += simd_shuffle_xor(d2, 4u); d2 += simd_shuffle_xor(d2, 2u); d2 += simd_shuffle_xor(d2, 1u);
-    d3 += simd_shuffle_xor(d3, 4u); d3 += simd_shuffle_xor(d3, 2u); d3 += simd_shuffle_xor(d3, 1u);
-
+    const float sc = hm_qsa_score_block(q_smem, k_u4, b, sub, n_vec, inv_sqrt_d);
     if (sub == 0u) {
-        const float sc = (max(d0, 0.0f) + max(d1, 0.0f) + max(d2, 0.0f) + max(d3, 0.0f)) * inv_sqrt_d;
         scores_out[ulong(m) * ulong(a.max_blocks) + ulong(b)] = sc;
     }
 }
@@ -1177,14 +1221,14 @@ kernel void hm_qsa_attn_bf16_gated(
     const device uint4* V_u4 = (const device uint4*)V_cache;
     device uint4* O_u4 = (device uint4*)attn_out;
 
-    // Load Q[m, hq] into registers (8 dims/lane x 32 lanes = 256 dims!)
-    float q_reg[8];
-    float o_reg[8];
-    #pragma unroll
-    for (uint r = 0u; r < 8u; ++r) { q_reg[r] = 0.0f; o_reg[r] = 0.0f; }
+    // Load Q[m, hq] into SSA float4 registers (8 dims/lane x 32 lanes = 256 dims, zero stack alloca!)
+    float4 q0 = float4(0.0f), q1 = float4(0.0f);
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
     if (active_sg) {
         const ulong q_off = (ulong(m) * ulong(a.num_q_heads) + ulong(hq)) * 32ul + ulong(lane);
-        hm_unpack_u4_bf16_8(Q_u4[q_off], q_reg);
+        const HmFloat8 qv = hm_unpack_u4_bf16_8(Q_u4[q_off]);
+        q0 = qv.lo;
+        q1 = qv.hi;
     }
 
     float m_i = -INFINITY;
@@ -1229,13 +1273,15 @@ kernel void hm_qsa_attn_bf16_gated(
 
         if (active_sg) {
             for (uint j = 0u; j < valid_cnt; ++j) {
-                float kf[8];
-                hm_unpack_u4_bf16_8(k_smem_u4[j * 32u + lane], kf);
-                float partial = 0.0f;
-                #pragma unroll
-                for (uint r = 0u; r < 8u; ++r) {
-                    partial = fma(q_reg[r], kf[r], partial);
-                }
+                const HmFloat8 kv = hm_unpack_u4_bf16_8(k_smem_u4[j * 32u + lane]);
+                float partial = fma(q0.x, kv.lo.x, 0.0f);
+                partial = fma(q0.y, kv.lo.y, partial);
+                partial = fma(q0.z, kv.lo.z, partial);
+                partial = fma(q0.w, kv.lo.w, partial);
+                partial = fma(q1.x, kv.hi.x, partial);
+                partial = fma(q1.y, kv.hi.y, partial);
+                partial = fma(q1.z, kv.hi.z, partial);
+                partial = fma(q1.w, kv.hi.w, partial);
                 const float score = simd_sum(partial) * a.scale;
 
                 const float m_new = max(m_i, score);
@@ -1244,12 +1290,9 @@ kernel void hm_qsa_attn_bf16_gated(
                 l_i = fma(l_i, alpha, p);
                 m_i = m_new;
 
-                float vf[8];
-                hm_unpack_u4_bf16_8(v_smem_u4[j * 32u + lane], vf);
-                #pragma unroll
-                for (uint r = 0u; r < 8u; ++r) {
-                    o_reg[r] = fma(o_reg[r], alpha, p * vf[r]);
-                }
+                const HmFloat8 vv = hm_unpack_u4_bf16_8(v_smem_u4[j * 32u + lane]);
+                o0 = fma(o0, float4(alpha), p * vv.lo);
+                o1 = fma(o1, float4(alpha), p * vv.hi);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1258,16 +1301,23 @@ kernel void hm_qsa_attn_bf16_gated(
     if (active_sg) {
         const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
         const ulong off = (ulong(m) * ulong(a.num_q_heads) + ulong(hq)) * 32ul + ulong(lane);
-        float gf[8];
-        hm_unpack_u4_bf16_8(G_u4[off], gf);
-        float out_f[8];
-        #pragma unroll
-        for (uint r = 0u; r < 8u; ++r) {
-            // Exact Qwen4 cast order: bf16(attn_out) * sigmoid(gate) -> bf16
-            const float o_bf = float(bfloat(o_reg[r] * inv_l));
-            out_f[r] = o_bf * hm_e4_sigmoid(gf[r]);
-        }
-        O_u4[off] = hm_pack_u4_bf16_8(out_f);
+        const HmFloat8 gv = hm_unpack_u4_bf16_8(G_u4[off]);
+        const float4 o0_n = o0 * inv_l;
+        const float4 o1_n = o1 * inv_l;
+        // Exact Qwen4 cast order: bf16(attn_out) * sigmoid(gate) -> bf16
+        const float4 out0 = float4(
+            float(bfloat(o0_n.x)) * hm_e4_sigmoid(gv.lo.x),
+            float(bfloat(o0_n.y)) * hm_e4_sigmoid(gv.lo.y),
+            float(bfloat(o0_n.z)) * hm_e4_sigmoid(gv.lo.z),
+            float(bfloat(o0_n.w)) * hm_e4_sigmoid(gv.lo.w)
+        );
+        const float4 out1 = float4(
+            float(bfloat(o1_n.x)) * hm_e4_sigmoid(gv.hi.x),
+            float(bfloat(o1_n.y)) * hm_e4_sigmoid(gv.hi.y),
+            float(bfloat(o1_n.z)) * hm_e4_sigmoid(gv.hi.z),
+            float(bfloat(o1_n.w)) * hm_e4_sigmoid(gv.hi.w)
+        );
+        O_u4[off] = hm_pack_u4_bf16_8(out0, out1);
     }
 }
 
@@ -1308,10 +1358,8 @@ kernel void hm_qsa_attn_bf16_splitk(
     const uint u_start = (total_units * split_id) / a.num_splits;
     const uint u_end   = (total_units * (split_id + 1u)) / a.num_splits;
 
-    float q_reg[8];
-    float o_reg[8];
-    #pragma unroll
-    for (uint r = 0u; r < 8u; ++r) { q_reg[r] = 0.0f; o_reg[r] = 0.0f; }
+    float4 q0 = float4(0.0f), q1 = float4(0.0f);
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
 
     float m_i = -INFINITY;
     float l_i = 0.0f;
@@ -1323,7 +1371,9 @@ kernel void hm_qsa_attn_bf16_splitk(
 
         if (active_sg) {
             const ulong q_off = (ulong(m) * ulong(a.num_q_heads) + ulong(hq)) * 32ul + ulong(lane);
-            hm_unpack_u4_bf16_8(Q_u4[q_off], q_reg);
+            const HmFloat8 qv = hm_unpack_u4_bf16_8(Q_u4[q_off]);
+            q0 = qv.lo;
+            q1 = qv.hi;
         }
 
         threadgroup uint4 k_smem_u4[4 * 32];
@@ -1362,13 +1412,15 @@ kernel void hm_qsa_attn_bf16_splitk(
 
             if (active_sg) {
                 for (uint j = 0u; j < valid_cnt; ++j) {
-                    float kf[8];
-                    hm_unpack_u4_bf16_8(k_smem_u4[j * 32u + lane], kf);
-                    float partial = 0.0f;
-                    #pragma unroll
-                    for (uint r = 0u; r < 8u; ++r) {
-                        partial = fma(q_reg[r], kf[r], partial);
-                    }
+                    const HmFloat8 kv = hm_unpack_u4_bf16_8(k_smem_u4[j * 32u + lane]);
+                    float partial = fma(q0.x, kv.lo.x, 0.0f);
+                    partial = fma(q0.y, kv.lo.y, partial);
+                    partial = fma(q0.z, kv.lo.z, partial);
+                    partial = fma(q0.w, kv.lo.w, partial);
+                    partial = fma(q1.x, kv.hi.x, partial);
+                    partial = fma(q1.y, kv.hi.y, partial);
+                    partial = fma(q1.z, kv.hi.z, partial);
+                    partial = fma(q1.w, kv.hi.w, partial);
                     const float score = simd_sum(partial) * a.scale;
 
                     const float m_new = max(m_i, score);
@@ -1377,12 +1429,9 @@ kernel void hm_qsa_attn_bf16_splitk(
                     l_i = fma(l_i, alpha, p);
                     m_i = m_new;
 
-                    float vf[8];
-                    hm_unpack_u4_bf16_8(v_smem_u4[j * 32u + lane], vf);
-                    #pragma unroll
-                    for (uint r = 0u; r < 8u; ++r) {
-                        o_reg[r] = fma(o_reg[r], alpha, p * vf[r]);
-                    }
+                    const HmFloat8 vv = hm_unpack_u4_bf16_8(v_smem_u4[j * 32u + lane]);
+                    o0 = fma(o0, float4(alpha), p * vv.lo);
+                    o1 = fma(o1, float4(alpha), p * vv.hi);
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1395,9 +1444,13 @@ kernel void hm_qsa_attn_bf16_splitk(
             partial_ml[ml_idx] = float2(m_i, l_i);
         }
         device float* o_dst = partial_o + ml_idx * 256ul + ulong(lane) * 8ul;
-        #pragma unroll
-        for (uint r = 0u; r < 8u; ++r) {
-            o_dst[r] = o_reg[r];
+        if ((uintptr_t(partial_o) & 15ul) == 0ul) {
+            device float4* o_dst4 = (device float4*)o_dst;
+            o_dst4[0] = o0;
+            o_dst4[1] = o1;
+        } else {
+            o_dst[0] = o0.x; o_dst[1] = o0.y; o_dst[2] = o0.z; o_dst[3] = o0.w;
+            o_dst[4] = o1.x; o_dst[5] = o1.y; o_dst[6] = o1.z; o_dst[7] = o1.w;
         }
     }
 }

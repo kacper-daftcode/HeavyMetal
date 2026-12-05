@@ -35,6 +35,24 @@ struct PrefillScratchBuffers {
     void* s_w = nullptr;    // [max_N] float
 };
 
+struct QuantizedAffine4Matrix {
+    void* w_q4_buf = nullptr;
+    void* w_sb_buf = nullptr;
+    uint64_t w_q4_off = 0;
+    uint64_t w_sb_off = 0;
+    uint32_t N = 0;
+    uint32_t K = 0;
+};
+
+struct QuantizedAffine8Matrix {
+    void* w_q_buf = nullptr;
+    void* w_sb_buf = nullptr;
+    uint64_t w_q_off = 0;
+    uint64_t w_sb_off = 0;
+    uint32_t N = 0;
+    uint32_t K = 0;
+};
+
 // Low-overhead encoder helpers for encoding Engine 1 / 2 / 3 dispatches into an active
 // id<MTLComputeCommandEncoder> (passed as opaque void* for pure C++ callers).
 class KernelDispatcher {
@@ -53,6 +71,23 @@ public:
         bool out_is_f32,
         const PrefillScratchBuffers* scratch = nullptr,
         bool fast_i8_prefill = false
+    ) const;
+
+    // Engine 2: Runtime AFFINE8_G64 -> AFFINE4_G64 re-quantizer & 4-bit GEMV (e.g. draft lm_head)
+    void encode_requant_affine8_to_affine4(
+        void* mtl_encoder_raw,
+        const LoadedTensor& src_a8,
+        const QuantizedAffine4Matrix& dst_a4
+    ) const;
+
+    void encode_affine4_linear(
+        void* mtl_encoder_raw,
+        void* x_buf, uint64_t x_off,
+        const QuantizedAffine4Matrix& w_a4,
+        void* y_bf16_buf, uint64_t y_bf16_off,
+        void* y_f32_buf, uint64_t y_f32_off,
+        uint32_t M,
+        bool out_is_f32
     ) const;
 
     // Engine 1: Full 5-stage deduplicated fused MoE (Affine 6b or 8b) + optional shared expert add
@@ -186,6 +221,52 @@ public:
         uint32_t hc_lowrank = 256
     ) const;
 
+    // Engine 3: Runtime BF16 -> AFFINE8_G64 quantizer & fused AFFINE8_G64 Hyper-Connection kernels
+    void encode_quantize_bf16_to_affine8(
+        void* mtl_encoder_raw,
+        const LoadedTensor& src_bf16,
+        const QuantizedAffine8Matrix& dst_a8
+    ) const;
+
+    void encode_hc_down_inject_fused_a8(
+        void* mtl_encoder_raw,
+        void* h_norm_buf, uint64_t hn_off,
+        const QuantizedAffine8Matrix& mix_down_inject_a8,
+        void* down_act_buf, uint64_t da_off,
+        void* inject_w_buf, uint64_t iw_off,
+        uint32_t M,
+        bool has_inject,
+        uint32_t hidden = 2048,
+        uint32_t hc_count = 4,
+        uint32_t hc_lowrank = 256
+    ) const;
+
+    void encode_hc_up_mix_fused_a8(
+        void* mtl_encoder_raw,
+        void* down_act_buf, uint64_t da_off,
+        const QuantizedAffine8Matrix& mix_up_a8,
+        void* h_norm_buf, uint64_t hn_off,
+        void* mixed_out_buf, uint64_t out_off,
+        uint32_t M,
+        uint32_t hidden = 2048,
+        uint32_t hc_count = 4,
+        uint32_t hc_lowrank = 256
+    ) const;
+
+    // Engine 3: Fused HC residual inject (in-place h_streams update) + next block Qwen4 RMSNorm (h_norm)
+    void encode_hc_inject_and_rmsnorm(
+        void* mtl_encoder_raw,
+        void* h_streams_buf, uint64_t hs_off,
+        void* block_out_buf, uint64_t bo_off,
+        void* inject_w_buf, uint64_t iw_off,
+        const LoadedTensor& next_norm_w,
+        void* h_norm_buf, uint64_t hn_off,
+        uint32_t M,
+        float eps = 1e-6f,
+        uint32_t hidden = 2048,
+        uint32_t hc_count = 4
+    ) const;
+
     // Engine 3: SwiGLU split activation for Shared Expert ([M, 2*inter] -> [M, inter])
     void encode_swiglu_split(
         void* mtl_encoder_raw,
@@ -245,6 +326,10 @@ private:
         void* dequant_affine8_g64_fast = nullptr;
         void* nax_bf16_dynamic = nullptr;
         void* quantize_act_i8_g64 = nullptr;
+        void* requant_affine8_to_affine4_g64 = nullptr;
+        void* affine4_gemv_m1 = nullptr;
+        void* affine4_gemv_m4 = nullptr;
+        void* affine4_gemv_m8 = nullptr;
 
         void* moe_router_logits = nullptr;
         void* moe_topk8_dedup_sort = nullptr;
@@ -280,6 +365,14 @@ private:
         void* hc_up_mix_fused_m8 = nullptr;
         void* hc_up_mix_fused_nax_m16 = nullptr;
         void* hc_up_mix_fused_nax_m64 = nullptr;
+        void* quantize_bf16_to_affine8_g64 = nullptr;
+        void* hc_down_inject_a8_fused_m1 = nullptr;
+        void* hc_down_inject_a8_fused_m4 = nullptr;
+        void* hc_down_inject_a8_fused_m8 = nullptr;
+        void* hc_up_mix_a8_fused_m1 = nullptr;
+        void* hc_up_mix_a8_fused_m4 = nullptr;
+        void* hc_up_mix_a8_fused_m8 = nullptr;
+        void* hc_inject_and_rmsnorm_bf16 = nullptr;
         void* swiglu_split_bf16 = nullptr;
         void* gdn_conv1d_silu = nullptr;
         void* gdn_delta_recurrent = nullptr;

@@ -12,6 +12,7 @@ using namespace metal;
 //   5. hm_selected_logprob_f32        : Fast 512-thread float4 GPU log-softmax logprob for drafted tokens
 //   6. hm_gdn_*_batched_hist          : Speculative-rollback batched GDN saving step 0..2 history
 //   7. hm_gdn_state_rollback_batch    : Coalesced uint4 multi-slot GDN rollback in ONE launch per layer
+//   8. hm_gdn_*_batched_ring          : Zero-copy 4-ring batched GDN (0 GPU rollback copies!)
 // ============================================================================
 
 inline float hm_mtp_silu(float x) { return x / (1.0f + exp(-x)); }
@@ -39,15 +40,15 @@ inline float4 hm_mtp_transpose4x4_simd(float4 v, uint c) {
 }
 
 // ----------------------------------------------------------------------------
-// 1. MTP3 4-Stream Broadcast Add
+// 1. MTP3 4-Stream Broadcast Add (Vectorized uint4 = 8 BF16/thread)
 //    x_mtp[m, s * hidden + d] = e[m, d] + hs[(m * hc_count + s) * hidden + d]
-//    Grid: threads (hidden, M, 1), TG: (min(hidden, 128), 1, 1)
+//    Grid: threads ((hidden + 7) / 8, M, 1), TG: (min(grid_x, 128), 1, 1)
 // ----------------------------------------------------------------------------
 struct MtpBroadcastAddArgs {
     uint M;
     uint hidden;   // 2048
     uint hc_count; // 4
-    uint _pad;
+    uint _pad;     // 0 = allow uint4 fast path when (hidden & 7u) == 0u; 1 = force scalar fallback
 };
 
 kernel void hm_mtp_broadcast_add_hc4(
@@ -57,15 +58,52 @@ kernel void hm_mtp_broadcast_add_hc4(
     constant MtpBroadcastAddArgs& a [[buffer(3)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
-    const uint d = gid.x;
     const uint m = gid.y;
-    if (d >= a.hidden || m >= a.M) return;
+    if (m >= a.M) return;
 
-    const float ev = float(e_in[size_t(m) * size_t(a.hidden) + d]);
-    const size_t base = size_t(m) * size_t(a.hc_count) * size_t(a.hidden) + d;
-    for (uint s = 0u; s < a.hc_count; ++s) {
-        const size_t idx = base + size_t(s) * size_t(a.hidden);
-        x_mtp[idx] = bfloat(ev + float(hs_in[idx]));
+    if ((a.hidden & 7u) == 0u && a._pad == 0u) {
+        const uint h8 = a.hidden >> 3u;
+        const uint v = gid.x;
+        if (v >= h8) return;
+
+        const device uint4* e4  = (const device uint4*)e_in;
+        const device uint4* hs4 = (const device uint4*)hs_in;
+        device uint4*       xm4 = (device uint4*)x_mtp;
+
+        // Single 128-bit coalesced load of 8 BF16 elements from e_in[m, v*8 .. v*8+7]
+        const uint4 ev_raw = e4[size_t(m) * size_t(h8) + v];
+        const float2 f_e0 = float2(as_type<bfloat2>(ev_raw.x));
+        const float2 f_e1 = float2(as_type<bfloat2>(ev_raw.y));
+        const float2 f_e2 = float2(as_type<bfloat2>(ev_raw.z));
+        const float2 f_e3 = float2(as_type<bfloat2>(ev_raw.w));
+
+        const size_t base = size_t(m) * size_t(a.hc_count) * size_t(h8) + v;
+        for (uint s = 0u; s < a.hc_count; ++s) {
+            const size_t idx = base + size_t(s) * size_t(h8);
+            const uint4 h_raw = hs4[idx];
+            uint4 out_raw;
+            out_raw.x = as_type<uint>(bfloat2(f_e0 + float2(as_type<bfloat2>(h_raw.x))));
+            out_raw.y = as_type<uint>(bfloat2(f_e1 + float2(as_type<bfloat2>(h_raw.y))));
+            out_raw.z = as_type<uint>(bfloat2(f_e2 + float2(as_type<bfloat2>(h_raw.z))));
+            out_raw.w = as_type<uint>(bfloat2(f_e3 + float2(as_type<bfloat2>(h_raw.w))));
+            xm4[idx] = out_raw;
+        }
+        return;
+    }
+
+    // Alignment-safe scalar fallback (each thread handles up to 8 elements)
+    const uint d_base = gid.x * 8u;
+    if (d_base >= a.hidden) return;
+    const uint d_end = min(d_base + 8u, a.hidden);
+    const size_t e_row = size_t(m) * size_t(a.hidden);
+    const size_t x_row = size_t(m) * size_t(a.hc_count) * size_t(a.hidden);
+    for (uint d = d_base; d < d_end; ++d) {
+        const float ev = float(e_in[e_row + d]);
+        const size_t base = x_row + d;
+        for (uint s = 0u; s < a.hc_count; ++s) {
+            const size_t idx = base + size_t(s) * size_t(a.hidden);
+            x_mtp[idx] = bfloat(ev + float(hs_in[idx]));
+        }
     }
 }
 
@@ -208,8 +246,8 @@ kernel void hm_gdn_delta_recurrent_batched(
     const float dt_b = float(dt_bias[hv]);
     const float inv_sqrt_d = rsqrt(float(a.head_dim)); // rsqrt(128.0)
 
-    threadgroup float q_smem[128];
-    threadgroup float k_smem[128];
+    alignas(16) threadgroup float q_smem[128];
+    alignas(16) threadgroup float k_smem[128];
     threadgroup float sg_q_norm[4];
     threadgroup float sg_k_norm[4];
     threadgroup float red_kv[4][32];
@@ -218,13 +256,20 @@ kernel void hm_gdn_delta_recurrent_batched(
     const uint q_off_base = hk * 128u;
     const uint k_off_base = a.num_k_heads * 128u + hk * 128u; // 2048 + hk*128
     const uint v_off_base = a.num_k_heads * 256u + hv * 128u; // 4096 + hv*128
+    const threadgroup float4* kp4 = (const threadgroup float4*)(k_smem + k_base);
+    const threadgroup float4* qp4 = (const threadgroup float4*)(q_smem + k_base);
 
     for (uint t = t_start; t < t_end; ++t) {
         const device bfloat* qkv_t = qkv_conv + size_t(t) * size_t(a.conv_dim);
+        const device bfloat* ab_t = ab_in + size_t(t) * size_t(a.ab_stride);
 
-        // 1. Cooperative L2-norm of Q[128] and K[128] in FP32 (race-free split norm buffers)
+        // 1. Issue Q, K, V, and A/B loads together to overlap DRAM latency with reductions & barriers
         const float qv = float(qkv_t[q_off_base + tid]);
         const float kv = float(qkv_t[k_off_base + tid]);
+        const float v_val = float(qkv_t[v_off_base + v_col]);
+        const float a_val = float(ab_t[hv]);
+        const float b_val = float(ab_t[a.num_v_heads + hv]);
+
         const float q_sq = simd_sum(qv * qv);
         const float k_sq = simd_sum(kv * kv);
         if (lane == 0u) {
@@ -238,59 +283,56 @@ kernel void hm_gdn_delta_recurrent_batched(
 
         q_smem[tid] = qv * q_inv;
         k_smem[tid] = kv * k_inv;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 2. Scalar decay & beta
-        const device bfloat* ab_t = ab_in + size_t(t) * size_t(a.ab_stride);
-        const float a_val = float(ab_t[hv]);
-        const float b_val = float(ab_t[a.num_v_heads + hv]);
+        // 2. Scalar decay & beta (uniform across TG; overlaps with TG store before barrier)
         const float g_val = neg_exp_A * hm_mtp_softplus(a_val + dt_b);
         const float decay = exp(g_val);
         const float beta  = hm_mtp_sigmoid(b_val);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 3. Decay state & compute kv_mem = sum_k(S[k, v] * k[k]) in exact k=0..31 order
-        const threadgroup float* kp = k_smem + k_base;
+        // 3. Decay state & compute kv_mem = sum_k(S[k, v] * k[k]) via 128-bit TG float4 loads (exact k=0..31 order)
         float kv_part = 0.0f;
-        #define HM_MTP_GDN_DECAY_KV(SV, OFF)                               \
+        #define HM_MTP_GDN_DECAY_KV(SV, IDX4)                              \
             do {                                                           \
+                const float4 kv4 = kp4[(IDX4)];                            \
                 (SV) *= decay;                                             \
-                kv_part = fma((SV).x, kp[(OFF) + 0u], kv_part);            \
-                kv_part = fma((SV).y, kp[(OFF) + 1u], kv_part);            \
-                kv_part = fma((SV).z, kp[(OFF) + 2u], kv_part);            \
-                kv_part = fma((SV).w, kp[(OFF) + 3u], kv_part);            \
+                kv_part = fma((SV).x, kv4.x, kv_part);                     \
+                kv_part = fma((SV).y, kv4.y, kv_part);                     \
+                kv_part = fma((SV).z, kv4.z, kv_part);                     \
+                kv_part = fma((SV).w, kv4.w, kv_part);                     \
             } while (0)
-        HM_MTP_GDN_DECAY_KV(s0,  0u); HM_MTP_GDN_DECAY_KV(s1,  4u);
-        HM_MTP_GDN_DECAY_KV(s2,  8u); HM_MTP_GDN_DECAY_KV(s3, 12u);
-        HM_MTP_GDN_DECAY_KV(s4, 16u); HM_MTP_GDN_DECAY_KV(s5, 20u);
-        HM_MTP_GDN_DECAY_KV(s6, 24u); HM_MTP_GDN_DECAY_KV(s7, 28u);
+        HM_MTP_GDN_DECAY_KV(s0, 0u); HM_MTP_GDN_DECAY_KV(s1, 1u);
+        HM_MTP_GDN_DECAY_KV(s2, 2u); HM_MTP_GDN_DECAY_KV(s3, 3u);
+        HM_MTP_GDN_DECAY_KV(s4, 4u); HM_MTP_GDN_DECAY_KV(s5, 5u);
+        HM_MTP_GDN_DECAY_KV(s6, 6u); HM_MTP_GDN_DECAY_KV(s7, 7u);
         #undef HM_MTP_GDN_DECAY_KV
 
         red_kv[sgid][lane] = kv_part;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const float kv_mem = red_kv[0][lane] + red_kv[1][lane] + red_kv[2][lane] + red_kv[3][lane];
-        const float v_val = float(qkv_t[v_off_base + v_col]);
         const float delta = (v_val - kv_mem) * beta;
 
-        // 4. Rank-1 update S += k * delta^T & compute out = sum_k(S[k, v] * q[k]) in exact k=0..31 order
+        // 4. Rank-1 update S += k * delta^T & compute out = sum_k(S[k, v] * q[k]) via 128-bit TG float4 loads
         //    Uses separate red_out buffer to eliminate any WAR hazard with red_kv!
-        const threadgroup float* qp = q_smem + k_base;
         float out_part = 0.0f;
-        #define HM_MTP_GDN_UPD_OUT(SV, OFF)                                \
+        #define HM_MTP_GDN_UPD_OUT(SV, IDX4)                               \
             do {                                                           \
-                (SV).x = fma(kp[(OFF) + 0u], delta, (SV).x);               \
-                out_part = fma((SV).x, qp[(OFF) + 0u], out_part);          \
-                (SV).y = fma(kp[(OFF) + 1u], delta, (SV).y);               \
-                out_part = fma((SV).y, qp[(OFF) + 1u], out_part);          \
-                (SV).z = fma(kp[(OFF) + 2u], delta, (SV).z);               \
-                out_part = fma((SV).z, qp[(OFF) + 2u], out_part);          \
-                (SV).w = fma(kp[(OFF) + 3u], delta, (SV).w);               \
-                out_part = fma((SV).w, qp[(OFF) + 3u], out_part);          \
+                const float4 kv4 = kp4[(IDX4)];                            \
+                const float4 qv4 = qp4[(IDX4)];                            \
+                (SV).x = fma(kv4.x, delta, (SV).x);                        \
+                out_part = fma((SV).x, qv4.x, out_part);                   \
+                (SV).y = fma(kv4.y, delta, (SV).y);                        \
+                out_part = fma((SV).y, qv4.y, out_part);                   \
+                (SV).z = fma(kv4.z, delta, (SV).z);                        \
+                out_part = fma((SV).z, qv4.z, out_part);                   \
+                (SV).w = fma(kv4.w, delta, (SV).w);                        \
+                out_part = fma((SV).w, qv4.w, out_part);                   \
             } while (0)
-        HM_MTP_GDN_UPD_OUT(s0,  0u); HM_MTP_GDN_UPD_OUT(s1,  4u);
-        HM_MTP_GDN_UPD_OUT(s2,  8u); HM_MTP_GDN_UPD_OUT(s3, 12u);
-        HM_MTP_GDN_UPD_OUT(s4, 16u); HM_MTP_GDN_UPD_OUT(s5, 20u);
-        HM_MTP_GDN_UPD_OUT(s6, 24u); HM_MTP_GDN_UPD_OUT(s7, 28u);
+        HM_MTP_GDN_UPD_OUT(s0, 0u); HM_MTP_GDN_UPD_OUT(s1, 1u);
+        HM_MTP_GDN_UPD_OUT(s2, 2u); HM_MTP_GDN_UPD_OUT(s3, 3u);
+        HM_MTP_GDN_UPD_OUT(s4, 4u); HM_MTP_GDN_UPD_OUT(s5, 5u);
+        HM_MTP_GDN_UPD_OUT(s6, 6u); HM_MTP_GDN_UPD_OUT(s7, 7u);
         #undef HM_MTP_GDN_UPD_OUT
 
         red_out[sgid][lane] = out_part;
@@ -300,9 +342,8 @@ kernel void hm_gdn_delta_recurrent_batched(
             const float out_v = red_out[0][lane] + red_out[1][lane] + red_out[2][lane] + red_out[3][lane];
             core_out[size_t(t) * size_t(a.num_v_heads * 128u) + size_t(hv) * 128u + v_col] = bfloat(out_v);
         }
-        if (t + 1u < t_end) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
+        // No trailing barrier needed: sg_q_norm/sg_k_norm are separated from their last read by 3 barriers,
+        // and next-iter Barrier 1 separates sgid==0's red_out read from next-iter red_out write!
     }
 
     // Coalesced 128-bit float4 store of updated 32x32 state slice ONCE back to Unified RAM (8 back-to-back float4 stores!)
@@ -532,8 +573,8 @@ kernel void hm_gdn_delta_recurrent_batched_hist(
     const float dt_b = float(dt_bias[hv]);
     const float inv_sqrt_d = rsqrt(float(a.head_dim));
 
-    threadgroup float q_smem[128];
-    threadgroup float k_smem[128];
+    alignas(16) threadgroup float q_smem[128];
+    alignas(16) threadgroup float k_smem[128];
     threadgroup float sg_q_norm[4];
     threadgroup float sg_k_norm[4];
     threadgroup float red_kv[4][32];
@@ -542,12 +583,19 @@ kernel void hm_gdn_delta_recurrent_batched_hist(
     const uint q_off_base = hk * 128u;
     const uint k_off_base = a.num_k_heads * 128u + hk * 128u;
     const uint v_off_base = a.num_k_heads * 256u + hv * 128u;
+    const threadgroup float4* kp4 = (const threadgroup float4*)(k_smem + k_base);
+    const threadgroup float4* qp4 = (const threadgroup float4*)(q_smem + k_base);
 
     for (uint t = t_start; t < t_end; ++t) {
         const device bfloat* qkv_t = qkv_conv + size_t(t) * size_t(a.conv_dim);
+        const device bfloat* ab_t = ab_in + size_t(t) * size_t(a.ab_stride);
 
         const float qv = float(qkv_t[q_off_base + tid]);
         const float kv = float(qkv_t[k_off_base + tid]);
+        const float v_val = float(qkv_t[v_off_base + v_col]);
+        const float a_val = float(ab_t[hv]);
+        const float b_val = float(ab_t[a.num_v_heads + hv]);
+
         const float q_sq = simd_sum(qv * qv);
         const float k_sq = simd_sum(kv * kv);
         if (lane == 0u) {
@@ -561,55 +609,52 @@ kernel void hm_gdn_delta_recurrent_batched_hist(
 
         q_smem[tid] = qv * q_inv;
         k_smem[tid] = kv * k_inv;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const device bfloat* ab_t = ab_in + size_t(t) * size_t(a.ab_stride);
-        const float a_val = float(ab_t[hv]);
-        const float b_val = float(ab_t[a.num_v_heads + hv]);
         const float g_val = neg_exp_A * hm_mtp_softplus(a_val + dt_b);
         const float decay = exp(g_val);
         const float beta  = hm_mtp_sigmoid(b_val);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const threadgroup float* kp = k_smem + k_base;
         float kv_part = 0.0f;
-        #define HM_MTP_GDN_DECAY_KV(SV, OFF)                               \
+        #define HM_MTP_GDN_DECAY_KV(SV, IDX4)                              \
             do {                                                           \
+                const float4 kv4 = kp4[(IDX4)];                            \
                 (SV) *= decay;                                             \
-                kv_part = fma((SV).x, kp[(OFF) + 0u], kv_part);            \
-                kv_part = fma((SV).y, kp[(OFF) + 1u], kv_part);            \
-                kv_part = fma((SV).z, kp[(OFF) + 2u], kv_part);            \
-                kv_part = fma((SV).w, kp[(OFF) + 3u], kv_part);            \
+                kv_part = fma((SV).x, kv4.x, kv_part);                     \
+                kv_part = fma((SV).y, kv4.y, kv_part);                     \
+                kv_part = fma((SV).z, kv4.z, kv_part);                     \
+                kv_part = fma((SV).w, kv4.w, kv_part);                     \
             } while (0)
-        HM_MTP_GDN_DECAY_KV(s0,  0u); HM_MTP_GDN_DECAY_KV(s1,  4u);
-        HM_MTP_GDN_DECAY_KV(s2,  8u); HM_MTP_GDN_DECAY_KV(s3, 12u);
-        HM_MTP_GDN_DECAY_KV(s4, 16u); HM_MTP_GDN_DECAY_KV(s5, 20u);
-        HM_MTP_GDN_DECAY_KV(s6, 24u); HM_MTP_GDN_DECAY_KV(s7, 28u);
+        HM_MTP_GDN_DECAY_KV(s0, 0u); HM_MTP_GDN_DECAY_KV(s1, 1u);
+        HM_MTP_GDN_DECAY_KV(s2, 2u); HM_MTP_GDN_DECAY_KV(s3, 3u);
+        HM_MTP_GDN_DECAY_KV(s4, 4u); HM_MTP_GDN_DECAY_KV(s5, 5u);
+        HM_MTP_GDN_DECAY_KV(s6, 6u); HM_MTP_GDN_DECAY_KV(s7, 7u);
         #undef HM_MTP_GDN_DECAY_KV
 
         red_kv[sgid][lane] = kv_part;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const float kv_mem = red_kv[0][lane] + red_kv[1][lane] + red_kv[2][lane] + red_kv[3][lane];
-        const float v_val = float(qkv_t[v_off_base + v_col]);
         const float delta = (v_val - kv_mem) * beta;
 
-        const threadgroup float* qp = q_smem + k_base;
         float out_part = 0.0f;
-        #define HM_MTP_GDN_UPD_OUT(SV, OFF)                                \
+        #define HM_MTP_GDN_UPD_OUT(SV, IDX4)                               \
             do {                                                           \
-                (SV).x = fma(kp[(OFF) + 0u], delta, (SV).x);               \
-                out_part = fma((SV).x, qp[(OFF) + 0u], out_part);          \
-                (SV).y = fma(kp[(OFF) + 1u], delta, (SV).y);               \
-                out_part = fma((SV).y, qp[(OFF) + 1u], out_part);          \
-                (SV).z = fma(kp[(OFF) + 2u], delta, (SV).z);               \
-                out_part = fma((SV).z, qp[(OFF) + 2u], out_part);          \
-                (SV).w = fma(kp[(OFF) + 3u], delta, (SV).w);               \
-                out_part = fma((SV).w, qp[(OFF) + 3u], out_part);          \
+                const float4 kv4 = kp4[(IDX4)];                            \
+                const float4 qv4 = qp4[(IDX4)];                            \
+                (SV).x = fma(kv4.x, delta, (SV).x);                        \
+                out_part = fma((SV).x, qv4.x, out_part);                   \
+                (SV).y = fma(kv4.y, delta, (SV).y);                        \
+                out_part = fma((SV).y, qv4.y, out_part);                   \
+                (SV).z = fma(kv4.z, delta, (SV).z);                        \
+                out_part = fma((SV).z, qv4.z, out_part);                   \
+                (SV).w = fma(kv4.w, delta, (SV).w);                        \
+                out_part = fma((SV).w, qv4.w, out_part);                   \
             } while (0)
-        HM_MTP_GDN_UPD_OUT(s0,  0u); HM_MTP_GDN_UPD_OUT(s1,  4u);
-        HM_MTP_GDN_UPD_OUT(s2,  8u); HM_MTP_GDN_UPD_OUT(s3, 12u);
-        HM_MTP_GDN_UPD_OUT(s4, 16u); HM_MTP_GDN_UPD_OUT(s5, 20u);
-        HM_MTP_GDN_UPD_OUT(s6, 24u); HM_MTP_GDN_UPD_OUT(s7, 28u);
+        HM_MTP_GDN_UPD_OUT(s0, 0u); HM_MTP_GDN_UPD_OUT(s1, 1u);
+        HM_MTP_GDN_UPD_OUT(s2, 2u); HM_MTP_GDN_UPD_OUT(s3, 3u);
+        HM_MTP_GDN_UPD_OUT(s4, 4u); HM_MTP_GDN_UPD_OUT(s5, 5u);
+        HM_MTP_GDN_UPD_OUT(s6, 6u); HM_MTP_GDN_UPD_OUT(s7, 7u);
         #undef HM_MTP_GDN_UPD_OUT
 
         red_out[sgid][lane] = out_part;
@@ -636,9 +681,7 @@ kernel void hm_gdn_delta_recurrent_batched_hist(
             s_hist4[(k_base + 24u + c4) * 32u + v4_off] = hm_mtp_transpose4x4_simd(s6, c4);
             s_hist4[(k_base + 28u + c4) * 32u + v4_off] = hm_mtp_transpose4x4_simd(s7, c4);
         }
-        if (t + 1u < t_end) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
+        // No trailing barrier needed (same proof as hm_gdn_delta_recurrent_batched; S_hist_pool writes are disjoint per step_i).
     }
 
     // Coalesced 128-bit float4 store of updated 32x32 state slice ONCE back to Unified RAM
@@ -684,4 +727,284 @@ kernel void hm_gdn_state_rollback_batch(
     const ulong src_off = (ulong(slot_id) * ulong(a.hist_per_slot) + ulong(acc)) * ulong(a.u4_per_slot) + ulong(idx);
     const ulong dst_off = ulong(slot_id) * ulong(a.u4_per_slot) + ulong(idx);
     dst_state[dst_off] = src_hist[src_off];
+}
+
+// ----------------------------------------------------------------------------
+// 8. Zero-Copy 4-Ring Batched GDN Conv1d + Delta Recurrence (0 GPU Rollback Copies!)
+//    Each slot owns `ring_stride` (1 when MTP3 off, 4 when MTP3 on) contiguous
+//    state buffers indexed by `slot_id * ring_stride + ring_idx`.
+//    - Initial state is read from `cur_ring = (ring_stride == 4) ? (slot_rings[b] & 3) : 0`.
+//    - When `save_hist != 0 && ring_stride == 4`, post-step `step_i` (0..2, with t+1 < t_end)
+//      is written directly into ring slice `(cur_ring + 1 + step_i) & 3`.
+//    - Final post-loop state is written back to `cur_ring`.
+//    On speculative rejection with `num_accepted in {0, 1, 2}`, host simply advances
+//    `slot.gdn_ring_idx = (slot.gdn_ring_idx + 1 + num_accepted) & 3` in O(1) — ZERO copies!
+// ----------------------------------------------------------------------------
+struct GdnConvBatchedRingArgs {
+    uint num_slots;         // C (1..8)
+    uint conv_dim;          // 8192
+    uint src_stride;        // 12288 (Shared-X in_proj_qkvz) or 8192
+    uint kernel_sz;         // 4
+    uint conv_state_stride; // conv_dim * 3 (24576 bfloat elements per ring entry)
+    uint ring_stride;       // 1 (MTP3 off) or 4 (4-ring zero-copy rollback)
+    uint save_hist;         // 0 (prefill / non-spec) or 1 (speculative verify)
+    uint _pad0;
+};
+
+kernel void hm_gdn_conv1d_silu_batched_ring(
+    const device bfloat* qkvz_in [[buffer(0)]],       // [M_total, src_stride]
+    const device bfloat* conv_w [[buffer(1)]],        // [conv_dim, 4]
+    device bfloat* conv_state_pool [[buffer(2)]],     // [max_slots * ring_stride, conv_state_stride]
+    device bfloat* qkv_out [[buffer(3)]],             // [M_total, conv_dim]
+    const device uint* slot_ids [[buffer(4)]],        // [C]
+    const device uint* slot_rings [[buffer(5)]],      // [C] (active ring_idx in 0..ring_stride-1)
+    const device uint* slot_offsets [[buffer(6)]],    // [C + 1]
+    constant GdnConvBatchedRingArgs& a [[buffer(7)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint c = gid.x;
+    const uint b = gid.y;
+    if (c >= a.conv_dim || b >= a.num_slots) return;
+
+    const uint t_start = slot_offsets[b];
+    const uint t_end   = slot_offsets[b + 1u];
+    if (t_start >= t_end) return;
+
+    const uint slot_id = slot_ids[b];
+    const uint cur_ring = (a.ring_stride == 4u) ? (slot_rings[b] & 3u) : 0u;
+    const size_t base_slot = size_t(slot_id) * size_t(a.ring_stride);
+
+    // Single 64-bit coalesced load for conv_w[c, 0..3] (4x fewer weight load transactions, 0-ULP exact!)
+    const ushort4 cw4 = ((const device ushort4*)conv_w)[c];
+    const float w0 = float(as_type<bfloat>(cw4.x));
+    const float w1 = float(as_type<bfloat>(cw4.y));
+    const float w2 = float(as_type<bfloat>(cw4.z));
+    const float w3 = float(as_type<bfloat>(cw4.w));
+
+    device bfloat* st = conv_state_pool
+                      + (base_slot + size_t(cur_ring)) * size_t(a.conv_state_stride)
+                      + size_t(c) * 3u;
+    float s0 = float(st[0]);
+    float s1 = float(st[1]);
+    float s2 = float(st[2]);
+
+    const bool do_hist = (a.save_hist != 0u && a.ring_stride == 4u);
+
+    for (uint t = t_start; t < t_end; ++t) {
+        const float x = float(qkvz_in[size_t(t) * size_t(a.src_stride) + c]);
+        const float acc = fma(w0, s0, fma(w1, s1, fma(w2, s2, w3 * x)));
+        qkv_out[size_t(t) * size_t(a.conv_dim) + c] = bfloat(hm_mtp_silu(acc));
+        s0 = s1;
+        s1 = s2;
+        s2 = x;
+
+        const uint step_i = t - t_start;
+        if (do_hist && step_i < 3u && (t + 1u) < t_end) {
+            const uint dst_ring = (cur_ring + 1u + step_i) & 3u;
+            device bfloat* hs = conv_state_pool
+                              + (base_slot + size_t(dst_ring)) * size_t(a.conv_state_stride)
+                              + size_t(c) * 3u;
+            hs[0] = bfloat(s0);
+            hs[1] = bfloat(s1);
+            hs[2] = bfloat(s2);
+        }
+    }
+
+    st[0] = bfloat(s0);
+    st[1] = bfloat(s1);
+    st[2] = bfloat(s2);
+}
+
+struct GdnStepBatchedRingArgs {
+    uint num_slots;         // C (1..8)
+    uint num_k_heads;       // 16
+    uint num_v_heads;       // 32
+    uint head_dim;          // 128
+    uint conv_dim;          // 8192
+    uint ab_stride;         // 64
+    uint state_slot_stride; // num_v_heads * 128 * 128 (524288 floats = 2 MiB per ring entry)
+    float eps;              // 1e-6
+    uint ring_stride;       // 1 (MTP3 off) or 4 (4-ring zero-copy rollback)
+    uint save_hist;         // 0 (prefill / non-spec) or 1 (speculative verify)
+    uint _pad0;
+    uint _pad1;
+};
+
+kernel void hm_gdn_delta_recurrent_batched_ring(
+    const device bfloat* qkv_conv [[buffer(0)]],      // [M_total, conv_dim]
+    const device bfloat* ab_in [[buffer(1)]],         // [M_total, ab_stride]
+    const device bfloat* A_log [[buffer(2)]],         // [num_v_heads]
+    const device bfloat* dt_bias [[buffer(3)]],       // [num_v_heads]
+    device float* S_state_pool [[buffer(4)]],         // [max_slots * ring_stride, state_slot_stride] FP32
+    device bfloat* core_out [[buffer(5)]],            // [M_total, num_v_heads * 128]
+    const device uint* slot_ids [[buffer(6)]],        // [C]
+    const device uint* slot_rings [[buffer(7)]],      // [C]
+    const device uint* slot_offsets [[buffer(8)]],    // [C + 1]
+    constant GdnStepBatchedRingArgs& a [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint v_block = tgid.x;
+    const uint hv = tgid.y;
+    const uint b = tgid.z;
+    if (v_block >= 4u || hv >= a.num_v_heads || b >= a.num_slots) return;
+
+    const uint t_start = slot_offsets[b];
+    const uint t_end   = slot_offsets[b + 1u];
+    if (t_start >= t_end) return;
+
+    const uint slot_id = slot_ids[b];
+    const uint cur_ring = (a.ring_stride == 4u) ? (slot_rings[b] & 3u) : 0u;
+    const size_t base_slot = size_t(slot_id) * size_t(a.ring_stride);
+
+    const uint hk = hv / (a.num_v_heads / a.num_k_heads);
+    const uint v4 = lane & 7u;                            // 0..7 (8 float4 cols per 32-col v_block)
+    const uint c4 = lane >> 3u;                           // 0..3 (4 rows per float4 wave; also col offset 0..3)
+    const uint v_col = v_block * 32u + v4 * 4u + c4;      // 0..127 (bijection of v_block*32..v_block*32+31)
+    const uint k_base = sgid * 32u;
+
+    device float4* s_head4 = (device float4*)(
+        S_state_pool
+        + (base_slot + size_t(cur_ring)) * size_t(a.state_slot_stride)
+        + size_t(hv) * (128u * 128u));
+    const uint v4_off = v_block * 8u + v4;
+
+    // Coalesced 128-bit float4 load of 32x32 state slice + 4-shuffle transpose -> named SSA float4 s0..s7 (0 allocas!)
+    float4 s0 = hm_mtp_transpose4x4_simd(s_head4[(k_base +  0u + c4) * 32u + v4_off], c4);
+    float4 s1 = hm_mtp_transpose4x4_simd(s_head4[(k_base +  4u + c4) * 32u + v4_off], c4);
+    float4 s2 = hm_mtp_transpose4x4_simd(s_head4[(k_base +  8u + c4) * 32u + v4_off], c4);
+    float4 s3 = hm_mtp_transpose4x4_simd(s_head4[(k_base + 12u + c4) * 32u + v4_off], c4);
+    float4 s4 = hm_mtp_transpose4x4_simd(s_head4[(k_base + 16u + c4) * 32u + v4_off], c4);
+    float4 s5 = hm_mtp_transpose4x4_simd(s_head4[(k_base + 20u + c4) * 32u + v4_off], c4);
+    float4 s6 = hm_mtp_transpose4x4_simd(s_head4[(k_base + 24u + c4) * 32u + v4_off], c4);
+    float4 s7 = hm_mtp_transpose4x4_simd(s_head4[(k_base + 28u + c4) * 32u + v4_off], c4);
+
+    const float neg_exp_A = -exp(float(A_log[hv]));
+    const float dt_b = float(dt_bias[hv]);
+    const float inv_sqrt_d = rsqrt(float(a.head_dim));
+
+    alignas(16) threadgroup float q_smem[128];
+    alignas(16) threadgroup float k_smem[128];
+    threadgroup float sg_q_norm[4];
+    threadgroup float sg_k_norm[4];
+    threadgroup float red_kv[4][32];
+    threadgroup float red_out[4][32];
+
+    const uint q_off_base = hk * 128u;
+    const uint k_off_base = a.num_k_heads * 128u + hk * 128u;
+    const uint v_off_base = a.num_k_heads * 256u + hv * 128u;
+    const threadgroup float4* kp4 = (const threadgroup float4*)(k_smem + k_base);
+    const threadgroup float4* qp4 = (const threadgroup float4*)(q_smem + k_base);
+    const bool do_hist = (a.save_hist != 0u && a.ring_stride == 4u);
+
+    for (uint t = t_start; t < t_end; ++t) {
+        const device bfloat* qkv_t = qkv_conv + size_t(t) * size_t(a.conv_dim);
+        const device bfloat* ab_t = ab_in + size_t(t) * size_t(a.ab_stride);
+
+        const float qv = float(qkv_t[q_off_base + tid]);
+        const float kv = float(qkv_t[k_off_base + tid]);
+        const float v_val = float(qkv_t[v_off_base + v_col]);
+        const float a_val = float(ab_t[hv]);
+        const float b_val = float(ab_t[a.num_v_heads + hv]);
+
+        const float q_sq = simd_sum(qv * qv);
+        const float k_sq = simd_sum(kv * kv);
+        if (lane == 0u) {
+            sg_q_norm[sgid] = q_sq;
+            sg_k_norm[sgid] = k_sq;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float q_inv = rsqrt(sg_q_norm[0] + sg_q_norm[1] + sg_q_norm[2] + sg_q_norm[3] + a.eps) * inv_sqrt_d;
+        const float k_inv = rsqrt(sg_k_norm[0] + sg_k_norm[1] + sg_k_norm[2] + sg_k_norm[3] + a.eps);
+
+        q_smem[tid] = qv * q_inv;
+        k_smem[tid] = kv * k_inv;
+
+        const float g_val = neg_exp_A * hm_mtp_softplus(a_val + dt_b);
+        const float decay = exp(g_val);
+        const float beta  = hm_mtp_sigmoid(b_val);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float kv_part = 0.0f;
+        #define HM_MTP_GDN_DECAY_KV(SV, IDX4)                              \
+            do {                                                           \
+                const float4 kv4 = kp4[(IDX4)];                            \
+                (SV) *= decay;                                             \
+                kv_part = fma((SV).x, kv4.x, kv_part);                     \
+                kv_part = fma((SV).y, kv4.y, kv_part);                     \
+                kv_part = fma((SV).z, kv4.z, kv_part);                     \
+                kv_part = fma((SV).w, kv4.w, kv_part);                     \
+            } while (0)
+        HM_MTP_GDN_DECAY_KV(s0, 0u); HM_MTP_GDN_DECAY_KV(s1, 1u);
+        HM_MTP_GDN_DECAY_KV(s2, 2u); HM_MTP_GDN_DECAY_KV(s3, 3u);
+        HM_MTP_GDN_DECAY_KV(s4, 4u); HM_MTP_GDN_DECAY_KV(s5, 5u);
+        HM_MTP_GDN_DECAY_KV(s6, 6u); HM_MTP_GDN_DECAY_KV(s7, 7u);
+        #undef HM_MTP_GDN_DECAY_KV
+
+        red_kv[sgid][lane] = kv_part;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const float kv_mem = red_kv[0][lane] + red_kv[1][lane] + red_kv[2][lane] + red_kv[3][lane];
+        const float delta = (v_val - kv_mem) * beta;
+
+        float out_part = 0.0f;
+        #define HM_MTP_GDN_UPD_OUT(SV, IDX4)                               \
+            do {                                                           \
+                const float4 kv4 = kp4[(IDX4)];                            \
+                const float4 qv4 = qp4[(IDX4)];                            \
+                (SV).x = fma(kv4.x, delta, (SV).x);                        \
+                out_part = fma((SV).x, qv4.x, out_part);                   \
+                (SV).y = fma(kv4.y, delta, (SV).y);                        \
+                out_part = fma((SV).y, qv4.y, out_part);                   \
+                (SV).z = fma(kv4.z, delta, (SV).z);                        \
+                out_part = fma((SV).z, qv4.z, out_part);                   \
+                (SV).w = fma(kv4.w, delta, (SV).w);                        \
+                out_part = fma((SV).w, qv4.w, out_part);                   \
+            } while (0)
+        HM_MTP_GDN_UPD_OUT(s0, 0u); HM_MTP_GDN_UPD_OUT(s1, 1u);
+        HM_MTP_GDN_UPD_OUT(s2, 2u); HM_MTP_GDN_UPD_OUT(s3, 3u);
+        HM_MTP_GDN_UPD_OUT(s4, 4u); HM_MTP_GDN_UPD_OUT(s5, 5u);
+        HM_MTP_GDN_UPD_OUT(s6, 6u); HM_MTP_GDN_UPD_OUT(s7, 7u);
+        #undef HM_MTP_GDN_UPD_OUT
+
+        red_out[sgid][lane] = out_part;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sgid == 0u) {
+            const float out_v = red_out[0][lane] + red_out[1][lane] + red_out[2][lane] + red_out[3][lane];
+            core_out[size_t(t) * size_t(a.num_v_heads * 128u) + size_t(hv) * 128u + v_col] = bfloat(out_v);
+        }
+
+        const uint step_i = t - t_start;
+        if (do_hist && step_i < 3u && (t + 1u) < t_end) {
+            // Coalesced 128-bit float4 snapshot into disjoint ring slice (cur_ring + 1 + step_i) & 3
+            const uint dst_ring = (cur_ring + 1u + step_i) & 3u;
+            device float4* s_hist4 = (device float4*)(
+                S_state_pool
+                + (base_slot + size_t(dst_ring)) * size_t(a.state_slot_stride)
+                + size_t(hv) * (128u * 128u));
+            s_hist4[(k_base +  0u + c4) * 32u + v4_off] = hm_mtp_transpose4x4_simd(s0, c4);
+            s_hist4[(k_base +  4u + c4) * 32u + v4_off] = hm_mtp_transpose4x4_simd(s1, c4);
+            s_hist4[(k_base +  8u + c4) * 32u + v4_off] = hm_mtp_transpose4x4_simd(s2, c4);
+            s_hist4[(k_base + 12u + c4) * 32u + v4_off] = hm_mtp_transpose4x4_simd(s3, c4);
+            s_hist4[(k_base + 16u + c4) * 32u + v4_off] = hm_mtp_transpose4x4_simd(s4, c4);
+            s_hist4[(k_base + 20u + c4) * 32u + v4_off] = hm_mtp_transpose4x4_simd(s5, c4);
+            s_hist4[(k_base + 24u + c4) * 32u + v4_off] = hm_mtp_transpose4x4_simd(s6, c4);
+            s_hist4[(k_base + 28u + c4) * 32u + v4_off] = hm_mtp_transpose4x4_simd(s7, c4);
+        }
+        // No trailing barrier needed: ring slices (cur_ring + 1 + step_i) & 3 are disjoint from cur_ring and each other.
+    }
+
+    // Coalesced 128-bit float4 store of final 32x32 state slice ONCE back to active cur_ring
+    s_head4[(k_base +  0u + c4) * 32u + v4_off] = hm_mtp_transpose4x4_simd(s0, c4);
+    s_head4[(k_base +  4u + c4) * 32u + v4_off] = hm_mtp_transpose4x4_simd(s1, c4);
+    s_head4[(k_base +  8u + c4) * 32u + v4_off] = hm_mtp_transpose4x4_simd(s2, c4);
+    s_head4[(k_base + 12u + c4) * 32u + v4_off] = hm_mtp_transpose4x4_simd(s3, c4);
+    s_head4[(k_base + 16u + c4) * 32u + v4_off] = hm_mtp_transpose4x4_simd(s4, c4);
+    s_head4[(k_base + 20u + c4) * 32u + v4_off] = hm_mtp_transpose4x4_simd(s5, c4);
+    s_head4[(k_base + 24u + c4) * 32u + v4_off] = hm_mtp_transpose4x4_simd(s6, c4);
+    s_head4[(k_base + 28u + c4) * 32u + v4_off] = hm_mtp_transpose4x4_simd(s7, c4);
 }
