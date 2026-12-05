@@ -95,6 +95,9 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) cfg.model_dir = argv[++i];
+        else if (a == "--metallib" && i + 1 < argc) cfg.metallib_path = argv[++i];
+        else if (a == "--no-hc-a8") cfg.quantize_hc_affine8 = false;
+        else if (a == "--no-mtp-a4") cfg.mtp3_affine4_draft_head = false;
     }
 
     std::error_code ec;

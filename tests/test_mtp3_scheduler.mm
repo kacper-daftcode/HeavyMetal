@@ -759,9 +759,61 @@ static void test_real_mtp3_drafter(const hm::MetalContext& ctx, const std::files
     std::printf("    min=%.3f ms  median=%.3f ms  avg=%.3f ms  (%.3f ms / draft token)\n",
                 times_ms.front(), times_ms[ITERS / 2], avg_ms, times_ms[ITERS / 2] / 3.0);
 
-    // 2E. Verify Mtp3Drafter::draft_k_batch (C=4, K=3):
-    //     both greedy AND stochastic (return_dists=true) match single-slot draft_k token-for-token!
+    // 2E. Verify Mtp3Drafter::draft_k_batch parity:
+    //     - 2E-0: C=2, K=3 greedy parity on default Affine4 draft lm_head (adaptive threshold M <= 2)
+    //     - 2E-1..3: C=4, K=3 greedy + stochastic parity on exact Affine8 draft lm_head (use_affine4_draft_head = false)
     {
+        // 2E-0: C=2 greedy parity under default Affine4 draft head (M <= 2)
+        {
+            constexpr uint32_t BC2 = 2;
+            constexpr uint32_t BK = 3;
+            const std::array<uint32_t, BC2> lens2 = {10u, 12u};
+            const std::array<int32_t, BC2> toks2 = {9707, 279};
+            const std::array<uint32_t, BC2> ord2 = {1u, 0u};
+            std::array<std::vector<hm::bf16_t>, BC2> h2;
+            std::mt19937 r2g(4242);
+            std::normal_distribution<float> n2d(0.0f, 0.5f);
+            for (uint32_t s = 0; s < BC2; ++s) {
+                drafter.reset(s);
+                std::vector<hm::bf16_t> hp(size_t(lens2[s]) * 8192u);
+                for (auto& v : hp) v = hm::float_to_bf16_rne(n2d(r2g));
+                std::vector<int32_t> pt(lens2[s]);
+                for (uint32_t t = 0; t < lens2[s]; ++t) pt[t] = static_cast<int32_t>(300 + s * 70 + t * 13);
+                drafter.prefill_mtp(hp.data(), pt.data(), lens2[s], 0, s);
+                h2[s].resize(8192u);
+                for (auto& v : h2[s]) v = hm::float_to_bf16_rne(n2d(r2g));
+            }
+            std::array<hm::MtpDraftResult, BC2> s2;
+            for (uint32_t i = 0; i < BC2; ++i) {
+                const uint32_t sid = ord2[i];
+                s2[i] = drafter.draft_k(h2[sid].data(), toks2[sid], lens2[sid], BK, false, nullptr, nullptr, nullptr, sid);
+            }
+            for (uint32_t s = 0; s < BC2; ++s) drafter.rollback_to(lens2[s], s);
+            std::vector<hm::MtpBatchDraftItem> it2(BC2);
+            for (uint32_t i = 0; i < BC2; ++i) {
+                const uint32_t sid = ord2[i];
+                it2[i].slot_id = sid;
+                it2[i].h_last_4stream = h2[sid].data();
+                it2[i].committed_token = toks2[sid];
+                it2[i].pos = lens2[sid];
+                it2[i].k = BK;
+            }
+            auto b2 = drafter.draft_k_batch(it2);
+            for (uint32_t i = 0; i < BC2; ++i) {
+                CHECK_TRUE(b2[i].draft_tokens == s2[i].draft_tokens,
+                           "draft_k_batch (C=2 Affine4) greedy tokens diverged from single-slot draft_k!");
+            }
+            std::printf("  Mtp3Drafter::draft_k_batch Affine4 (C=2, K=3): 6/6 exact token match vs draft_k (%.3f ms): PASS\n",
+                        b2[0].draft_ms);
+        }
+
+        // Exact Affine8 drafter for C=4 single-vs-batch parity (adaptive mode uses A4 for M<=2 and A8 for M>=3)
+        hm::Mtp3Config mcfg_a8 = mcfg;
+        mcfg_a8.use_affine4_draft_head = false;
+        hm::Mtp3Drafter drafter_a8;
+        drafter_a8.init(ctx, loader, mcfg_a8);
+        auto& dref = drafter_a8;
+
         constexpr uint32_t BC = 4;
         constexpr uint32_t BK = 3;
         const std::array<uint32_t, BC> slot_prefill_lens = {10u, 12u, 8u, 11u};
@@ -773,7 +825,7 @@ static void test_real_mtp3_drafter(const hm::MetalContext& ctx, const std::files
         std::normal_distribution<float> bnd(0.0f, 0.5f);
 
         for (uint32_t s = 0; s < BC; ++s) {
-            drafter.reset(s);
+            dref.reset(s);
             const uint32_t plen = slot_prefill_lens[s];
             std::vector<hm::bf16_t> h_pref(size_t(plen) * 8192u);
             for (auto& v : h_pref) v = hm::float_to_bf16_rne(bnd(brng));
@@ -781,8 +833,8 @@ static void test_real_mtp3_drafter(const hm::MetalContext& ctx, const std::files
             for (uint32_t t = 0; t < plen; ++t) {
                 p_toks[t] = static_cast<int32_t>(500 + s * 100 + t * 17);
             }
-            drafter.prefill_mtp(h_pref.data(), p_toks.data(), plen, /*past_len=*/0, /*slot_id=*/s);
-            CHECK_TRUE(drafter.seq_len(s) == plen, "draft_k_batch prefill_mtp seq_len mismatch");
+            dref.prefill_mtp(h_pref.data(), p_toks.data(), plen, /*past_len=*/0, /*slot_id=*/s);
+            CHECK_TRUE(dref.seq_len(s) == plen, "draft_k_batch prefill_mtp seq_len mismatch");
 
             slot_h_last[s].resize(8192u);
             for (auto& v : slot_h_last[s]) v = hm::float_to_bf16_rne(bnd(brng));
@@ -792,12 +844,12 @@ static void test_real_mtp3_drafter(const hm::MetalContext& ctx, const std::files
         std::array<hm::MtpDraftResult, BC> single_greedy;
         for (uint32_t i = 0; i < BC; ++i) {
             const uint32_t sid = batch_order[i];
-            single_greedy[i] = drafter.draft_k(
+            single_greedy[i] = dref.draft_k(
                 slot_h_last[sid].data(), slot_committed_toks[sid], slot_prefill_lens[sid],
                 BK, /*return_logits=*/false, nullptr, nullptr, nullptr, sid);
             CHECK_TRUE(single_greedy[i].draft_tokens.size() == BK, "Single greedy draft_k size != 3");
         }
-        for (uint32_t s = 0; s < BC; ++s) drafter.rollback_to(slot_prefill_lens[s], s);
+        for (uint32_t s = 0; s < BC; ++s) dref.rollback_to(slot_prefill_lens[s], s);
 
         std::vector<hm::MtpBatchDraftItem> greedy_items(BC);
         for (uint32_t i = 0; i < BC; ++i) {
@@ -810,12 +862,12 @@ static void test_real_mtp3_drafter(const hm::MetalContext& ctx, const std::files
             greedy_items[i].return_logits = false;
             greedy_items[i].return_dists = false;
         }
-        auto batch_greedy = drafter.draft_k_batch(greedy_items);
+        auto batch_greedy = dref.draft_k_batch(greedy_items);
         CHECK_TRUE(batch_greedy.size() == BC, "draft_k_batch greedy returned wrong result count");
 
         for (uint32_t i = 0; i < BC; ++i) {
             const uint32_t sid = batch_order[i];
-            CHECK_TRUE(drafter.seq_len(sid) == slot_prefill_lens[sid] + BK,
+            CHECK_TRUE(dref.seq_len(sid) == slot_prefill_lens[sid] + BK,
                        "draft_k_batch greedy seq_len did not advance by K=3");
             CHECK_TRUE(batch_greedy[i].draft_logits.empty(),
                        "draft_k_batch greedy should not allocate draft_logits when return_logits=false");
@@ -839,19 +891,19 @@ static void test_real_mtp3_drafter(const hm::MetalContext& ctx, const std::files
         sp_exact.top_k = 20;
         sp_exact.top_p = 0.95f;
 
-        for (uint32_t s = 0; s < BC; ++s) drafter.rollback_to(slot_prefill_lens[s], s);
+        for (uint32_t s = 0; s < BC; ++s) dref.rollback_to(slot_prefill_lens[s], s);
         std::array<hm::MtpDraftResult, BC> single_stoch;
         for (uint32_t i = 0; i < BC; ++i) {
             const uint32_t sid = batch_order[i];
             std::mt19937_64 s_rng(54321ull + sid);
-            single_stoch[i] = drafter.draft_k(
+            single_stoch[i] = dref.draft_k(
                 slot_h_last[sid].data(), slot_committed_toks[sid], slot_prefill_lens[sid],
                 BK, /*return_logits=*/false, &sp_exact, &s_rng, nullptr, sid);
             CHECK_TRUE(single_stoch[i].draft_tokens.size() == BK, "Single stochastic draft_k size != 3");
             CHECK_TRUE(single_stoch[i].draft_dists.size() == BK, "Single stochastic draft_dists size != 3");
         }
 
-        for (uint32_t s = 0; s < BC; ++s) drafter.rollback_to(slot_prefill_lens[s], s);
+        for (uint32_t s = 0; s < BC; ++s) dref.rollback_to(slot_prefill_lens[s], s);
         std::array<std::mt19937_64, BC> batch_rngs;
         std::vector<hm::MtpBatchDraftItem> stoch_items(BC);
         for (uint32_t i = 0; i < BC; ++i) {
@@ -867,12 +919,12 @@ static void test_real_mtp3_drafter(const hm::MetalContext& ctx, const std::files
             stoch_items[i].sampling = &sp_exact;
             stoch_items[i].rng = &batch_rngs[i];
         }
-        auto batch_stoch = drafter.draft_k_batch(stoch_items);
+        auto batch_stoch = dref.draft_k_batch(stoch_items);
         CHECK_TRUE(batch_stoch.size() == BC, "draft_k_batch stochastic returned wrong result count");
 
         for (uint32_t i = 0; i < BC; ++i) {
             const uint32_t sid = batch_order[i];
-            CHECK_TRUE(drafter.seq_len(sid) == slot_prefill_lens[sid] + BK,
+            CHECK_TRUE(dref.seq_len(sid) == slot_prefill_lens[sid] + BK,
                        "draft_k_batch stochastic seq_len mismatch");
             CHECK_TRUE(batch_stoch[i].draft_logits.empty(),
                        "draft_k_batch with return_dists=true must NOT allocate draft_logits");
@@ -899,24 +951,24 @@ static void test_real_mtp3_drafter(const hm::MetalContext& ctx, const std::files
         sp_hi.top_k = 20;
         sp_hi.top_p = 0.95f;
 
-        for (uint32_t s = 0; s < BC; ++s) drafter.rollback_to(slot_prefill_lens[s], s);
+        for (uint32_t s = 0; s < BC; ++s) dref.rollback_to(slot_prefill_lens[s], s);
         std::array<hm::MtpDraftResult, BC> single_hi;
         for (uint32_t i = 0; i < BC; ++i) {
             const uint32_t sid = batch_order[i];
             std::mt19937_64 hrng(77777ull + sid);
-            single_hi[i] = drafter.draft_k(
+            single_hi[i] = dref.draft_k(
                 slot_h_last[sid].data(), slot_committed_toks[sid], slot_prefill_lens[sid],
                 BK, /*return_logits=*/false, &sp_hi, &hrng, nullptr, sid);
         }
 
-        for (uint32_t s = 0; s < BC; ++s) drafter.rollback_to(slot_prefill_lens[s], s);
+        for (uint32_t s = 0; s < BC; ++s) dref.rollback_to(slot_prefill_lens[s], s);
         for (uint32_t i = 0; i < BC; ++i) {
             const uint32_t sid = batch_order[i];
             batch_rngs[i].seed(77777ull + sid);
             stoch_items[i].sampling = &sp_hi;
             stoch_items[i].rng = &batch_rngs[i];
         }
-        auto batch_hi = drafter.draft_k_batch(stoch_items);
+        auto batch_hi = dref.draft_k_batch(stoch_items);
         double max_step0_tv = 0.0;
         for (uint32_t i = 0; i < BC; ++i) {
             CHECK_TRUE(batch_hi[i].draft_logits.empty(), "High-temp return_dists=true must omit draft_logits");

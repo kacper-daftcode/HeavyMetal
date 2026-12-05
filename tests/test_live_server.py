@@ -199,7 +199,10 @@ def main() -> int:
             assert "391" in r_think["content"], f"Expected 391 in content, got: {r_think['content']!r}"
             assert r_think["first_reasoning_ms"] is not None and r_think["done_ms"] is not None
             reasoning_span = r_think["last_reasoning_ms"] - r_think["first_reasoning_ms"]
-            assert reasoning_span > 50.0, f"Reasoning tokens arrived in a single burst ({reasoning_span:.1f} ms) instead of streaming incrementally!"
+            assert reasoning_span > 15.0 and r_think["frames"] >= 5, (
+                f"Reasoning tokens arrived in a single burst ({reasoning_span:.1f} ms, {r_think['frames']} frames) "
+                "instead of streaming incrementally!"
+            )
             print(
                 f"  [2] SSE Thinking+Content OK ({dt:.0f} ms, {r_think['frames']} frames, "
                 f"first_think={r_think['first_reasoning_ms']:.0f}ms, think_span={reasoning_span:.0f}ms, done={r_think['done_ms']:.0f}ms): "

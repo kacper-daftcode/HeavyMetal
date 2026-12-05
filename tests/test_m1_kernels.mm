@@ -150,7 +150,7 @@ static void test_engine2_dense(const hm::MetalContext& ctx) {
             [enc setBytes:&args length:sizeof(args) atIndex:5];
 
             if (std::string(kname).find("gemv") != std::string::npos) {
-                [enc dispatchThreadgroups:MTLSizeMake((N + 3) / 4, 1, 1)
+                [enc dispatchThreadgroups:MTLSizeMake((N + 7) / 8, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             } else if (std::string(kname).find("m16") != std::string::npos) {
                 [enc dispatchThreadgroups:MTLSizeMake((N + 63) / 64, (M + 15) / 16, 1)
@@ -177,6 +177,7 @@ static void test_engine2_dense(const hm::MetalContext& ctx) {
 
     run_m(1, "hm_affine8_gemv_m1", 0.99999);
     run_m(4, "hm_affine8_gemv_m4", 0.99999);
+    run_m(8, "hm_affine8_gemv_m8", 0.99999);
     run_m(8, "hm_affine8_nax_bf16_m16", 0.99999);
     run_m(16, "hm_affine8_nax_bf16_m16", 0.99999);
     run_m(64, "hm_affine8_nax_bf16_m64", 0.99999);
@@ -328,6 +329,132 @@ static void test_engine2_dense(const hm::MetalContext& ctx) {
 
         check_deq_fast(512, 512, 0, "hm_dequant_affine8_g64_fast (ng=4096)");
         check_deq_fast(257, 256, 1027, "hm_dequant_affine8_g64_fast (ng=1027 tail)");
+    }
+
+    // Odd-N tail + 0-bit-diff parity check across M=1, M=4, M=8 for AFFINE8 & AFFINE4 GEMV (NR=2)
+    {
+        hm::KernelDispatcher kd(ctx);
+        const uint32_t N_odd = 515u, K_odd = 512u;
+        std::vector<hm::bf16_t> w_bf(size_t(N_odd) * K_odd);
+        for (auto& v : w_bf) v = hm::float_to_bf16_rne(nd(rng));
+        std::vector<uint8_t> wq(size_t(N_odd) * K_odd);
+        std::vector<hm::AffineScaleBias> wsb(size_t(N_odd) * (K_odd / 64u));
+        hm::quantize_rows_affine8(w_bf.data(), N_odd, K_odd, wq.data(), wsb.data());
+
+        std::vector<float> w_ref(size_t(N_odd) * K_odd);
+        for (size_t g = 0; g < wsb.size(); ++g) {
+            hm::bf16_t tmp[64];
+            hm::dequantize_affine8_group(wq.data() + g * 64u, wsb[g], tmp);
+            for (int i = 0; i < 64; ++i) w_ref[g * 64u + size_t(i)] = hm::bf16_to_float(tmp[i]);
+        }
+
+        const uint64_t sb_off = (uint64_t(wq.size()) + 63ull) & ~63ull;
+        const size_t sb_bytes = wsb.size() * sizeof(hm::AffineScaleBias);
+        id<MTLBuffer> bWpack = make_buf(dev, nullptr, size_t(sb_off) + sb_bytes);
+        std::memcpy([bWpack contents], wq.data(), wq.size());
+        std::memcpy(static_cast<uint8_t*>([bWpack contents]) + sb_off, wsb.data(), sb_bytes);
+
+        hm::HmqTensorEntry e_a8;
+        e_a8.name = "test.a8_odd";
+        e_a8.dtype = hm::DType::AFFINE8_G64;
+        e_a8.shape = {int64_t(N_odd), int64_t(K_odd)};
+        hm::LoadedTensor lt_a8{&e_a8, nullptr, nullptr, (__bridge void*)bWpack, 0ull, sb_off};
+
+        // Re-quantize to AFFINE4_G64 on GPU
+        id<MTLBuffer> bWq4 = make_buf(dev, nullptr, size_t(N_odd) * (K_odd / 2u));
+        id<MTLBuffer> bWsb4 = make_buf(dev, nullptr, sb_bytes);
+        hm::QuantizedAffine4Matrix w_a4{
+            (__bridge void*)bWq4, (__bridge void*)bWsb4, 0ull, 0ull, N_odd, K_odd
+        };
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            kd.encode_requant_affine8_to_affine4((__bridge void*)enc, lt_a8, w_a4);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+
+        // Exact CPU dequant of AFFINE4_G64 weights
+        std::vector<float> w4_ref(size_t(N_odd) * K_odd);
+        const auto* q4p = static_cast<const uint8_t*>([bWq4 contents]);
+        const auto* sb4p = static_cast<const hm::AffineScaleBias*>([bWsb4 contents]);
+        for (uint32_t r = 0; r < N_odd; ++r) {
+            for (uint32_t g = 0; g < K_odd / 64u; ++g) {
+                const size_t gi = size_t(r) * (K_odd / 64u) + g;
+                const float sc = hm::bf16_to_float(sb4p[gi].scale);
+                const float bi = hm::bf16_to_float(sb4p[gi].bias);
+                for (uint32_t c = 0; c < 64u; ++c) {
+                    const uint8_t byte = q4p[gi * 32u + (c >> 1u)];
+                    const uint32_t nib = (c & 1u) ? (byte >> 4u) : (byte & 0xFu);
+                    w4_ref[size_t(r) * K_odd + g * 64u + c] = float(nib) * sc + bi;
+                }
+            }
+        }
+
+        std::vector<hm::bf16_t> x0(K_odd);
+        for (auto& v : x0) v = hm::float_to_bf16_rne(nd(rng));
+        std::vector<float> ref_a8(N_odd, 0.0f), ref_a4(N_odd, 0.0f);
+        for (uint32_t r = 0; r < N_odd; ++r) {
+            float acc8 = 0.0f, acc4 = 0.0f;
+            for (uint32_t k = 0; k < K_odd; ++k) {
+                const float xv = hm::bf16_to_float(x0[k]);
+                acc8 += xv * w_ref[size_t(r) * K_odd + k];
+                acc4 += xv * w4_ref[size_t(r) * K_odd + k];
+            }
+            ref_a8[r] = acc8;
+            ref_a4[r] = acc4;
+        }
+
+        auto run_gemv_parity = [&](bool is_a4) {
+            std::vector<uint32_t> y1_bits(N_odd);
+            for (uint32_t M : {1u, 4u, 8u}) {
+                std::vector<hm::bf16_t> x_rep(size_t(M) * K_odd);
+                for (uint32_t m = 0; m < M; ++m) {
+                    std::memcpy(x_rep.data() + size_t(m) * K_odd, x0.data(), K_odd * 2u);
+                }
+                id<MTLBuffer> bX = make_buf(dev, x_rep.data(), x_rep.size() * 2u);
+                id<MTLBuffer> bYf = make_buf(dev, nullptr, size_t(M) * N_odd * 4u);
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                if (is_a4) {
+                    kd.encode_affine4_linear((__bridge void*)enc, (__bridge void*)bX, 0, w_a4, nullptr, 0, (__bridge void*)bYf, 0, M, true);
+                } else {
+                    kd.encode_affine8_linear((__bridge void*)enc, (__bridge void*)bX, 0, lt_a8, nullptr, 0, (__bridge void*)bYf, 0, M, true);
+                }
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+
+                std::vector<float> got_row0(N_odd);
+                std::memcpy(got_row0.data(), [bYf contents], N_odd * 4u);
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "%s N=515 odd-tail (M=%u)",
+                              is_a4 ? "hm_affine4_gemv" : "hm_affine8_gemv", M);
+                CHECK_COS(lbl, is_a4 ? ref_a4 : ref_a8, got_row0, 0.99999);
+
+                const auto* got_bits = static_cast<const uint32_t*>([bYf contents]);
+                if (M == 1u) {
+                    std::memcpy(y1_bits.data(), got_bits, N_odd * 4u);
+                } else {
+                    size_t diffs = 0;
+                    for (uint32_t m = 0; m < M; ++m) {
+                        for (uint32_t r = 0; r < N_odd; ++r) {
+                            if (got_bits[size_t(m) * N_odd + r] != y1_bits[r]) ++diffs;
+                        }
+                    }
+                    std::snprintf(lbl, sizeof(lbl), "%s M=1 vs M=%u parity",
+                                  is_a4 ? "hm_affine4_gemv" : "hm_affine8_gemv", M);
+                    std::printf("  %-44s bit_diffs=%zu / %u\n", lbl, diffs, M * N_odd);
+                    if (diffs != 0) {
+                        std::fprintf(stderr, "FAILED %s: expected 0 bit diffs, got %zu\n", lbl, diffs);
+                        std::exit(1);
+                    }
+                }
+            }
+        };
+        run_gemv_parity(false);
+        run_gemv_parity(true);
     }
 }
 
@@ -570,6 +697,228 @@ static void test_engine1_moe(const hm::MetalContext& ctx, bool is_6b, uint32_t M
     char lbl[96];
     std::snprintf(lbl, sizeof(lbl), "MoE %s (M=%u, nax_th=%u)", is_6b ? "affine6" : "affine8", M, nax_thresh);
     CHECK_COS(lbl, ref_out, got, 0.9998);
+}
+
+// Verify real Qwen4 K=512 half-simdgroup moe_down fast path + 0-ULP cnt==1 vs cnt==4 parity!
+static void test_engine1_moe_k512_parity(const hm::MetalContext& ctx, bool is_6b) {
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
+    id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)ctx.mtl_queue_raw();
+
+    const uint32_t E = 16, H = 512, I = 512, TOPK = 8, nax_thresh = 8;
+    std::mt19937 rng(is_6b ? 51206 : 51208);
+    std::normal_distribution<float> nd(0.0f, 0.12f);
+
+    std::vector<hm::bf16_t> x0_bf(H), sh0_bf(H), W_gate_bf(E * H), W_sg_bf(H);
+    std::vector<hm::bf16_t> W_gu_bf(size_t(E) * 2 * I * H), W_dn_bf(size_t(E) * H * I);
+    for (auto& v : x0_bf) v = hm::float_to_bf16_rne(nd(rng));
+    for (auto& v : sh0_bf) v = hm::float_to_bf16_rne(nd(rng));
+    for (auto& v : W_gate_bf) v = hm::float_to_bf16_rne(nd(rng));
+    for (auto& v : W_sg_bf) v = hm::float_to_bf16_rne(nd(rng));
+    for (auto& v : W_gu_bf) v = hm::float_to_bf16_rne(nd(rng));
+    for (auto& v : W_dn_bf) v = hm::float_to_bf16_rne(nd(rng));
+
+    const size_t grp_bytes = is_6b ? hm::kAffine6GroupBytes : hm::kAffine8GroupBytes;
+    const size_t gu_groups = size_t(E) * 2 * I * (H / 64);
+    const size_t dn_groups = size_t(E) * H * (I / 64);
+    std::vector<uint8_t> W_gu_q(gu_groups * grp_bytes), W_dn_q(dn_groups * grp_bytes);
+    std::vector<hm::AffineScaleBias> W_gu_sb(gu_groups), W_dn_sb(dn_groups);
+    if (is_6b) {
+        hm::quantize_rows_affine6(W_gu_bf.data(), E * 2 * I, H, W_gu_q.data(), W_gu_sb.data());
+        hm::quantize_rows_affine6(W_dn_bf.data(), E * H, I, W_dn_q.data(), W_dn_sb.data());
+    } else {
+        hm::quantize_rows_affine8(W_gu_bf.data(), E * 2 * I, H, W_gu_q.data(), W_gu_sb.data());
+        hm::quantize_rows_affine8(W_dn_bf.data(), E * H, I, W_dn_q.data(), W_dn_sb.data());
+    }
+
+    auto deq_all = [&](const std::vector<uint8_t>& wq, const std::vector<hm::AffineScaleBias>& sb, size_t ng) {
+        std::vector<float> out(ng * 64);
+        for (size_t g = 0; g < ng; ++g) {
+            hm::bf16_t tmp[64];
+            if (is_6b) hm::dequantize_affine6_group(wq.data() + g * grp_bytes, sb[g], tmp);
+            else hm::dequantize_affine8_group(wq.data() + g * grp_bytes, sb[g], tmp);
+            for (int i = 0; i < 64; ++i) out[g * 64 + i] = hm::bf16_to_float(tmp[i]);
+        }
+        return out;
+    };
+    auto W_gu_ref = deq_all(W_gu_q, W_gu_sb, gu_groups);
+    auto W_dn_ref = deq_all(W_dn_q, W_dn_sb, dn_groups);
+
+    // Exact CPU reference for single token x0
+    std::vector<float> ref_out(H, 0.0f);
+    {
+        std::vector<float> logits(E, 0.0f);
+        float max_l = -1e30f;
+        for (uint32_t e = 0; e < E; ++e) {
+            float acc = 0.0f;
+            for (uint32_t k = 0; k < H; ++k) acc += hm::bf16_to_float(x0_bf[k]) * hm::bf16_to_float(W_gate_bf[e * H + k]);
+            logits[e] = acc;
+            max_l = std::max(max_l, acc);
+        }
+        float sum_e = 0.0f;
+        std::vector<float> probs(E);
+        for (uint32_t e = 0; e < E; ++e) { probs[e] = std::exp(logits[e] - max_l); sum_e += probs[e]; }
+        for (uint32_t e = 0; e < E; ++e) probs[e] /= sum_e;
+        std::vector<uint32_t> order(E);
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return probs[a] > probs[b]; });
+        float wsum = 0.0f;
+        for (uint32_t k = 0; k < TOPK; ++k) wsum += probs[order[k]];
+        float sg_dot = 0.0f;
+        for (uint32_t k = 0; k < H; ++k) sg_dot += hm::bf16_to_float(x0_bf[k]) * hm::bf16_to_float(W_sg_bf[k]);
+        float sg = cpu_sigmoid(sg_dot);
+        for (uint32_t k = 0; k < TOPK; ++k) {
+            uint32_t e = order[k];
+            float rw = hm::bf16_to_float(hm::float_to_bf16_rne(probs[e] / wsum));
+            std::vector<float> mid(I);
+            for (uint32_t r = 0; r < I; ++r) {
+                float gv = 0.0f, uv = 0.0f;
+                const float* wg = W_gu_ref.data() + (size_t(e) * 2 * I + r) * H;
+                const float* wu = W_gu_ref.data() + (size_t(e) * 2 * I + I + r) * H;
+                for (uint32_t c = 0; c < H; ++c) {
+                    float xv = hm::bf16_to_float(x0_bf[c]);
+                    gv += xv * wg[c];
+                    uv += xv * wu[c];
+                }
+                mid[r] = cpu_silu(gv) * uv;
+            }
+            for (uint32_t d = 0; d < H; ++d) {
+                float acc = 0.0f;
+                const float* wd = W_dn_ref.data() + (size_t(e) * H + d) * I;
+                for (uint32_t r = 0; r < I; ++r) acc += mid[r] * wd[r];
+                ref_out[d] += acc * rw;
+            }
+        }
+        for (uint32_t d = 0; d < H; ++d) ref_out[d] += sg * hm::bf16_to_float(sh0_bf[d]);
+    }
+
+    id<MTLBuffer> bWgate = make_buf(dev, W_gate_bf.data(), W_gate_bf.size() * 2);
+    id<MTLBuffer> bWsg = make_buf(dev, W_sg_bf.data(), W_sg_bf.size() * 2);
+    id<MTLBuffer> bWguQ = make_buf(dev, W_gu_q.data(), W_gu_q.size());
+    id<MTLBuffer> bWguSB = make_buf(dev, W_gu_sb.data(), W_gu_sb.size() * 4);
+    id<MTLBuffer> bWdnQ = make_buf(dev, W_dn_q.data(), W_dn_q.size());
+    id<MTLBuffer> bWdnSB = make_buf(dev, W_dn_sb.data(), W_dn_sb.size() * 4);
+
+    auto run_gpu = [&](uint32_t M) {
+        std::vector<hm::bf16_t> X_bf(size_t(M) * H), Sh_bf(size_t(M) * H);
+        for (uint32_t m = 0; m < M; ++m) {
+            std::memcpy(X_bf.data() + size_t(m) * H, x0_bf.data(), H * 2);
+            std::memcpy(Sh_bf.data() + size_t(m) * H, sh0_bf.data(), H * 2);
+        }
+        id<MTLBuffer> bX = make_buf(dev, X_bf.data(), X_bf.size() * 2);
+        id<MTLBuffer> bShOut = make_buf(dev, Sh_bf.data(), Sh_bf.size() * 2);
+        id<MTLBuffer> bRouterLogits = make_buf(dev, nullptr, M * E * 4);
+        id<MTLBuffer> bTopkIds = make_buf(dev, nullptr, M * TOPK * 2);
+        id<MTLBuffer> bTopkW = make_buf(dev, nullptr, M * TOPK * 4);
+        id<MTLBuffer> bSgOut = make_buf(dev, nullptr, M * 4);
+        id<MTLBuffer> bOffsets = make_buf(dev, nullptr, 257 * 4);
+        id<MTLBuffer> bSortedSlot = make_buf(dev, nullptr, M * TOPK * 4);
+        id<MTLBuffer> bSortedW = make_buf(dev, nullptr, M * TOPK * 4);
+        id<MTLBuffer> bActGemv = make_buf(dev, nullptr, 256 * 4);
+        id<MTLBuffer> bActNax = make_buf(dev, nullptr, 256 * 4);
+        id<MTLBuffer> bIndirect = make_buf(dev, nullptr, 12 * 4);
+        id<MTLBuffer> bMid = make_buf(dev, nullptr, M * TOPK * I * 2);
+        id<MTLBuffer> bSlotOut = make_buf(dev, nullptr, M * TOPK * H * 2);
+        id<MTLBuffer> bY = make_buf(dev, nullptr, M * H * 2);
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+        MoeRouterArgs ra{M, H, E, 1u};
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_moe_router_logits")];
+        [enc setBuffer:bX offset:0 atIndex:0];
+        [enc setBuffer:bWgate offset:0 atIndex:1];
+        [enc setBuffer:bWsg offset:0 atIndex:2];
+        [enc setBuffer:bRouterLogits offset:0 atIndex:3];
+        [enc setBuffer:bSgOut offset:0 atIndex:4];
+        [enc setBytes:&ra length:sizeof(ra) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake((E + 15) / 16, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        MoeSortArgs sa{M, E, TOPK, nax_thresh, H, I, 0u, 0u};
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_moe_topk8_dedup_sort")];
+        [enc setBuffer:bRouterLogits offset:0 atIndex:0];
+        [enc setBuffer:bTopkIds offset:0 atIndex:1];
+        [enc setBuffer:bTopkW offset:0 atIndex:2];
+        [enc setBuffer:bOffsets offset:0 atIndex:3];
+        [enc setBuffer:bSortedSlot offset:0 atIndex:4];
+        [enc setBuffer:bSortedW offset:0 atIndex:5];
+        [enc setBuffer:bActGemv offset:0 atIndex:6];
+        [enc setBuffer:bActNax offset:0 atIndex:7];
+        [enc setBuffer:bIndirect offset:0 atIndex:8];
+        [enc setBytes:&sa length:sizeof(sa) atIndex:9];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        MoeExpertArgs ea{H, I, E, nax_thresh};
+        const char* k_gu = is_6b ? "hm_moe_gate_up_silu_affine6_gemv" : "hm_moe_gate_up_silu_affine8_gemv";
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw(k_gu)];
+        [enc setBuffer:bX offset:0 atIndex:0];
+        [enc setBuffer:bWguQ offset:0 atIndex:1];
+        [enc setBuffer:bWguSB offset:0 atIndex:2];
+        [enc setBuffer:bOffsets offset:0 atIndex:3];
+        [enc setBuffer:bSortedSlot offset:0 atIndex:4];
+        [enc setBuffer:bActGemv offset:0 atIndex:5];
+        [enc setBuffer:bMid offset:0 atIndex:6];
+        [enc setBytes:&ea length:sizeof(ea) atIndex:7];
+        [enc dispatchThreadgroupsWithIndirectBuffer:bIndirect indirectBufferOffset:0
+                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        const char* k_dn = is_6b ? "hm_moe_down_affine6_gemv" : "hm_moe_down_affine8_gemv";
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw(k_dn)];
+        [enc setBuffer:bMid offset:0 atIndex:0];
+        [enc setBuffer:bWdnQ offset:0 atIndex:1];
+        [enc setBuffer:bWdnSB offset:0 atIndex:2];
+        [enc setBuffer:bOffsets offset:0 atIndex:3];
+        [enc setBuffer:bSortedSlot offset:0 atIndex:4];
+        [enc setBuffer:bSortedW offset:0 atIndex:5];
+        [enc setBuffer:bActGemv offset:0 atIndex:6];
+        [enc setBuffer:bSlotOut offset:0 atIndex:7];
+        [enc setBytes:&ea length:sizeof(ea) atIndex:8];
+        [enc dispatchThreadgroupsWithIndirectBuffer:bIndirect indirectBufferOffset:3 * 4
+                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+        MoeGatherArgs ga{M, H, TOPK, 1u};
+        const uint32_t g_vecs = (H + 7u) >> 3u;
+        const uint32_t g_tg = std::min<uint32_t>(64u, std::max<uint32_t>(1u, g_vecs));
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_moe_gather_add_shared")];
+        [enc setBuffer:bSlotOut offset:0 atIndex:0];
+        [enc setBuffer:bShOut offset:0 atIndex:1];
+        [enc setBuffer:bSgOut offset:0 atIndex:2];
+        [enc setBuffer:bY offset:0 atIndex:3];
+        [enc setBytes:&ga length:sizeof(ga) atIndex:4];
+        [enc dispatchThreads:MTLSizeMake(g_vecs, M, 1) threadsPerThreadgroup:MTLSizeMake(g_tg, 1, 1)];
+
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if ([cb status] != MTLCommandBufferStatusCompleted) {
+            std::fprintf(stderr, "MoE K=512 parity command buffer failed (M=%u)!\n", M);
+            std::exit(1);
+        }
+        std::vector<uint16_t> bits(size_t(M) * H);
+        std::memcpy(bits.data(), [bY contents], bits.size() * 2);
+        return bits;
+    };
+
+    auto y_m1 = run_gpu(1);
+    auto y_m4 = run_gpu(4);
+
+    std::vector<float> got_m1(H);
+    for (uint32_t d = 0; d < H; ++d) got_m1[d] = hm::bf16_to_float(hm::bf16_t(y_m1[d]));
+    char lbl[96];
+    std::snprintf(lbl, sizeof(lbl), "MoE %s K=512 half-SG (M=1)", is_6b ? "affine6" : "affine8");
+    CHECK_COS(lbl, ref_out, got_m1, 0.9998);
+
+    size_t bit_diffs = 0;
+    for (uint32_t m = 0; m < 4u; ++m) {
+        for (uint32_t d = 0; d < H; ++d) {
+            if (y_m4[size_t(m) * H + d] != y_m1[d]) ++bit_diffs;
+        }
+    }
+    std::snprintf(lbl, sizeof(lbl), "MoE %s K=512 cnt==1 vs cnt==4 parity", is_6b ? "affine6" : "affine8");
+    std::printf("  %-44s bit_diffs=%zu / %u\n", lbl, bit_diffs, 4u * H);
+    if (bit_diffs != 0) {
+        std::fprintf(stderr, "FAILED %s: expected 0 bit diffs, got %zu\n", lbl, bit_diffs);
+        std::exit(1);
+    }
 }
 
 // ============================================================================
@@ -907,7 +1256,7 @@ static void test_engine3_hc_fused(const hm::MetalContext& ctx) {
     lt_up.mtl_buffer_raw = (__bridge void*)bWup;
     lt_up.data_offset = 0;
 
-    const uint32_t test_ms[] = {1u, 4u, 16u, 64u};
+    const uint32_t test_ms[] = {1u, 4u, 8u, 16u, 64u};
     for (uint32_t M : test_ms) {
         std::vector<hm::bf16_t> h_norm(size_t(M) * H_ALL);
         std::vector<float> h_norm_f(size_t(M) * H_ALL);
@@ -1012,6 +1361,135 @@ static void test_engine3_hc_fused(const hm::MetalContext& ctx) {
             }
             std::snprintf(lbl, sizeof(lbl), "HC up_mix fused (M=%u, inj=%d)", M, int(has_inject));
             CHECK_COS(lbl, mixed_ref, mixed_got, 0.99999);
+        }
+    }
+
+    // 0-bit-diff parity check across M=1, M=4, M=8 (repeated token -> identical down_act, inject_w, mixed_out!)
+    {
+        std::vector<hm::bf16_t> hn0(H_ALL);
+        for (auto& v : hn0) v = hm::float_to_bf16_rne(nd(rng));
+
+        hm::HmqTensorEntry e_di;
+        e_di.name = "test.hc_di_parity";
+        e_di.dtype = hm::DType::BF16;
+        e_di.shape = {int64_t(LR + HC), int64_t(H_ALL)};
+        hm::LoadedTensor lt_di{&e_di, nullptr, nullptr, (__bridge void*)bWdi, 0, 0};
+
+        std::vector<uint16_t> da1(LR), mix1(H);
+        std::vector<uint32_t> inj1(HC);
+        for (uint32_t M : {1u, 4u, 8u}) {
+            std::vector<hm::bf16_t> hn_rep(size_t(M) * H_ALL);
+            for (uint32_t m = 0; m < M; ++m) {
+                std::memcpy(hn_rep.data() + size_t(m) * H_ALL, hn0.data(), H_ALL * 2u);
+            }
+            id<MTLBuffer> bHnorm = make_buf(dev, hn_rep.data(), hn_rep.size() * 2u);
+            id<MTLBuffer> bDownAct = make_buf(dev, nullptr, size_t(M) * LR * 2u);
+            id<MTLBuffer> bInjW = make_buf(dev, nullptr, size_t(M) * HC * 4u);
+            id<MTLBuffer> bMixed = make_buf(dev, nullptr, size_t(M) * H * 2u);
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            kd.encode_hc_down_inject_fused((__bridge void*)enc, (__bridge void*)bHnorm, 0, lt_di,
+                                           (__bridge void*)bDownAct, 0, (__bridge void*)bInjW, 0,
+                                           M, true, H, HC, LR);
+            kd.encode_hc_up_mix_fused((__bridge void*)enc, (__bridge void*)bDownAct, 0, lt_up,
+                                      (__bridge void*)bHnorm, 0, (__bridge void*)bMixed, 0,
+                                      M, H, HC, LR);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+
+            const auto* dap = static_cast<const uint16_t*>([bDownAct contents]);
+            const auto* iwp = static_cast<const uint32_t*>([bInjW contents]);
+            const auto* mp  = static_cast<const uint16_t*>([bMixed contents]);
+            if (M == 1u) {
+                std::memcpy(da1.data(), dap, LR * 2u);
+                std::memcpy(inj1.data(), iwp, HC * 4u);
+                std::memcpy(mix1.data(), mp, H * 2u);
+            } else {
+                size_t diffs = 0;
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t i = 0; i < LR; ++i) if (dap[size_t(m) * LR + i] != da1[i]) ++diffs;
+                    for (uint32_t i = 0; i < HC; ++i) if (iwp[size_t(m) * HC + i] != inj1[i]) ++diffs;
+                    for (uint32_t i = 0; i < H; ++i)  if (mp[size_t(m) * H + i] != mix1[i]) ++diffs;
+                }
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "HC fused M=1 vs M=%u bit-exact parity", M);
+                std::printf("  %-44s bit_diffs=%zu\n", lbl, diffs);
+                if (diffs != 0) {
+                    std::fprintf(stderr, "FAILED %s: expected 0 bit diffs, got %zu\n", lbl, diffs);
+                    std::exit(1);
+                }
+            }
+        }
+    }
+
+    // Non-multiple-of-256 k_vec tail & scalar K fallback verification (M=1, 4, 8)
+    {
+        struct HcEdge { uint32_t h, hc, lr; const char* tag; };
+        const HcEdge edges[] = {
+            {300u, 4u, 64u, "kvec150_tail"}, // K=1200 -> k_vec=150 (loop + tail), up K=64 (k_vec=8 < 32)
+            {35u,  4u, 36u, "scalar_K140"},  // K=140 (K&7 != 0 scalar), up K=36 (scalar)
+        };
+        for (const auto& ed : edges) {
+            const uint32_t eh = ed.h, ehc = ed.hc, elr = ed.lr, ek = eh * ehc, en = elr + ehc;
+            std::vector<hm::bf16_t> wdi_e(size_t(en) * ek), wup_e(size_t(ek) * elr);
+            for (auto& v : wdi_e) v = hm::float_to_bf16_rne(nd(rng) * 0.1f);
+            for (auto& v : wup_e) v = hm::float_to_bf16_rne(nd(rng) * 0.1f);
+            id<MTLBuffer> bWdiE = make_buf(dev, wdi_e.data(), wdi_e.size() * 2u);
+            id<MTLBuffer> bWupE = make_buf(dev, wup_e.data(), wup_e.size() * 2u);
+
+            hm::HmqTensorEntry ed_di, ed_up;
+            ed_di.name = "test.hc_di_edge"; ed_di.dtype = hm::DType::BF16; ed_di.shape = {int64_t(en), int64_t(ek)};
+            ed_up.name = "test.hc_up_edge"; ed_up.dtype = hm::DType::BF16; ed_up.shape = {int64_t(ek), int64_t(elr)};
+            hm::LoadedTensor lt_di_e{&ed_di, nullptr, nullptr, (__bridge void*)bWdiE, 0, 0};
+            hm::LoadedTensor lt_up_e{&ed_up, nullptr, nullptr, (__bridge void*)bWupE, 0, 0};
+
+            for (uint32_t M : {1u, 4u, 8u}) {
+                std::vector<hm::bf16_t> hn_e(size_t(M) * ek);
+                for (auto& v : hn_e) v = hm::float_to_bf16_rne(nd(rng));
+                std::vector<float> da_ref(size_t(M) * elr), mix_ref(size_t(M) * eh);
+                const float inv_hc = 1.0f / float(ehc);
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t r = 0; r < elr; ++r) {
+                        float acc = 0.0f;
+                        for (uint32_t k = 0; k < ek; ++k) acc += hm::bf16_to_float(hn_e[size_t(m) * ek + k]) * hm::bf16_to_float(wdi_e[size_t(r) * ek + k]);
+                        da_ref[size_t(m) * elr + r] = hm::bf16_to_float(hm::float_to_bf16_rne(cpu_silu(acc * inv_hc)));
+                    }
+                    for (uint32_t d = 0; d < eh; ++d) {
+                        float mix = 0.0f;
+                        for (uint32_t s = 0; s < ehc; ++s) {
+                            float logit = 0.0f;
+                            for (uint32_t k = 0; k < elr; ++k) logit += da_ref[size_t(m) * elr + k] * hm::bf16_to_float(wup_e[size_t(s * eh + d) * elr + k]);
+                            mix += cpu_sigmoid(logit) * hm::bf16_to_float(hn_e[size_t(m) * ek + s * eh + d]);
+                        }
+                        mix_ref[size_t(m) * eh + d] = hm::bf16_to_float(hm::float_to_bf16_rne(mix * inv_hc));
+                    }
+                }
+                id<MTLBuffer> bHnE = make_buf(dev, hn_e.data(), hn_e.size() * 2u);
+                id<MTLBuffer> bDaE = make_buf(dev, nullptr, size_t(M) * elr * 2u);
+                id<MTLBuffer> bIwE = make_buf(dev, nullptr, size_t(M) * ehc * 4u);
+                id<MTLBuffer> bMxE = make_buf(dev, nullptr, size_t(M) * eh * 2u);
+
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                kd.encode_hc_down_inject_fused((__bridge void*)enc, (__bridge void*)bHnE, 0, lt_di_e,
+                                               (__bridge void*)bDaE, 0, (__bridge void*)bIwE, 0,
+                                               M, true, eh, ehc, elr);
+                kd.encode_hc_up_mix_fused((__bridge void*)enc, (__bridge void*)bDaE, 0, lt_up_e,
+                                          (__bridge void*)bHnE, 0, (__bridge void*)bMxE, 0,
+                                          M, eh, ehc, elr);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+
+                std::vector<float> mix_got(size_t(M) * eh);
+                const auto* mp = static_cast<const hm::bf16_t*>([bMxE contents]);
+                for (size_t i = 0; i < mix_got.size(); ++i) mix_got[i] = hm::bf16_to_float(mp[i]);
+                char lbl[96];
+                std::snprintf(lbl, sizeof(lbl), "HC edge [%s] up_mix (M=%u)", ed.tag, M);
+                CHECK_COS(lbl, mix_ref, mix_got, 0.9999);
+            }
         }
     }
 }
@@ -1570,7 +2048,7 @@ static void run_m5max_benchmarks(const hm::MetalContext& ctx, const std::string&
                     [enc setBuffer:bYf offset:0 atIndex:4];
                     [enc setBytes:&args length:sizeof(args) atIndex:5];
                     if (std::string(kname).find("gemv") != std::string::npos)
-                        [enc dispatchThreadgroups:MTLSizeMake(N / 4, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [enc dispatchThreadgroups:MTLSizeMake((N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     else if (std::string(kname).find("m16") != std::string::npos)
                         [enc dispatchThreadgroups:MTLSizeMake(N / 64, (M + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                     else
@@ -1597,6 +2075,40 @@ static void run_m5max_benchmarks(const hm::MetalContext& ctx, const std::string&
 
     bench_dense(1, "hm_affine8_gemv_m1", 10);
     bench_dense(4, "hm_affine8_gemv_m4", 10);
+    {
+        hm::KernelDispatcher kd(ctx);
+        const uint32_t M = 8u, N = 12288u, K = 2048u;
+        id<MTLBuffer> bX = make_buf(dev, nullptr, size_t(M) * K * 2);
+        id<MTLBuffer> bYbf = make_buf(dev, nullptr, size_t(M) * N * 2);
+        std::memset([bX contents], 0x3C, size_t(M) * K * 2);
+        auto run_m8 = [&]() {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            for (const auto& lt : qkvz_layers) {
+                kd.encode_affine8_linear(
+                    (__bridge void*)enc,
+                    (__bridge void*)bX, 0,
+                    lt,
+                    (__bridge void*)bYbf, 0,
+                    nullptr, 0,
+                    M, false
+                );
+            }
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        };
+        for (int it = 0; it < 4; ++it) run_m8();
+        const int iters = 10;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < iters; ++it) run_m8();
+        const auto t1 = std::chrono::steady_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+        double gbps = (double(total_qkvz_bytes) / 1e9) / (ms / 1e3);
+        double tops = (2.0 * double(M) * N * K * qkvz_layers.size() / 1e12) / (ms / 1e3);
+        std::printf("  [Engine 2] 30L in_proj_qkvz %-24s M=%-4u : %6.2f ms | %6.1f GB/s | %5.1f TOPS\n",
+                    "hm_affine8_gemv_m8", M, ms, gbps, tops);
+    }
     bench_dense(8, "hm_affine8_nax_bf16_m16", 6);
     bench_dense(16, "hm_affine8_nax_bf16_m16", 6);
     bench_dense(32, "hm_affine8_nax_bf16_m16", 6);
@@ -1947,6 +2459,111 @@ static void run_m5max_benchmarks(const hm::MetalContext& ctx, const std::string&
     const double gdn_wy_512_ms = bench_gdn(512, true, 5);
     std::printf("  [Engine 3] 30L GDN M=512 prefill WY speedup         : %.2fx (%.2f ms -> %.2f ms)\n",
                 gdn_seq_512_ms / std::max(gdn_wy_512_ms, 1e-6), gdn_seq_512_ms, gdn_wy_512_ms);
+
+    // 4. Engine 3 Real-Model 81L Lossless BF16 Hyper-Connection (down_inject + up_mix) at M=1, 4, 8
+    {
+        struct HcBlockTensors {
+            hm::LoadedTensor di;
+            hm::LoadedTensor up;
+            bool has_inject;
+        };
+        std::vector<HcBlockTensors> hc_blocks;
+        hc_blocks.reserve(81);
+        for (int l = 0; l < 40; ++l) {
+            const std::string p = "model.language_model.layers." + std::to_string(l) + ".";
+            const std::string a_di = p + "attn_hyper_connection.input_mix_down_inject.weight";
+            const std::string a_up = p + "attn_hyper_connection.input_mix_weight_up.weight";
+            if (loader.manifest().find(a_di) && loader.manifest().find(a_up)) {
+                hc_blocks.push_back({loader.get_tensor(a_di), loader.get_tensor(a_up), true});
+            }
+            const std::string m_di = p + "mlp_hyper_connection.input_mix_down_inject.weight";
+            const std::string m_up = p + "mlp_hyper_connection.input_mix_weight_up.weight";
+            if (loader.manifest().find(m_di) && loader.manifest().find(m_up)) {
+                hc_blocks.push_back({loader.get_tensor(m_di), loader.get_tensor(m_up), true});
+            }
+        }
+        const std::string f_di = "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight";
+        const std::string f_up = "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight";
+        if (loader.manifest().find(f_di) && loader.manifest().find(f_up)) {
+            hc_blocks.push_back({loader.get_tensor(f_di), loader.get_tensor(f_up), false});
+        }
+
+        if (!hc_blocks.empty()) {
+            hm::KernelDispatcher kd(ctx);
+            size_t total_di_bytes = 0, total_up_bytes = 0;
+            for (const auto& b : hc_blocks) {
+                total_di_bytes += b.di.entry->data_bytes;
+                total_up_bytes += b.up.entry->data_bytes;
+            }
+            const size_t total_hc_bytes = total_di_bytes + total_up_bytes;
+            const uint32_t H = 2048u, HC = 4u, LR = 256u, H_ALL = H * HC;
+
+            auto bench_hc = [&](uint32_t M, int iters) {
+                id<MTLBuffer> bHnorm = make_buf(dev, nullptr, size_t(M) * H_ALL * 2u);
+                id<MTLBuffer> bDownAct = make_buf(dev, nullptr, size_t(M) * LR * 2u);
+                id<MTLBuffer> bInjW = make_buf(dev, nullptr, size_t(M) * HC * 4u);
+                id<MTLBuffer> bMixed = make_buf(dev, nullptr, size_t(M) * H * 2u);
+                std::memset([bHnorm contents], 0x3C, size_t(M) * H_ALL * 2u);
+                std::memset([bDownAct contents], 0x3C, size_t(M) * LR * 2u);
+
+                auto run_phase = [&](int phase) {
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    for (const auto& blk : hc_blocks) {
+                        if (phase == 0 || phase == 2) {
+                            kd.encode_hc_down_inject_fused(
+                                (__bridge void*)enc,
+                                (__bridge void*)bHnorm, 0,
+                                blk.di,
+                                (__bridge void*)bDownAct, 0,
+                                blk.has_inject ? (__bridge void*)bInjW : nullptr, 0,
+                                M, blk.has_inject, H, HC, LR
+                            );
+                        }
+                        if (phase == 1 || phase == 2) {
+                            kd.encode_hc_up_mix_fused(
+                                (__bridge void*)enc,
+                                (__bridge void*)bDownAct, 0,
+                                blk.up,
+                                (__bridge void*)bHnorm, 0,
+                                (__bridge void*)bMixed, 0,
+                                M, H, HC, LR
+                            );
+                        }
+                    }
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                };
+
+                auto time_phase = [&](int phase) -> double {
+                    for (int w = 0; w < 4; ++w) run_phase(phase);
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int it = 0; it < iters; ++it) run_phase(phase);
+                    const auto t1 = std::chrono::steady_clock::now();
+                    return std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+                };
+
+                const double ms_di = time_phase(0);
+                const double ms_up = time_phase(1);
+                const double ms_all = time_phase(2);
+                const double gbps_di = (double(total_di_bytes) / 1e9) / (ms_di / 1e3);
+                const double gbps_up = (double(total_up_bytes) / 1e9) / (ms_up / 1e3);
+                const double gbps_all = (double(total_hc_bytes) / 1e9) / (ms_all / 1e3);
+                std::printf("  [Engine 3] %zuL BF16 HC down_inject            M=%-3u   : %6.2f ms | %6.1f GB/s (%.0f MB)\n",
+                            hc_blocks.size(), M, ms_di, gbps_di, double(total_di_bytes) / 1e6);
+                std::printf("  [Engine 3] %zuL BF16 HC up_mix                 M=%-3u   : %6.2f ms | %6.1f GB/s (%.0f MB)\n",
+                            hc_blocks.size(), M, ms_up, gbps_up, double(total_up_bytes) / 1e6);
+                std::printf("  [Engine 3] %zuL BF16 HC down_inject+up_mix     M=%-3u   : %6.2f ms | %6.1f GB/s (%.0f MB)\n",
+                            hc_blocks.size(), M, ms_all, gbps_all, double(total_hc_bytes) / 1e6);
+            };
+
+            bench_hc(1u, 10);
+            bench_hc(4u, 10);
+            bench_hc(8u, 10);
+            bench_hc(16u, 10);
+        }
+    }
 }
 
 int main(int argc, char** argv) {
@@ -1968,6 +2585,8 @@ int main(int argc, char** argv) {
         test_engine1_moe(ctx, true, 48, 8);  // Mixed GEMV (cold experts) + NAX i8 (hot experts)!
         test_engine1_moe(ctx, false, 4, 8);
         test_engine1_moe(ctx, false, 48, 8);
+        test_engine1_moe_k512_parity(ctx, true);
+        test_engine1_moe_k512_parity(ctx, false);
 
         test_engine3_hc_and_gdn(ctx);
         test_engine3_hc_fused(ctx);
