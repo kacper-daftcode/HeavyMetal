@@ -266,6 +266,7 @@ struct BatchSlotState {
 
     // QSA per-layer states & active page table
     std::vector<SlotQsaLayerState> qsa;
+    uint32_t idx_blocks_cap = 0;
     std::vector<uint32_t> page_ids;
     id<MTLBuffer> b_page_table = nil;
     uint32_t saved_idx_pages = 0;
@@ -464,6 +465,38 @@ struct HeavyMetalBatchEngine::Impl {
                 dst[i] = static_cast<int32_t>(pages[i]);
             }
         }
+    }
+
+    void ensure_slot_idx_capacity(BatchSlotState& sl, uint32_t needed_tokens) {
+        const uint32_t need_blocks = std::max<uint32_t>((needed_tokens + 3u) / 4u, 64u);
+        if (need_blocks <= sl.idx_blocks_cap) return;
+        const uint32_t max_blocks = std::max<uint32_t>((cfg.max_seq_len + 3u) / 4u, 64u);
+        uint32_t new_cap = std::max<uint32_t>(sl.idx_blocks_cap, 8192u);
+        while (new_cap < need_blocks && new_cap < max_blocks) {
+            new_cap = std::min<uint32_t>(new_cap * 2u, max_blocks);
+        }
+        new_cap = std::max(new_cap, need_blocks);
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->mtl_device_raw();
+        const uint32_t copy_blocks = std::min<uint32_t>((sl.seq_len + 3u) / 4u, sl.idx_blocks_cap);
+        const size_t copy_bytes = size_t(copy_blocks) * 128ull * 2ull;
+        for (uint32_t q = 0; q < num_qsa_layers; ++q) {
+            id<MTLBuffer> grown = alloc_shared(dev, uint64_t(new_cap) * 128ull * 2ull);
+            if (copy_bytes > 0 && sl.qsa[q].idx_k_comp != nil) {
+                std::memcpy([grown contents], [sl.qsa[q].idx_k_comp contents], copy_bytes);
+            }
+            sl.qsa[q].idx_k_comp = grown;
+        }
+        sl.idx_blocks_cap = new_cap;
+    }
+
+    void shrink_slot_idx_if_oversized(BatchSlotState& sl) {
+        const uint32_t base_cap = std::min<uint32_t>(std::max<uint32_t>((cfg.max_seq_len + 3u) / 4u, 64u), 8192u);
+        if (sl.idx_blocks_cap <= base_cap) return;
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->mtl_device_raw();
+        for (uint32_t q = 0; q < num_qsa_layers; ++q) {
+            sl.qsa[q].idx_k_comp = alloc_shared(dev, uint64_t(base_cap) * 128ull * 2ull);
+        }
+        sl.idx_blocks_cap = base_cap;
     }
 
     void save_completed_idx_pages(BatchSlotState& sl, uint32_t new_seq_len) {
@@ -1018,8 +1051,10 @@ void HeavyMetalBatchEngine::init(const ServerEngineConfig& cfg) {
         }
     }
 
-    // Allocate per-slot PLE & QSA states
-    const uint32_t max_blocks = (impl_->cfg.max_seq_len + 3u) / 4u;
+    // Allocate per-slot PLE & QSA states (idx_k_comp starts compact at <=32K tok = 20 MiB/slot
+    // and grows dynamically up to full 1M context on demand, shrinking back on slot release!)
+    const uint32_t max_blocks = std::max<uint32_t>((impl_->cfg.max_seq_len + 3u) / 4u, 64u);
+    const uint32_t init_idx_blocks = std::min<uint32_t>(max_blocks, 8192u);
     const uint32_t max_slot_pages = (impl_->cfg.max_seq_len + kTrellisPageSize - 1u) / kTrellisPageSize;
     impl_->slots.resize(S_max);
     for (uint32_t sid = 0; sid < S_max; ++sid) {
@@ -1031,8 +1066,9 @@ void HeavyMetalBatchEngine::init(const ServerEngineConfig& cfg) {
         sl.verify_ple_gnorm.resize(4u * 8192u);
         sl.verify_h4.resize(4u * 8192u);
         sl.qsa.resize(impl_->num_qsa_layers);
+        sl.idx_blocks_cap = init_idx_blocks;
         for (auto& q : sl.qsa) {
-            q.idx_k_comp = alloc_shared(dev, uint64_t(max_blocks) * 128 * 2);
+            q.idx_k_comp = alloc_shared(dev, uint64_t(init_idx_blocks) * 128 * 2);
             q.idx_tail_k = alloc_shared(dev, 4 * 128 * 2);
             q.idx_tail_pos = alloc_shared(dev, 4 * 3 * 4);
             q.pre_tail_k.resize(4u * 128u);
@@ -1042,10 +1078,13 @@ void HeavyMetalBatchEngine::init(const ServerEngineConfig& cfg) {
         reset_slot(sid);
     }
 
-    // Initialize native Qwen4 MTP3 Drafter (if enabled and weights exist)
+    // Initialize native Qwen4 MTP3 Drafter (if enabled and weights exist).
+    // Cap MTP3's private local KV window at 32K tokens (~74 MiB/slot instead of 2.33 GiB/slot at 1M!):
+    // MTP3 is already conditioned on the trunk's exact 4-stream hidden state encoding the full 1M context,
+    // and smoothly rolls over its local window if an uncached suffix exceeds 32K tokens.
     if (impl_->cfg.mtp3_enabled && Mtp3Drafter::has_mtp_weights(m)) {
         Mtp3Config m3;
-        m3.max_seq_len = impl_->cfg.max_seq_len;
+        m3.max_seq_len = std::min<uint32_t>(impl_->cfg.max_seq_len, 32768u);
         m3.max_slots = S_max;
         m3.max_draft_k = 3;
         m3.prefill_chunk = impl_->cfg.prefill_chunk;
@@ -1207,6 +1246,7 @@ void HeavyMetalBatchEngine::release_slot(uint32_t slot_id) {
     sl.has_multimodal = false;
     sl.bound_request_id = 0;
     sl.mm = SlotMultimodalInput{};
+    impl_->shrink_slot_idx_if_oversized(sl);
 }
 
 PrefillChunkOutput HeavyMetalBatchEngine::prefill_slot(const PrefillChunkRequest& req) {
@@ -1231,6 +1271,7 @@ PrefillChunkOutput HeavyMetalBatchEngine::prefill_slot(const PrefillChunkRequest
     }
 
     const uint32_t total_toks = static_cast<uint32_t>(req.tokens.size());
+    impl_->ensure_slot_idx_capacity(sl, req.past_len + total_toks);
     const uint32_t sub_chunk = impl_->cfg.prefill_chunk;
     const size_t vocab = vocab_size();
 
@@ -1309,24 +1350,37 @@ PrefillChunkOutput HeavyMetalBatchEngine::prefill_slot(const PrefillChunkRequest
         impl_->run_unified_forward(slices, c, cpu_embed_filled, /*save_spec_hist=*/false,
                                    /*compute_logits_all=*/false, /*compute_logits_last=*/want_logits);
 
-        // Sync MTP3 QSA KV cache with trunk 4-stream hidden states across all prompt transitions
+        // Sync MTP3 QSA KV cache with trunk 4-stream hidden states across all prompt transitions,
+        // rolling over MTP3's compact 32K local window cleanly on ultra-long cold prefills.
         const auto* h4_out = static_cast<const bf16_t*>([impl_->b_h_streams contents]);
         if (impl_->mtp_drafter) {
+            const uint32_t mtp_cap = impl_->mtp_drafter->config().max_seq_len;
             if (!sl.has_last_h4) {
                 // Very first sub-chunk of this request (starts at sl.mtp_kv_origin)
-                if (c > 1u) {
+                sl.mtp_kv_origin = past;
+                if (c > 1u && c - 1u + 8u <= mtp_cap) {
                     impl_->mtp_drafter->prefill_mtp(
                         h4_out, req.tokens.data() + off + 1u, c - 1u, 0u, sid);
                 }
             } else {
-                // Stitch previous chunk's last hidden with req.tokens[off], plus remaining c-1 transitions
-                std::vector<bf16_t> stitched(size_t(c) * 8192u);
-                std::memcpy(stitched.data(), sl.last_h4.data(), 8192u * sizeof(bf16_t));
-                if (c > 1u) {
-                    std::memcpy(stitched.data() + 8192u, h4_out, size_t(c - 1u) * 8192u * sizeof(bf16_t));
+                const uint32_t mtp_past = (past > sl.mtp_kv_origin) ? ((past - 1u) - sl.mtp_kv_origin) : 0u;
+                if (mtp_past + c + 8u > mtp_cap) {
+                    // Roll over local 32K MTP3 KV window cleanly at current sub-chunk boundary
+                    impl_->mtp_drafter->reset(sid);
+                    sl.mtp_kv_origin = past;
+                    if (c > 1u && c - 1u + 8u <= mtp_cap) {
+                        impl_->mtp_drafter->prefill_mtp(
+                            h4_out, req.tokens.data() + off + 1u, c - 1u, 0u, sid);
+                    }
+                } else {
+                    // Stitch previous chunk's last hidden with req.tokens[off], plus remaining c-1 transitions
+                    std::vector<bf16_t> stitched(size_t(c) * 8192u);
+                    std::memcpy(stitched.data(), sl.last_h4.data(), 8192u * sizeof(bf16_t));
+                    if (c > 1u) {
+                        std::memcpy(stitched.data() + 8192u, h4_out, size_t(c - 1u) * 8192u * sizeof(bf16_t));
+                    }
+                    impl_->mtp_drafter->prefill_mtp(stitched.data(), req.tokens.data() + off, c, mtp_past, sid);
                 }
-                const uint32_t mtp_past = (past - 1u) - sl.mtp_kv_origin;
-                impl_->mtp_drafter->prefill_mtp(stitched.data(), req.tokens.data() + off, c, mtp_past, sid);
             }
         }
 
@@ -1380,6 +1434,7 @@ std::vector<DecodeVerifySlotOutput> HeavyMetalBatchEngine::decode_verify_batch(
     for (const auto& in : inputs) {
         auto& sl = impl_->slots.at(in.slot_id);
         const uint32_t M_s = 1u + static_cast<uint32_t>(in.draft_tokens.size());
+        impl_->ensure_slot_idx_capacity(sl, in.past_len + M_s);
         if (M_s > 1u) any_speculative = true;
 
         if (!in.kv_page_ids.empty()) {
@@ -1580,8 +1635,13 @@ MtpDraftResult HeavyMetalBatchEngine::draft_mtp3(const DraftMtp3Request& req) {
     auto& sl = impl_->slots.at(req.slot_id);
     if (!sl.has_last_h4) return res;
 
-    const uint32_t mtp_pos = (req.pos >= sl.mtp_kv_origin) ? (req.pos - sl.mtp_kv_origin) : 0u;
-    if (impl_->mtp_drafter->seq_len(req.slot_id) > mtp_pos) {
+    uint32_t mtp_pos = (req.pos >= sl.mtp_kv_origin) ? (req.pos - sl.mtp_kv_origin) : 0u;
+    const uint32_t mtp_cap = impl_->mtp_drafter->config().max_seq_len;
+    if (mtp_pos + req.k + 1u > mtp_cap) {
+        impl_->mtp_drafter->reset(req.slot_id);
+        sl.mtp_kv_origin = req.pos;
+        mtp_pos = 0u;
+    } else if (impl_->mtp_drafter->seq_len(req.slot_id) > mtp_pos) {
         impl_->mtp_drafter->rollback_to(mtp_pos, req.slot_id);
     }
 
@@ -1640,6 +1700,7 @@ bool HeavyMetalBatchEngine::restore_gdn_anchor(
     }
 
     // Restore compressed QSA indexer keys for all matched 64-tok pages!
+    impl_->ensure_slot_idx_capacity(sl, seq_len);
     if (impl_->kv_storage) {
         const size_t chunk_bytes = impl_->kv_storage->idx_bytes_per_layer();
         for (size_t lp = 0; lp < kv_page_ids.size(); ++lp) {
