@@ -5,6 +5,7 @@
 #include "hm/sampler.hpp"
 #include "hm/types.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -100,7 +101,8 @@ struct SchedulerConfig {
     uint32_t decode_steps_per_prefill = 1;         // Interleave decode steps before background prefill chunk
     uint32_t max_seq_len = 1048576;                // Context window limit (up to 1M with Trellis-KV)
     bool commit_generated_pages = true;            // Commit newly completed 64-tok pages during/after decode
-    uint32_t mtp_max_active_slots = 8;             // Adaptive MTP3 concurrency threshold (e.g. 2 for server: K=3 at C<=2, pure batched decode at C>=3)
+    uint32_t mtp_max_active_slots = 8;             // Concurrency threshold above which MTP3 drafting is disabled
+    bool mtp_adaptive_k = false;                   // Adaptive MTP3 draft depth by active decoders (C<=2: K<=3, C<=4: K<=1, C>=5: K=0)
 };
 
 struct SchedulerMetrics {
@@ -154,8 +156,10 @@ struct PrefillChunkRequest {
 };
 
 struct PrefillChunkOutput {
-    std::vector<float> last_logits;     // [vocab_size] FP32 when need_last_logits == true
-    std::vector<bf16_t> last_hidden_4s; // Optional [8192] BF16 when need_last_hidden == true
+    std::vector<float> last_logits;          // [vocab_size] FP32 when need_last_logits == true
+    std::vector<bf16_t> last_hidden_4s;      // Optional [8192] BF16 when need_last_hidden == true
+    const float* last_logits_view = nullptr; // Optional zero-copy view into backend shared logits buffer
+    int32_t last_argmax = -1;                // Optional GPU-computed argmax token ID (>= 0 if valid)
 };
 
 struct DecodeVerifySlotInput {
@@ -170,6 +174,18 @@ struct DecodeVerifySlotOutput {
     uint32_t slot_id = 0;
     // [(1 + K) * vocab_size] FP32 target logits for [committed_token, draft_0, ..., draft_{K-1}]
     std::vector<float> target_logits;
+    // Optional zero-copy view into backend shared logits buffer (preferred over target_logits if non-null)
+    const float* target_logits_view = nullptr;
+    size_t target_logits_count = 0;
+    // Optional GPU-computed argmax token IDs [1 + K] (used directly for unpenalized greedy verify!)
+    std::vector<int32_t> target_argmax;
+};
+
+struct CommitVerifySlotInput {
+    uint32_t slot_id = 0;
+    uint32_t new_seq_len = 0;
+    uint32_t num_drafted = 0;
+    uint32_t num_accepted = 0;
 };
 
 struct DraftMtp3Request {
@@ -177,7 +193,8 @@ struct DraftMtp3Request {
     uint32_t pos = 0;               // MTP KV position (seq_len - 1)
     int32_t committed_token = 0;
     uint32_t k = 3;
-    bool need_logits = false;       // True when temperature > 0 (stochastic verify requires draft logits)
+    bool need_logits = false;       // True when raw [K * vocab_size] FP32 draft logits are required
+    bool return_dists = false;      // True when precomputed FilteredDistributions suffice (zero memcpy)
     const SamplingParams* sampling = nullptr;
     std::mt19937_64* rng = nullptr;
     const std::unordered_map<int32_t, int32_t>* seen_counts = nullptr;
@@ -218,8 +235,25 @@ public:
         (void)num_accepted;
     }
 
+    // Batched commit across all verified slots in a decode step (default calls commit_slot_verify in a loop).
+    virtual void commit_slots_verify_batch(std::span<const CommitVerifySlotInput> commits) {
+        for (const auto& c : commits) {
+            commit_slot_verify(c.slot_id, c.new_seq_len, c.num_drafted, c.num_accepted);
+        }
+    }
+
     // Draft up to K=3 tokens via MTP3 for `slot_id`.
     virtual MtpDraftResult draft_mtp3(const DraftMtp3Request& req) = 0;
+
+    // Batched MTP3 drafting across multiple continuing slots in ONE call (default calls draft_mtp3 in a loop).
+    virtual std::vector<MtpDraftResult> draft_mtp3_batch(std::span<const DraftMtp3Request> reqs) {
+        std::vector<MtpDraftResult> results;
+        results.reserve(reqs.size());
+        for (const auto& req : reqs) {
+            results.push_back(draft_mtp3(req));
+        }
+        return results;
+    }
 
     // Restore a PrefixCache GDN recurrent state anchor (+ KV page bindings) into `slot_id`.
     virtual bool restore_gdn_anchor(
@@ -315,6 +349,7 @@ private:
         int32_t pending_committed_token = -1;
         std::vector<int32_t> pending_draft_tokens;
         std::vector<float> pending_draft_logits;
+        std::vector<detail::FilteredDistribution> pending_draft_dists;
         std::unordered_map<int32_t, int32_t> seen_counts;
         std::mt19937_64 rng{42};
 
@@ -349,7 +384,8 @@ private:
     };
 
     static bool is_stop_token(const SamplingParams& p, int32_t tok) noexcept;
-    static SlotSnapshot make_snapshot(const Slot& s);
+    static void update_snapshot_incremental(SlotSnapshot& dst, const Slot& s);
+    uint32_t effective_mtp_draft_k(uint32_t slot_draft_k, uint32_t active_decoders) const noexcept;
 
     void apply_pending_cancels_locked();
     void publish_state_locked();
@@ -388,14 +424,14 @@ private:
 
     // Lock-free-friendly published control-plane snapshots (protected by ctrl_mu_)
     SchedulerMetrics published_metrics_{};
-    std::vector<SlotSnapshot> published_snapshots_;
+    std::vector<SlotSnapshot> published_slots_;
     bool published_has_work_ = false;
 
     // Cumulative scheduler metrics (owned by step_mu_, mirrored to published_metrics_)
     uint64_t total_requests_submitted_ = 0; // protected by ctrl_mu_
     uint64_t total_queued_cancelled_ = 0;   // protected by ctrl_mu_
     uint64_t total_requests_completed_ = 0;
-    uint64_t total_requests_cancelled_ = 0;
+    std::atomic<uint64_t> total_requests_cancelled_{0};
     uint64_t total_prompt_tokens_ = 0;
     uint64_t total_gen_tokens_ = 0;
     uint64_t prefix_cache_hits_ = 0;

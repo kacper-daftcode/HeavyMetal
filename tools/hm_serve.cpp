@@ -39,7 +39,8 @@ static void print_usage(const char* argv0) {
                  "  --idle-timeout <sec>    Auto-unload GPU & model RAM after N idle seconds; 0 = never (default: 300)\n"
                  "  --start-idle            Start listening immediately with ~0 GPU RAM; load on first request\n"
                  "  --no-prefix-cache       Disable L1/L2 prefix cache\n"
-                 "  --no-warmup             Skip 1-token startup GPU warmup\n",
+                 "  --no-warmup             Skip 1-token startup GPU warmup\n"
+                 "  --allow-local-file-images Allow local file:// and /path image URLs over HTTP (default: OFF)\n",
                  argv0);
 }
 
@@ -74,6 +75,7 @@ int main(int argc, char** argv) {
         else if (a == "--start-idle") ecfg.start_idle = true;
         else if (a == "--no-prefix-cache") ecfg.enable_prefix_cache = false;
         else if (a == "--no-warmup") ecfg.warmup = false;
+        else if (a == "--allow-local-file-images") hcfg.allow_local_file_images = true;
         else if (a == "-h" || a == "--help") {
             print_usage(argv[0]);
             return 0;

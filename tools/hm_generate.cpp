@@ -1,9 +1,11 @@
+#include "hm/chat_template.hpp"
 #include "hm/engine.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -12,6 +14,7 @@ static void print_usage(const char* argv0) {
                  "HeavyMetal Native Inference CLI (Qwen4-35B-A3B on Apple M5 Max Metal 4.1)\n"
                  "Usage: %s --model <hmq_dir> --prompt <text> [options]\n"
                  "Options:\n"
+                 "  --metallib <path>         Path to compiled Metal library (default: built-in)\n"
                  "  --max-tokens <N>          Max generated tokens (default: 128)\n"
                  "  --temp <T>                Sampling temperature (0 = greedy, default: 0)\n"
                  "  --top-p <P>               Nucleus top-p (default: 0.95)\n"
@@ -20,8 +23,8 @@ static void print_usage(const char* argv0) {
                  "  --prefill-chunk <N>       Chunked prefill size (default: 512)\n"
                  "  --kv <trellis|bf16>       KV cache backend (default: trellis 4-bit L=12)\n"
                  "  --fast-i8                 Use ~85 TOPS INT8 dynamic prefill\n"
-                 "  --chat                    Wrap prompt in Qwen4 <|im_start|>user...<|im_end|> chat template\n"
-                 "  --no-think                Append empty <think></think> prefill when using --chat\n"
+                 "  --chat                    Render prompt via Qwen4ChatRenderer (matches hm-serve)\n"
+                 "  --no-think                Disable thinking (reasoning_effort=off) when using --chat\n"
                  "  --image <path>            Attach an image (PNG/JPEG/WebP/HEIC); may be repeated\n"
                  "  --prefix-cache            Enable L1/L2 persistent prefix cache\n"
                  "  --cache-dir <dir>         L2 NVMe prefix cache directory\n"
@@ -56,6 +59,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) opts.model_dir = argv[++i];
+        else if (a == "--metallib" && i + 1 < argc) opts.metallib_path = argv[++i];
         else if (a == "--prompt" && i + 1 < argc) prompt = argv[++i];
         else if (a == "--max-tokens" && i + 1 < argc) sp.max_tokens = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--temp" && i + 1 < argc) sp.temperature = std::stof(argv[++i]);
@@ -127,20 +131,47 @@ int main(int argc, char** argv) {
         images.reserve(image_paths.size());
         for (const auto& p : image_paths) images.push_back(read_file_bytes(p));
 
-        std::string full_prompt = prompt;
-        if (!images.empty() && full_prompt.find("<|image_pad|>") == std::string::npos) {
-            std::string media_prefix;
-            for (size_t i = 0; i < images.size(); ++i) {
-                media_prefix += "<|vision_start|><|image_pad|><|vision_end|>";
-            }
-            full_prompt = media_prefix + full_prompt;
-        }
+        std::vector<int32_t> ids;
         if (chat_mode) {
-            full_prompt = "<|im_start|>user\n" + full_prompt + "<|im_end|>\n<|im_start|>assistant\n";
-            if (no_think) full_prompt += "<think>\n\n</think>\n\n";
+            hm::ChatTemplateRequest creq;
+            creq.add_generation_prompt = true;
+            if (no_think) {
+                creq.enable_thinking = false;
+            }
+
+            hm::JsonValue user_msg = hm::JsonValue::object();
+            user_msg.set("role", hm::JsonValue("user"));
+            if (images.empty()) {
+                user_msg.set("content", hm::JsonValue(prompt));
+            } else {
+                hm::JsonValue parts = hm::JsonValue::array();
+                for (size_t i = 0; i < images.size(); ++i) {
+                    hm::JsonValue img_part = hm::JsonValue::object();
+                    img_part.set("type", hm::JsonValue("image"));
+                    parts.push_back(std::move(img_part));
+                }
+                hm::JsonValue text_part = hm::JsonValue::object();
+                text_part.set("type", hm::JsonValue("text"));
+                text_part.set("text", hm::JsonValue(prompt));
+                parts.push_back(std::move(text_part));
+                user_msg.set("content", std::move(parts));
+            }
+            creq.messages.push_back(std::move(user_msg));
+
+            auto rendered = hm::Qwen4ChatRenderer::render_tokens(engine.tokenizer(), creq);
+            ids = std::move(rendered.token_ids);
+        } else {
+            std::string full_prompt = prompt;
+            if (!images.empty() && full_prompt.find("<|image_pad|>") == std::string::npos) {
+                std::string media_prefix;
+                for (size_t i = 0; i < images.size(); ++i) {
+                    media_prefix += "<|vision_start|><|image_pad|><|vision_end|>";
+                }
+                full_prompt = media_prefix + full_prompt;
+            }
+            ids = engine.tokenizer().encode(full_prompt, true);
         }
 
-        auto ids = engine.tokenizer().encode(full_prompt, true);
         std::vector<int32_t> gen_ids;
         auto st = engine.generate_multimodal(ids, images, sp, gen_ids, [](int32_t, std::string_view piece) {
             std::fwrite(piece.data(), 1, piece.size(), stdout);

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <queue>
 #include <random>
@@ -25,23 +26,6 @@ namespace hm {
 // ============================================================================
 // 1. MTP3 Draft & Speculative Verification Data Structures (Pure C++20)
 // ============================================================================
-
-struct MtpDraftResult {
-    std::vector<int32_t> draft_tokens; // Proposed K tokens (K <= 3)
-    std::vector<float> draft_logprobs; // Exact log q_k(draft_tokens[k]) for each step
-    std::vector<float> draft_logits;   // Optional [K * vocab_size] FP32 (populated when return_logits=true)
-    uint32_t start_pos = 0;            // MTP KV cache position before drafting
-    uint32_t end_pos = 0;              // MTP KV cache position after drafting (start_pos + K)
-    double draft_ms = 0.0;             // Elapsed GPU + host wall time in ms for K draft steps
-};
-
-struct SpeculativeVerifyResult {
-    std::vector<int32_t> emitted_tokens; // Length in [1, K + 1]: accepted drafts + (correction or bonus token)
-    uint32_t num_drafted = 0;            // K
-    uint32_t num_accepted = 0;           // 0 .. K (draft tokens accepted; excludes correction/bonus)
-    bool all_accepted = false;           // True iff num_accepted == num_drafted (bonus token emitted)
-    int32_t rejected_index = -1;         // First rejected draft index in [0, K-1], or -1 if all accepted
-};
 
 namespace detail {
 
@@ -69,20 +53,21 @@ inline int32_t greedy_argmax_penalized(
     const SamplingParams& p,
     const std::unordered_map<int32_t, int32_t>* seen_counts
 ) noexcept {
-    if (vocab_size == 0) return 0;
+    if (!logits || vocab_size == 0) return 0;
     const bool has_penalties = (seen_counts != nullptr && !seen_counts->empty() &&
                                 (p.presence_penalty != 0.0f || p.repetition_penalty != 1.0f));
     int32_t best_id = 0;
-    float best_val = has_penalties ? apply_sampling_penalties(logits[0], 0, p, seen_counts) : logits[0];
+    float best_val = -std::numeric_limits<float>::infinity();
     if (!has_penalties) {
-        for (size_t i = 1; i < vocab_size; ++i) {
-            if (logits[i] > best_val) {
-                best_val = logits[i];
+        for (size_t i = 0; i < vocab_size; ++i) {
+            const float v = logits[i];
+            if (v > best_val) {
+                best_val = v;
                 best_id = static_cast<int32_t>(i);
             }
         }
     } else {
-        for (size_t i = 1; i < vocab_size; ++i) {
+        for (size_t i = 0; i < vocab_size; ++i) {
             const float v = apply_sampling_penalties(logits[i], static_cast<int32_t>(i), p, seen_counts);
             if (v > best_val) {
                 best_val = v;
@@ -138,36 +123,49 @@ inline FilteredDistribution build_filtered_distribution(
     const std::unordered_map<int32_t, int32_t>* seen_counts
 ) {
     FilteredDistribution dist;
-    if (vocab_size == 0) return dist;
+    if (!logits || vocab_size == 0) return dist;
 
     const double inv_temp = 1.0 / static_cast<double>(std::max(p.temperature, 1e-6f));
     const bool has_penalties = (seen_counts != nullptr && !seen_counts->empty() &&
                                 (p.presence_penalty != 0.0f || p.repetition_penalty != 1.0f));
     const bool use_topk = (p.top_k > 0 && static_cast<size_t>(p.top_k) < vocab_size);
     const bool use_topp = (p.top_p > 0.0f && p.top_p < 1.0f);
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+
+    auto safe_logit = [&](size_t i) noexcept -> float {
+        const float raw = has_penalties
+                              ? apply_sampling_penalties(logits[i], static_cast<int32_t>(i), p, seen_counts)
+                              : logits[i];
+        return std::isnan(raw) ? neg_inf : raw;
+    };
 
     // Pure temperature softmax without top-k / top-p truncation: single O(V) dense pass
     if (!use_topk && !use_topp) {
         dist.dense = true;
         dist.dense_probs.resize(vocab_size);
-        float max_l = -1e38f;
+        float max_l = neg_inf;
         for (size_t i = 0; i < vocab_size; ++i) {
-            const float v = has_penalties
-                                ? apply_sampling_penalties(logits[i], static_cast<int32_t>(i), p, seen_counts)
-                                : logits[i];
+            const float v = safe_logit(i);
             if (v > max_l) max_l = v;
         }
         double sum = 0.0;
-        for (size_t i = 0; i < vocab_size; ++i) {
-            const float v = has_penalties
-                                ? apply_sampling_penalties(logits[i], static_cast<int32_t>(i), p, seen_counts)
-                                : logits[i];
-            const double pr = std::exp((static_cast<double>(v) - static_cast<double>(max_l)) * inv_temp);
-            dist.dense_probs[i] = pr;
-            sum += pr;
+        if (std::isfinite(max_l)) {
+            for (size_t i = 0; i < vocab_size; ++i) {
+                const float v = safe_logit(i);
+                const double pr = std::isfinite(v)
+                                      ? std::exp((static_cast<double>(v) - static_cast<double>(max_l)) * inv_temp)
+                                      : 0.0;
+                dist.dense_probs[i] = pr;
+                sum += pr;
+            }
         }
-        const double inv_sum = (sum > 0.0) ? (1.0 / sum) : (1.0 / static_cast<double>(vocab_size));
-        for (double& pr : dist.dense_probs) pr *= inv_sum;
+        if (sum > 0.0 && std::isfinite(sum)) {
+            const double inv_sum = 1.0 / sum;
+            for (double& pr : dist.dense_probs) pr *= inv_sum;
+        } else {
+            const double unif = 1.0 / static_cast<double>(vocab_size);
+            for (double& pr : dist.dense_probs) pr = unif;
+        }
         return dist;
     }
 
@@ -187,7 +185,7 @@ inline FilteredDistribution build_filtered_distribution(
         WorseFirst cmp;
         for (size_t i = 0; i < vocab_size; ++i) {
             const int32_t id = static_cast<int32_t>(i);
-            const float v = has_penalties ? apply_sampling_penalties(logits[i], id, p, seen_counts) : logits[i];
+            const float v = safe_logit(i);
             if (heap.size() < k) {
                 heap.emplace_back(v, id);
                 if (heap.size() == k) std::make_heap(heap.begin(), heap.end(), cmp);
@@ -201,9 +199,7 @@ inline FilteredDistribution build_filtered_distribution(
     } else {
         cands.resize(vocab_size);
         for (size_t i = 0; i < vocab_size; ++i) {
-            const int32_t id = static_cast<int32_t>(i);
-            const float v = has_penalties ? apply_sampling_penalties(logits[i], id, p, seen_counts) : logits[i];
-            cands[i] = {v, id};
+            cands[i] = {safe_logit(i), static_cast<int32_t>(i)};
         }
     }
 
@@ -213,15 +209,23 @@ inline FilteredDistribution build_filtered_distribution(
     });
 
     const double max_l = static_cast<double>(cands[0].first);
-    std::vector<double> probs(cands.size());
+    std::vector<double> probs(cands.size(), 0.0);
     double sum = 0.0;
-    for (size_t i = 0; i < cands.size(); ++i) {
-        const double pr = std::exp((static_cast<double>(cands[i].first) - max_l) * inv_temp);
-        probs[i] = pr;
-        sum += pr;
+    if (std::isfinite(max_l)) {
+        for (size_t i = 0; i < cands.size(); ++i) {
+            const double val = static_cast<double>(cands[i].first);
+            const double pr = std::isfinite(val) ? std::exp((val - max_l) * inv_temp) : 0.0;
+            probs[i] = pr;
+            sum += pr;
+        }
     }
-    const double inv_sum = (sum > 0.0) ? (1.0 / sum) : (1.0 / static_cast<double>(probs.size()));
-    for (double& pr : probs) pr *= inv_sum;
+    if (sum > 0.0 && std::isfinite(sum)) {
+        const double inv_sum = 1.0 / sum;
+        for (double& pr : probs) pr *= inv_sum;
+    } else {
+        const double unif = 1.0 / static_cast<double>(probs.size());
+        for (double& pr : probs) pr = unif;
+    }
 
     size_t keep = probs.size();
     if (use_topp) {
@@ -237,14 +241,15 @@ inline FilteredDistribution build_filtered_distribution(
 
     double kept_sum = 0.0;
     for (size_t i = 0; i < keep; ++i) kept_sum += probs[i];
-    const double inv_kept = (kept_sum > 0.0) ? (1.0 / kept_sum) : (1.0 / static_cast<double>(keep));
+    const bool valid_kept = (kept_sum > 0.0 && std::isfinite(kept_sum));
+    const double inv_kept = valid_kept ? (1.0 / kept_sum) : (1.0 / static_cast<double>(keep));
 
     dist.dense = false;
     dist.ids.resize(keep);
     dist.probs.resize(keep);
     for (size_t i = 0; i < keep; ++i) {
         dist.ids[i] = cands[i].second;
-        dist.probs[i] = probs[i] * inv_kept;
+        dist.probs[i] = valid_kept ? (probs[i] * inv_kept) : inv_kept;
     }
     return dist;
 }
@@ -255,24 +260,83 @@ inline int32_t sample_residual_distribution(
     std::mt19937_64& rng
 ) {
     // Only tokens with p(v) > 0 can have max(0, p(v) - q(v)) > 0.
+    // Guaranteed O(V) worst-case even for top_k=0, top_p=0.99, temp=2.0!
+    if (p_dist.dense) {
+        const size_t V = p_dist.dense_probs.size();
+        if (V == 0) return 0;
+
+        std::vector<double> r_dense(V);
+        double z = 0.0;
+        if (q_dist.dense) {
+            const size_t qV = q_dist.dense_probs.size();
+            for (size_t i = 0; i < V; ++i) {
+                const double qv = (i < qV) ? q_dist.dense_probs[i] : 0.0;
+                const double diff = p_dist.dense_probs[i] - qv;
+                if (diff > 0.0) {
+                    r_dense[i] = diff;
+                    z += diff;
+                } else {
+                    r_dense[i] = 0.0;
+                }
+            }
+        } else {
+            // O(V + |q|): copy dense p, subtract sparse q, clamp & accumulate z
+            r_dense = p_dist.dense_probs;
+            for (size_t j = 0; j < q_dist.ids.size(); ++j) {
+                const int32_t id = q_dist.ids[j];
+                if (id >= 0 && static_cast<size_t>(id) < V) {
+                    r_dense[static_cast<size_t>(id)] -= q_dist.probs[j];
+                }
+            }
+            for (size_t i = 0; i < V; ++i) {
+                if (r_dense[i] > 0.0) {
+                    z += r_dense[i];
+                } else {
+                    r_dense[i] = 0.0;
+                }
+            }
+        }
+
+        if (!(z > 1e-12) || !std::isfinite(z)) {
+            return p_dist.sample(rng);
+        }
+
+        std::uniform_real_distribution<double> u01(0.0, z);
+        const double r = u01(rng);
+        double acc = 0.0;
+        int32_t last_pos = 0;
+        for (size_t i = 0; i < V; ++i) {
+            if (r_dense[i] > 0.0) {
+                last_pos = static_cast<int32_t>(i);
+                acc += r_dense[i];
+                if (r < acc) return last_pos;
+            }
+        }
+        return last_pos;
+    }
+
     std::vector<int32_t> r_ids;
     std::vector<double> r_probs;
+    r_ids.reserve(p_dist.ids.size());
+    r_probs.reserve(p_dist.ids.size());
     double z = 0.0;
 
-    if (p_dist.dense) {
-        r_ids.reserve(64);
-        r_probs.reserve(64);
-        for (size_t i = 0; i < p_dist.dense_probs.size(); ++i) {
-            const double diff = p_dist.dense_probs[i] - q_dist.prob_of(static_cast<int32_t>(i));
+    if (q_dist.dense) {
+        const size_t qV = q_dist.dense_probs.size();
+        for (size_t i = 0; i < p_dist.ids.size(); ++i) {
+            const int32_t id = p_dist.ids[i];
+            const double qv = (id >= 0 && static_cast<size_t>(id) < qV)
+                                  ? q_dist.dense_probs[static_cast<size_t>(id)]
+                                  : 0.0;
+            const double diff = p_dist.probs[i] - qv;
             if (diff > 0.0) {
-                r_ids.push_back(static_cast<int32_t>(i));
+                r_ids.push_back(id);
                 r_probs.push_back(diff);
                 z += diff;
             }
         }
-    } else {
-        r_ids.reserve(p_dist.ids.size());
-        r_probs.reserve(p_dist.ids.size());
+    } else if (q_dist.ids.size() <= 64u &&
+               p_dist.ids.size() * q_dist.ids.size() <= 4096u) {
         for (size_t i = 0; i < p_dist.ids.size(); ++i) {
             const int32_t id = p_dist.ids[i];
             const double diff = p_dist.probs[i] - q_dist.prob_of(id);
@@ -282,9 +346,26 @@ inline int32_t sample_residual_distribution(
                 z += diff;
             }
         }
+    } else {
+        std::unordered_map<int32_t, double> q_map;
+        q_map.reserve(q_dist.ids.size());
+        for (size_t j = 0; j < q_dist.ids.size(); ++j) {
+            q_map[q_dist.ids[j]] = q_dist.probs[j];
+        }
+        for (size_t i = 0; i < p_dist.ids.size(); ++i) {
+            const int32_t id = p_dist.ids[i];
+            auto it = q_map.find(id);
+            const double qv = (it != q_map.end()) ? it->second : 0.0;
+            const double diff = p_dist.probs[i] - qv;
+            if (diff > 0.0) {
+                r_ids.push_back(id);
+                r_probs.push_back(diff);
+                z += diff;
+            }
+        }
     }
 
-    if (z <= 1e-12 || r_ids.empty()) {
+    if (!(z > 1e-12) || !std::isfinite(z) || r_ids.empty()) {
         return p_dist.sample(rng);
     }
 
@@ -300,13 +381,34 @@ inline int32_t sample_residual_distribution(
 
 } // namespace detail
 
+struct MtpDraftResult {
+    std::vector<int32_t> draft_tokens; // Proposed K tokens (K <= 3)
+    std::vector<float> draft_logprobs; // Exact log q_k(draft_tokens[k]) for each step
+    std::vector<float> draft_logits;   // Optional [K * vocab_size] FP32 (populated when return_logits=true)
+    uint32_t start_pos = 0;            // MTP KV cache position before drafting
+    uint32_t end_pos = 0;              // MTP KV cache position after drafting (start_pos + K)
+    double draft_ms = 0.0;             // Elapsed GPU + host wall time in ms for K draft steps
+    std::vector<detail::FilteredDistribution> draft_dists; // Precomputed filtered q_k (eliminates 3 MiB/slot draft_logits copy!)
+};
+
+struct SpeculativeVerifyResult {
+    std::vector<int32_t> emitted_tokens; // Length in [1, K + 1]: accepted drafts + (correction or bonus token)
+    uint32_t num_drafted = 0;            // K
+    uint32_t num_accepted = 0;           // 0 .. K (draft tokens accepted; excludes correction/bonus)
+    bool all_accepted = false;           // True iff num_accepted == num_drafted (bonus token emitted)
+    int32_t rejected_index = -1;         // First rejected draft index in [0, K-1], or -1 if all accepted
+};
+
 // Exact greedy AND stochastic speculative rejection sampling (Leviathan et al. 2023).
 //   - Greedy (params.temperature <= 0): 100% bit-exact parity with standard autoregressive argmax.
+//     When `precomputed_target_argmax` (>= K + 1 entries) is provided and no penalties are active,
+//     verifies in O(K) without touching `target_logits`!
 //   - Stochastic (params.temperature > 0): accept draft d_i with prob min(1, p_target(d_i) / p_draft(d_i));
 //     on first rejection sample from normalized max(0, p_target - p_draft); if all K accepted,
 //     sample bonus token K+1 from p_target[K]. 100% lossless target distribution!
-//   - target_logits: [(K + 1) * vocab_size] FP32
-//   - draft_logits : [K * vocab_size] FP32 (may be nullptr when temperature <= 0 or K == 0)
+//     When `precomputed_draft_dists` (>= K entries) is provided, skips rebuilding q_dist from `draft_logits`!
+//   - target_logits: [(K + 1) * vocab_size] FP32 (may be nullptr if greedy fast-path uses precomputed_target_argmax)
+//   - draft_logits : [K * vocab_size] FP32 (may be nullptr when temperature <= 0, K == 0, or precomputed_draft_dists provided)
 inline SpeculativeVerifyResult verify_speculative(
     std::span<const int32_t> draft_tokens,
     const float* target_logits,
@@ -314,18 +416,42 @@ inline SpeculativeVerifyResult verify_speculative(
     size_t vocab_size,
     const SamplingParams& params,
     std::mt19937_64& rng,
-    const std::unordered_map<int32_t, int32_t>* seen_counts = nullptr
+    const std::unordered_map<int32_t, int32_t>* seen_counts = nullptr,
+    std::span<const detail::FilteredDistribution> precomputed_draft_dists = {},
+    std::span<const int32_t> precomputed_target_argmax = {}
 ) {
     const uint32_t K = static_cast<uint32_t>(draft_tokens.size());
     SpeculativeVerifyResult res{};
     res.num_drafted = K;
     res.emitted_tokens.reserve(K + 1u);
 
+    const bool has_penalties = (params.presence_penalty != 0.0f || params.repetition_penalty != 1.0f);
+
+    // --- Fast Path A0: GPU-Precomputed Argmax Greedy (ZERO 248K-float CPU scans!) ---
+    if (params.temperature <= 0.0f && !has_penalties &&
+        precomputed_target_argmax.size() >= size_t(K + 1u)) {
+        for (uint32_t i = 0; i < K; ++i) {
+            const int32_t target_tok = precomputed_target_argmax[i];
+            if (target_tok == draft_tokens[i]) {
+                res.emitted_tokens.push_back(draft_tokens[i]);
+                ++res.num_accepted;
+            } else {
+                res.emitted_tokens.push_back(target_tok);
+                res.all_accepted = false;
+                res.rejected_index = static_cast<int32_t>(i);
+                return res;
+            }
+        }
+        res.emitted_tokens.push_back(precomputed_target_argmax[K]);
+        res.all_accepted = true;
+        res.rejected_index = -1;
+        return res;
+    }
+
     if (!target_logits || vocab_size == 0) {
         throw std::invalid_argument("verify_speculative: target_logits and vocab_size must be non-zero");
     }
 
-    const bool has_penalties = (params.presence_penalty != 0.0f || params.repetition_penalty != 1.0f);
     std::unordered_map<int32_t, int32_t> local_seen;
     const std::unordered_map<int32_t, int32_t>* active_seen = seen_counts;
     if (has_penalties) {
@@ -359,16 +485,27 @@ inline SpeculativeVerifyResult verify_speculative(
     }
 
     // --- Path B: Exact Stochastic Speculative Rejection Sampling (Leviathan et al. 2023) ---
-    if (K > 0 && !draft_logits) {
-        throw std::invalid_argument("verify_speculative: draft_logits required when temperature > 0 and K > 0");
+    const bool has_precomputed_q = (precomputed_draft_dists.size() >= size_t(K));
+    if (K > 0 && !draft_logits && !has_precomputed_q) {
+        throw std::invalid_argument(
+            "verify_speculative: draft_logits or precomputed_draft_dists required when temperature > 0 and K > 0");
     }
 
     std::uniform_real_distribution<double> u01(0.0, 1.0);
     for (uint32_t i = 0; i < K; ++i) {
         const float* t_row = target_logits + size_t(i) * vocab_size;
-        const float* d_row = draft_logits + size_t(i) * vocab_size;
         auto p_dist = detail::build_filtered_distribution(t_row, vocab_size, params, active_seen);
-        auto q_dist = detail::build_filtered_distribution(d_row, vocab_size, params, active_seen);
+
+        detail::FilteredDistribution computed_q;
+        const detail::FilteredDistribution* q_ptr = nullptr;
+        if (has_precomputed_q) {
+            q_ptr = &precomputed_draft_dists[i];
+        } else {
+            const float* d_row = draft_logits + size_t(i) * vocab_size;
+            computed_q = detail::build_filtered_distribution(d_row, vocab_size, params, active_seen);
+            q_ptr = &computed_q;
+        }
+        const detail::FilteredDistribution& q_dist = *q_ptr;
 
         const int32_t d_tok = draft_tokens[i];
         const double p_x = p_dist.prob_of(d_tok);
@@ -486,6 +623,7 @@ inline SpeculativeVerifyResult verify_speculative_probs(
 class MtpBatchDispatcher {
 public:
     explicit MtpBatchDispatcher(const MetalContext& ctx);
+    const MetalContext& context() const noexcept { return ctx_; }
 
     // Fuse e [M, hidden] + hs [M * hc_count, hidden] -> x_mtp [M, hc_count * hidden]
     void encode_mtp_broadcast_add_hc4(
@@ -568,6 +706,18 @@ public:
         uint32_t num_layers = 1
     ) const;
 
+    // Coalesced 128-bit GPU batched rollback across multiple rejected slots in ONE launch per layer
+    void encode_gdn_state_rollback_batch(
+        void* mtl_encoder_raw,
+        void* src_hist_buf, uint64_t src_hist_off,
+        void* dst_state_buf, uint64_t dst_state_off,
+        void* slot_ids_buf, uint64_t slot_ids_off,
+        void* accepted_counts_buf, uint64_t accepted_counts_off,
+        uint32_t num_slots,
+        uint32_t bytes_per_slot,
+        uint32_t hist_per_slot = 3
+    ) const;
+
     // Fast GPU exact log-softmax logprob for K selected tokens using max_vals from hm_argmax_f32
     void encode_selected_logprob_f32(
         void* mtl_encoder_raw,
@@ -581,6 +731,13 @@ public:
 
 private:
     const MetalContext& ctx_;
+    void* pso_mtp_broadcast_add_hc4_ = nullptr;
+    void* pso_gdn_conv1d_silu_batched_ = nullptr;
+    void* pso_gdn_delta_recurrent_batched_ = nullptr;
+    void* pso_gdn_rmsnorm_gated_ = nullptr;
+    void* pso_gdn_state_snapshot_copy_ = nullptr;
+    void* pso_gdn_state_rollback_batch_ = nullptr;
+    void* pso_selected_logprob_f32_ = nullptr;
 };
 
 // ============================================================================
@@ -593,6 +750,30 @@ struct Mtp3Config {
     uint32_t max_draft_k = 3;     // Qwen4 MTP3 default K = 3
     uint32_t prefill_chunk = 512;
     bool fast_i8_prefill = false;
+};
+
+struct MtpBatchDraftItem {
+    uint32_t slot_id = 0;
+    const bf16_t* h_last_4stream = nullptr; // [8192] BF16 (used when h_last_buf == nullptr)
+    void* h_last_buf = nullptr;             // Optional zero-copy GPU buffer (bridged id<MTLBuffer>)
+    uint64_t h_last_off = 0;                // Byte offset into h_last_buf
+    int32_t committed_token = 0;
+    uint32_t pos = 0;
+    uint32_t k = 3;
+    bool return_logits = false;             // Copy full [k * vocab] FP32 logits (ignored if return_dists == true)
+    bool return_dists = false;              // Return precomputed FilteredDistributions (zero 3 MiB logits copy)
+    const SamplingParams* sampling = nullptr;
+    std::mt19937_64* rng = nullptr;
+    const std::unordered_map<int32_t, int32_t>* seen_counts = nullptr;
+    // Optional fused 1-token MTP KV sync (e.g., after an all-accepted bonus-token step):
+    // When has_sync_step == true, encodes a run_head=false MTP forward step at `sync_pos`
+    // using `sync_h_4stream` and `sync_token` IN THE SAME Metal command buffer right before k=0!
+    bool has_sync_step = false;
+    const bf16_t* sync_h_4stream = nullptr;
+    int32_t sync_token = 0;
+    uint32_t sync_pos = 0;
+    // Skip hm_selected_logprob_f32 in greedy path when caller does not inspect draft_logprobs!
+    bool need_logprobs = true;
 };
 
 class Mtp3Drafter {
@@ -678,6 +859,12 @@ public:
         uint32_t slot_id = 0
     );
 
+    // Batched K-step MTP3 drafting across C concurrent slots with unified M=C GPU passes:
+    //   - Greedy without penalties: encodes ALL K steps into ONE Metal command buffer
+    //     (reading 540 MB lm_head and MTP dense/MoE weights ONCE per k-step across all C slots!).
+    //   - Stochastic or mixed: encodes ONE M=C command buffer per k-step (K CBs instead of C*K).
+    std::vector<MtpDraftResult> draft_k_batch(std::span<const MtpBatchDraftItem> items);
+
     // Static convenience alias to exact Leviathan-2023 speculative verifier.
     static SpeculativeVerifyResult verify_speculative(
         std::span<const int32_t> draft_tokens,
@@ -686,9 +873,13 @@ public:
         size_t vocab_size,
         const SamplingParams& params,
         std::mt19937_64& rng,
-        const std::unordered_map<int32_t, int32_t>* seen_counts = nullptr
+        const std::unordered_map<int32_t, int32_t>* seen_counts = nullptr,
+        std::span<const detail::FilteredDistribution> precomputed_draft_dists = {},
+        std::span<const int32_t> precomputed_target_argmax = {}
     ) {
-        return hm::verify_speculative(draft_tokens, target_logits, draft_logits, vocab_size, params, rng, seen_counts);
+        return hm::verify_speculative(draft_tokens, target_logits, draft_logits, vocab_size,
+                                      params, rng, seen_counts, precomputed_draft_dists,
+                                      precomputed_target_argmax);
     }
 
 private:

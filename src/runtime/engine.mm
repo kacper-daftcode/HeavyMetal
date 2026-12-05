@@ -4,12 +4,17 @@
 #include "hm/engine.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <new>
 #include <numeric>
 #include <stdexcept>
+#include <sys/mman.h>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -18,10 +23,10 @@ namespace {
 
 constexpr int32_t kImageTokenId = 248056;
 constexpr int32_t kEosTokenId = 248044;
-constexpr uint32_t kRecurrentSnapMagic = 0x53524D48u; // "HMRS"
-constexpr uint32_t kRecurrentSnapVersion = 1u;
+constexpr uint32_t kAnchorMagic = 0x414D4851u; // "QHMA" (unified with server_backend.mm)
+constexpr uint32_t kAnchorVersion = 1u;
 
-struct RecurrentSnapHeader {
+struct AnchorHeader {
     uint32_t magic;
     uint32_t version;
     uint32_t seq_len;
@@ -31,7 +36,7 @@ struct RecurrentSnapHeader {
     uint32_t num_gdn;
     uint32_t num_qsa;
 };
-static_assert(sizeof(RecurrentSnapHeader) == 32);
+static_assert(sizeof(AnchorHeader) == 32);
 
 id<MTLBuffer> alloc_shared(id<MTLDevice> dev, size_t nbytes) {
     id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(nbytes, 64)
@@ -40,10 +45,17 @@ id<MTLBuffer> alloc_shared(id<MTLDevice> dev, size_t nbytes) {
     return b;
 }
 
+id<MTLBuffer> alloc_private(id<MTLDevice> dev, size_t nbytes) {
+    id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(nbytes, 64)
+                                       options:MTLResourceStorageModePrivate];
+    if (!b) throw std::runtime_error("Metal private buffer allocation failed (" + std::to_string(nbytes) + " bytes)");
+    return b;
+}
+
 // Unified-memory KvPageStorageAdapter bridging TrellisKvPool + paged QSA indexer keys to PrefixCache.
-// Each 64-token page persists:
-//   - All `num_layers` (11: 10 trunk + 1 MTP) Trellis-KV K+V blocks (33,792 B/layer = 371,712 B)
-//   - All `num_layers` compressed QSA indexer keys (16 blocks x 128 dims x 2 B = 4,096 B/layer = 45,056 B)
+// Each 64-token page persists (matching BatchTrellisKvStorageAdapter byte-for-byte for shared L2 NVMe cache):
+//   - All `num_layers` (10 trunk QSA layers) Trellis-KV K+V blocks (33,792 B/layer = 337,920 B)
+//   - All `num_layers` compressed QSA indexer keys (16 blocks x 128 dims x 2 B = 4,096 B/layer = 40,960 B)
 class TrellisKvStorageAdapter final : public KvPageStorageAdapter {
 public:
     TrellisKvStorageAdapter(TrellisKvPool* pool, uint32_t idx_blocks_per_page = 16, uint32_t idx_dim = 128)
@@ -54,17 +66,33 @@ public:
           idx_bytes_all_layers_(size_t(num_layers_) * idx_bytes_per_layer_),
           kv_bytes_all_layers_(pool->page_bytes()),
           total_page_bytes_(kv_bytes_all_layers_ + idx_bytes_all_layers_),
-          idx_k_pool_(size_t(max_pages_) * idx_bytes_all_layers_, 0u) {}
+          idx_pool_bytes_(std::max<size_t>(size_t(max_pages_) * idx_bytes_all_layers_, 4096u)) {
+        void* p = ::mmap(nullptr, idx_pool_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) {
+            throw std::bad_alloc();
+        }
+        idx_k_pool_ = static_cast<uint8_t*>(p);
+    }
+
+    ~TrellisKvStorageAdapter() override {
+        if (idx_k_pool_) {
+            ::munmap(idx_k_pool_, idx_pool_bytes_);
+            idx_k_pool_ = nullptr;
+        }
+    }
+
+    TrellisKvStorageAdapter(const TrellisKvStorageAdapter&) = delete;
+    TrellisKvStorageAdapter& operator=(const TrellisKvStorageAdapter&) = delete;
 
     size_t page_bytes() const noexcept { return total_page_bytes_; }
     size_t idx_bytes_per_layer() const noexcept { return idx_bytes_per_layer_; }
 
     uint8_t* idx_page_layer_ptr(uint32_t page_id, uint32_t layer) noexcept {
-        return idx_k_pool_.data() + size_t(page_id) * idx_bytes_all_layers_ + size_t(layer) * idx_bytes_per_layer_;
+        return idx_k_pool_ + size_t(page_id) * idx_bytes_all_layers_ + size_t(layer) * idx_bytes_per_layer_;
     }
 
     const uint8_t* idx_page_layer_ptr(uint32_t page_id, uint32_t layer) const noexcept {
-        return idx_k_pool_.data() + size_t(page_id) * idx_bytes_all_layers_ + size_t(layer) * idx_bytes_per_layer_;
+        return idx_k_pool_ + size_t(page_id) * idx_bytes_all_layers_ + size_t(layer) * idx_bytes_per_layer_;
     }
 
     void read_page_bytes(uint32_t page_id, void* dst, size_t byte_len) override {
@@ -78,7 +106,7 @@ public:
             std::memcpy(out + size_t(l) * lbytes, kv_base + pool_->page_byte_offset(l, page_id), lbytes);
         }
         std::memcpy(out + kv_bytes_all_layers_,
-                    idx_k_pool_.data() + size_t(page_id) * idx_bytes_all_layers_,
+                    idx_k_pool_ + size_t(page_id) * idx_bytes_all_layers_,
                     idx_bytes_all_layers_);
     }
 
@@ -92,7 +120,7 @@ public:
         for (uint32_t l = 0; l < num_layers_; ++l) {
             std::memcpy(kv_base + pool_->page_byte_offset(l, page_id), in + size_t(l) * lbytes, lbytes);
         }
-        std::memcpy(idx_k_pool_.data() + size_t(page_id) * idx_bytes_all_layers_,
+        std::memcpy(idx_k_pool_ + size_t(page_id) * idx_bytes_all_layers_,
                     in + kv_bytes_all_layers_,
                     idx_bytes_all_layers_);
     }
@@ -105,7 +133,8 @@ private:
     size_t idx_bytes_all_layers_ = 0;
     size_t kv_bytes_all_layers_ = 0;
     size_t total_page_bytes_ = 0;
-    std::vector<uint8_t> idx_k_pool_;
+    size_t idx_pool_bytes_ = 0;
+    uint8_t* idx_k_pool_ = nullptr;
 };
 
 struct GdnLayerWeights {
@@ -215,6 +244,7 @@ struct Qwen4Engine::Impl {
     id<MTLBuffer> ple_conv_state = nil; // [8192, 9] bf16
     std::vector<GdnLayerState> gdn_states;
     std::vector<QsaLayerState> qsa_states;
+    uint32_t idx_blocks_cap = 0;
 
     // Paged Trellis-KV active page table (logical_page -> physical TrellisKvPool page_id)
     std::vector<int32_t> host_page_table;
@@ -222,47 +252,48 @@ struct Qwen4Engine::Impl {
     uint32_t page_table_cap = 0;
 
     // Reusable activation & scratch buffers sized for max_m = prefill_chunk
+    // Pure GPU-only intermediates use MTLResourceStorageModePrivate; CPU-accessed buffers stay Shared.
     uint32_t scratch_max_m = 0;
-    id<MTLBuffer> b_tok_ids = nil;
-    id<MTLBuffer> b_kv_pos = nil;
-    id<MTLBuffer> b_tmp_kv_pos = nil;    // [0, 1, ..., M-1] for Trellis-KV temp K/V prep
-    id<MTLBuffer> b_rope_3d = nil;       // [3, M] axis-major int32
-    id<MTLBuffer> b_ple_hist = nil;
-    id<MTLBuffer> b_h_streams = nil;     // [M, 8192] bf16
-    id<MTLBuffer> b_h_norm = nil;        // [M, 8192] bf16
-    id<MTLBuffer> b_hc_di = nil;         // [M, 260] bf16
-    id<MTLBuffer> b_hc_down_act = nil;   // [M, 256] bf16
-    id<MTLBuffer> b_hc_inj_w = nil;      // [M, 4] float
-    id<MTLBuffer> b_hc_up = nil;         // [M, 8192] bf16
-    id<MTLBuffer> b_x_mid = nil;         // [M, 2048] bf16
-    id<MTLBuffer> b_blk_out = nil;       // [M, 2048] bf16
-    id<MTLBuffer> b_attn_out = nil;      // [M, 4096] bf16
-    id<MTLBuffer> b_proj_big = nil;      // [M, 12288] bf16
-    id<MTLBuffer> b_gdn_ab = nil;        // [M, 64] bf16
-    id<MTLBuffer> b_gdn_qkv_conv = nil;  // [M, 8192] bf16
-    id<MTLBuffer> b_gdn_core = nil;      // [M, 4096] bf16
-    id<MTLBuffer> b_ple_embed = nil;     // [M, 2048] bf16
-    id<MTLBuffer> b_ple_gval = nil;      // [M, 8192] bf16
-    id<MTLBuffer> b_ple_gnorm = nil;     // [M, 8192] bf16
-    id<MTLBuffer> b_sh_gu = nil;         // [M, 1024] bf16
-    id<MTLBuffer> b_sh_mid = nil;        // [M, 512] bf16
-    id<MTLBuffer> b_sh_out = nil;        // [M, 2048] bf16
-    id<MTLBuffer> b_logits_f32 = nil;    // [logits_cap, vocab_size] float
+    id<MTLBuffer> b_tok_ids = nil;           // Shared
+    id<MTLBuffer> b_kv_pos = nil;            // Shared
+    id<MTLBuffer> b_tmp_kv_pos = nil;        // Shared: [0, 1, ..., M-1] for Trellis-KV temp K/V prep
+    id<MTLBuffer> b_rope_3d = nil;           // Shared: [3, M] axis-major int32
+    id<MTLBuffer> b_ple_hist = nil;          // Shared: [M + 2] int32
+    id<MTLBuffer> b_h_streams = nil;         // Shared: [M, 8192] bf16 (vision scatter & out_hidden_4stream)
+    id<MTLBuffer> b_h_norm = nil;            // Private: [M, 8192] bf16
+    id<MTLBuffer> b_hc_down_act = nil;       // Private: [M, 256] bf16
+    id<MTLBuffer> b_hc_inj_w = nil;          // Private: [M, 4] float
+    id<MTLBuffer> b_x_mid = nil;             // Private: [M, 2048] bf16
+    id<MTLBuffer> b_hidden_last_stage = nil; // Shared: [2048] bf16 (blitted only when out_hidden_last != nullptr)
+    id<MTLBuffer> b_blk_out = nil;           // Private: [M, 2048] bf16
+    id<MTLBuffer> b_attn_out = nil;          // Private: [M, 4096] bf16
+    id<MTLBuffer> b_proj_big = nil;          // Private: [M, 12288] bf16
+    id<MTLBuffer> b_gdn_ab = nil;            // Private: [M, 64] bf16
+    id<MTLBuffer> b_gdn_qkv_conv = nil;      // Private: [M, 8192] bf16
+    id<MTLBuffer> b_gdn_core = nil;          // Private: [M, 4096] bf16
+    id<MTLBuffer> b_ple_embed = nil;         // Shared: [M, 2048] bf16 (CPU PLE gather output)
+    id<MTLBuffer> b_ple_gval = nil;          // Private: [M, 8192] bf16
+    id<MTLBuffer> b_ple_gnorm = nil;         // Private: [M, 8192] bf16
+    id<MTLBuffer> b_sh_gu = nil;             // Private: [M, 1024] bf16
+    id<MTLBuffer> b_sh_mid = nil;            // Private: [M, 512] bf16
+    id<MTLBuffer> b_sh_out = nil;            // Private: [M, 2048] bf16
+    id<MTLBuffer> b_logits_f32 = nil;        // Shared: [logits_cap, vocab_size] float
+    id<MTLBuffer> b_argmax_ids = nil;        // Shared: [1] int32 (GPU argmax fast path)
     uint32_t logits_cap = 0;
 
-    // QSA scratch
+    // QSA scratch (all Private)
     id<MTLBuffer> b_qsa_q = nil;
     id<MTLBuffer> b_qsa_gate = nil;
-    id<MTLBuffer> b_qsa_k_tmp = nil;     // [M, 2, 256] bf16 (Trellis-KV temp K before Viterbi store)
-    id<MTLBuffer> b_qsa_v_tmp = nil;     // [M, 2, 256] bf16 (Trellis-KV temp V before Viterbi store)
+    id<MTLBuffer> b_qsa_k_tmp = nil;         // [M, 2, 256] bf16 (Trellis-KV temp K before Viterbi store)
+    id<MTLBuffer> b_qsa_v_tmp = nil;         // [M, 2, 256] bf16 (Trellis-KV temp V before Viterbi store)
     id<MTLBuffer> b_qsa_qidx = nil;
     id<MTLBuffer> b_qsa_kidx_raw = nil;
-    id<MTLBuffer> b_qsa_topk = nil;      // [M, 513] int32 (512 top-k + 1 unfinished tail slot)
-    id<MTLBuffer> b_qsa_idx_scores = nil;// [8, max_blocks] float for 2-pass long-ctx indexer
+    id<MTLBuffer> b_qsa_topk = nil;          // [M, 513] int32 (512 top-k + 1 unfinished tail slot)
+    id<MTLBuffer> b_qsa_idx_scores = nil;    // [8, max_blocks] float for 2-pass long-ctx indexer
     id<MTLBuffer> b_qsa_splitk_o = nil;
     id<MTLBuffer> b_qsa_splitk_ml = nil;
 
-    // MoE scratch
+    // MoE scratch (all Private)
     id<MTLBuffer> b_moe_logits = nil;
     id<MTLBuffer> b_moe_topk_ids = nil;
     id<MTLBuffer> b_moe_topk_w = nil;
@@ -276,7 +307,7 @@ struct Qwen4Engine::Impl {
     id<MTLBuffer> b_moe_mid = nil;
     id<MTLBuffer> b_moe_slot_out = nil;
 
-    // Prefill NAX scratch
+    // Prefill NAX scratch (all Private)
     id<MTLBuffer> b_pf_w_bf16 = nil;
     id<MTLBuffer> b_pf_x_i8 = nil;
     id<MTLBuffer> b_pf_w_i8 = nil;
@@ -296,6 +327,41 @@ struct Qwen4Engine::Impl {
         }
     }
 
+    void ensure_idx_capacity(uint32_t needed_tokens, bool preserve_existing = true) {
+        const uint32_t need_blocks = std::max<uint32_t>((needed_tokens + 3u) / 4u, 64u);
+        if (need_blocks <= idx_blocks_cap) return;
+        const uint32_t max_blocks = std::max<uint32_t>((opts.max_seq_len + 3u) / 4u, 64u);
+        uint32_t new_cap = std::max<uint32_t>(idx_blocks_cap, 8192u);
+        while (new_cap < need_blocks && new_cap < max_blocks) {
+            new_cap = std::min<uint32_t>(new_cap * 2u, max_blocks);
+        }
+        new_cap = std::max(new_cap, need_blocks);
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->mtl_device_raw();
+        const uint32_t copy_blocks = preserve_existing
+            ? std::min<uint32_t>((cur_seq_len + 3u) / 4u, idx_blocks_cap)
+            : 0u;
+        const size_t copy_bytes = size_t(copy_blocks) * 128ull * sizeof(bf16_t);
+        for (auto& st : qsa_states) {
+            id<MTLBuffer> grown = alloc_shared(dev, uint64_t(new_cap) * 128ull * sizeof(bf16_t));
+            if (copy_bytes > 0 && st.idx_k_comp != nil) {
+                std::memcpy([grown contents], [st.idx_k_comp contents], copy_bytes);
+            }
+            st.idx_k_comp = grown;
+        }
+        idx_blocks_cap = new_cap;
+    }
+
+    void shrink_idx_if_oversized() {
+        const uint32_t base_cap = std::min<uint32_t>(
+            std::max<uint32_t>((opts.max_seq_len + 3u) / 4u, 64u), 8192u);
+        if (idx_blocks_cap <= base_cap) return;
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->mtl_device_raw();
+        for (auto& st : qsa_states) {
+            st.idx_k_comp = alloc_shared(dev, uint64_t(base_cap) * 128ull * sizeof(bf16_t));
+        }
+        idx_blocks_cap = base_cap;
+    }
+
     VisionEncoder& ensure_vision() {
         if (!vision_encoder) {
             VisionEncoderConfig vcfg;
@@ -310,6 +376,12 @@ struct Qwen4Engine::Impl {
     void ensure_scratch(uint32_t M, uint32_t need_logits_rows) {
         id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->mtl_device_raw();
         const auto& cfg = loader.manifest().config;
+        if (!b_argmax_ids) {
+            b_argmax_ids = alloc_shared(dev, 64);
+        }
+        if (!b_hidden_last_stage) {
+            b_hidden_last_stage = alloc_shared(dev, 2048u * sizeof(bf16_t));
+        }
         if (M > scratch_max_m) {
             const uint32_t cap = std::max(M, opts.prefill_chunk);
             scratch_max_m = cap;
@@ -323,60 +395,128 @@ struct Qwen4Engine::Impl {
             b_rope_3d = alloc_shared(dev, size_t(cap) * 3 * 4);
             b_ple_hist = alloc_shared(dev, size_t(cap + 2) * 4);
             b_h_streams = alloc_shared(dev, size_t(cap) * 8192 * 2);
-            b_h_norm = alloc_shared(dev, size_t(cap) * 8192 * 2);
-            b_hc_di = alloc_shared(dev, size_t(cap) * 260 * 2);
-            b_hc_down_act = alloc_shared(dev, size_t(cap) * 256 * 2);
-            b_hc_inj_w = alloc_shared(dev, size_t(cap) * 4 * 4);
-            b_hc_up = alloc_shared(dev, size_t(cap) * 8192 * 2);
-            b_x_mid = alloc_shared(dev, size_t(cap) * 2048 * 2);
-            b_blk_out = alloc_shared(dev, size_t(cap) * 2048 * 2);
-            b_attn_out = alloc_shared(dev, size_t(cap) * 4096 * 2);
-            b_proj_big = alloc_shared(dev, size_t(cap) * 12288 * 2);
-            b_gdn_ab = alloc_shared(dev, size_t(cap) * 64 * 2);
-            b_gdn_qkv_conv = alloc_shared(dev, size_t(cap) * 8192 * 2);
-            b_gdn_core = alloc_shared(dev, size_t(cap) * 4096 * 2);
+            b_h_norm = alloc_private(dev, size_t(cap) * 8192 * 2);
+            b_hc_down_act = alloc_private(dev, size_t(cap) * 256 * 2);
+            b_hc_inj_w = alloc_private(dev, size_t(cap) * 4 * 4);
+            b_x_mid = alloc_private(dev, size_t(cap) * 2048 * 2);
+            b_blk_out = alloc_private(dev, size_t(cap) * 2048 * 2);
+            b_attn_out = alloc_private(dev, size_t(cap) * 4096 * 2);
+            b_proj_big = alloc_private(dev, size_t(cap) * 12288 * 2);
+            b_gdn_ab = alloc_private(dev, size_t(cap) * 64 * 2);
+            b_gdn_qkv_conv = alloc_private(dev, size_t(cap) * 8192 * 2);
+            b_gdn_core = alloc_private(dev, size_t(cap) * 4096 * 2);
             b_ple_embed = alloc_shared(dev, size_t(cap) * 2048 * 2);
-            b_ple_gval = alloc_shared(dev, size_t(cap) * 8192 * 2);
-            b_ple_gnorm = alloc_shared(dev, size_t(cap) * 8192 * 2);
-            b_sh_gu = alloc_shared(dev, size_t(cap) * 1024 * 2);
-            b_sh_mid = alloc_shared(dev, size_t(cap) * 512 * 2);
-            b_sh_out = alloc_shared(dev, size_t(cap) * 2048 * 2);
+            b_ple_gval = alloc_private(dev, size_t(cap) * 8192 * 2);
+            b_ple_gnorm = alloc_private(dev, size_t(cap) * 8192 * 2);
+            b_sh_gu = alloc_private(dev, size_t(cap) * 1024 * 2);
+            b_sh_mid = alloc_private(dev, size_t(cap) * 512 * 2);
+            b_sh_out = alloc_private(dev, size_t(cap) * 2048 * 2);
 
-            b_qsa_q = alloc_shared(dev, size_t(cap) * 4096 * 2);
-            b_qsa_gate = alloc_shared(dev, size_t(cap) * 4096 * 2);
-            b_qsa_k_tmp = alloc_shared(dev, size_t(cap) * 2 * 256 * 2);
-            b_qsa_v_tmp = alloc_shared(dev, size_t(cap) * 2 * 256 * 2);
-            b_qsa_qidx = alloc_shared(dev, size_t(cap) * 512 * 2);
-            b_qsa_kidx_raw = alloc_shared(dev, size_t(cap) * 128 * 2);
-            b_qsa_topk = alloc_shared(dev, size_t(cap) * 513 * 4);
+            b_qsa_q = alloc_private(dev, size_t(cap) * 4096 * 2);
+            b_qsa_gate = alloc_private(dev, size_t(cap) * 4096 * 2);
+            b_qsa_k_tmp = alloc_private(dev, size_t(cap) * 2 * 256 * 2);
+            b_qsa_v_tmp = alloc_private(dev, size_t(cap) * 2 * 256 * 2);
+            b_qsa_qidx = alloc_private(dev, size_t(cap) * 512 * 2);
+            b_qsa_kidx_raw = alloc_private(dev, size_t(cap) * 128 * 2);
+            b_qsa_topk = alloc_private(dev, size_t(cap) * 513 * 4);
             const uint32_t max_blocks = (opts.max_seq_len + 3u) / 4u;
-            b_qsa_idx_scores = alloc_shared(dev, 8ull * std::max<uint32_t>(max_blocks, 64u) * 4);
-            b_qsa_splitk_o = alloc_shared(dev, 16ull * std::min<uint32_t>(cap, 8) * 16 * 256 * 4);
-            b_qsa_splitk_ml = alloc_shared(dev, 16ull * std::min<uint32_t>(cap, 8) * 16 * 2 * 4);
+            b_qsa_idx_scores = alloc_private(dev, 8ull * std::max<uint32_t>(max_blocks, 64u) * 4);
+            b_qsa_splitk_o = alloc_private(dev, 16ull * std::min<uint32_t>(cap, 8) * 16 * 256 * 4);
+            b_qsa_splitk_ml = alloc_private(dev, 16ull * std::min<uint32_t>(cap, 8) * 16 * 2 * 4);
 
-            b_moe_logits = alloc_shared(dev, size_t(cap) * 256 * 4);
-            b_moe_topk_ids = alloc_shared(dev, size_t(cap) * 8 * 2);
-            b_moe_topk_w = alloc_shared(dev, size_t(cap) * 8 * 4);
-            b_moe_sg_out = alloc_shared(dev, size_t(cap) * 4);
-            b_moe_offsets = alloc_shared(dev, 257 * 4);
-            b_moe_sorted_slot = alloc_shared(dev, size_t(cap) * 8 * 4);
-            b_moe_sorted_w = alloc_shared(dev, size_t(cap) * 8 * 4);
-            b_moe_act_gemv = alloc_shared(dev, 256 * 4);
-            b_moe_act_nax = alloc_shared(dev, 256 * 4);
-            b_moe_indirect = alloc_shared(dev, 12 * 4);
-            b_moe_mid = alloc_shared(dev, size_t(cap) * 8 * 512 * 2);
-            b_moe_slot_out = alloc_shared(dev, size_t(cap) * 8 * 2048 * 2);
+            b_moe_logits = alloc_private(dev, size_t(cap) * 256 * 4);
+            b_moe_topk_ids = alloc_private(dev, size_t(cap) * 8 * 2);
+            b_moe_topk_w = alloc_private(dev, size_t(cap) * 8 * 4);
+            b_moe_sg_out = alloc_private(dev, size_t(cap) * 4);
+            b_moe_offsets = alloc_private(dev, 257 * 4);
+            b_moe_sorted_slot = alloc_private(dev, size_t(cap) * 8 * 4);
+            b_moe_sorted_w = alloc_private(dev, size_t(cap) * 8 * 4);
+            b_moe_act_gemv = alloc_private(dev, 256 * 4);
+            b_moe_act_nax = alloc_private(dev, 256 * 4);
+            b_moe_indirect = alloc_private(dev, 12 * 4);
+            b_moe_mid = alloc_private(dev, size_t(cap) * 8 * 512 * 2);
+            b_moe_slot_out = alloc_private(dev, size_t(cap) * 8 * 2048 * 2);
 
-            b_pf_w_bf16 = alloc_shared(dev, 12288ull * 2048 * 2);
-            b_pf_x_i8 = alloc_shared(dev, size_t(cap) * 4096);
-            b_pf_w_i8 = alloc_shared(dev, 12288ull * 2048);
-            b_pf_s_a = alloc_shared(dev, size_t(cap) * 4);
-            b_pf_s_w = alloc_shared(dev, 12288ull * 4);
+            b_pf_w_bf16 = alloc_private(dev, 12288ull * 2048 * 2);
+            b_pf_x_i8 = alloc_private(dev, size_t(cap) * 4096);
+            b_pf_w_i8 = alloc_private(dev, 12288ull * 2048);
+            b_pf_s_a = alloc_private(dev, size_t(cap) * 4);
+            b_pf_s_w = alloc_private(dev, 12288ull * 4);
         }
         if (need_logits_rows > logits_cap) {
             logits_cap = need_logits_rows;
             b_logits_f32 = alloc_shared(dev, size_t(logits_cap) * size_t(cfg.vocab_size) * 4);
         }
+    }
+
+    void gather_ple_cpu(const int32_t* ph, uint32_t M, bf16_t* out_ple) const {
+        const auto* mult = reinterpret_cast<const int64_t*>(ple.multipliers.data_cpu);
+        const auto* vsizes = reinterpret_cast<const int64_t*>(ple.vocab_sizes.data_cpu);
+        const auto* offs = reinterpret_cast<const int64_t*>(ple.offsets.data_cpu);
+        const auto* ple_tbl = reinterpret_cast<const bf16_t*>(ple.table.data_cpu);
+        const uint64_t m0 = static_cast<uint64_t>(mult[0]);
+        const uint64_t m1 = static_cast<uint64_t>(mult[1]);
+        const uint64_t m2 = static_cast<uint64_t>(mult[2]);
+
+        auto run_range = [&](uint32_t m_begin, uint32_t m_end) {
+            for (uint32_t m = m_begin; m < m_end; ++m) {
+                const uint32_t p = 2u + m;
+                bf16_t* dst_row = out_ple + size_t(m) * 2048u;
+
+                // Multiply and XOR in uint64_t to avoid signed int64_t overflow UB before signed remainder.
+                const uint64_t base_u = static_cast<uint64_t>(static_cast<int64_t>(ph[p])) * m0;
+                const int32_t prev1 = ph[p - 1u];
+                const bool hit_eos1 = (prev1 == kEosTokenId);
+                const uint64_t s1_u = static_cast<uint64_t>(static_cast<int64_t>(prev1));
+                const uint64_t mixed2_u = base_u ^ (s1_u * m1);
+
+                const int32_t prev2 = ph[p - 2u];
+                const int32_t s2 = (hit_eos1 || prev2 == kEosTokenId) ? kEosTokenId : prev2;
+                const uint64_t s2_u = static_cast<uint64_t>(static_cast<int64_t>(s2));
+                const uint64_t mixed3_u = mixed2_u ^ (s2_u * m2);
+
+                const int64_t mixed2 = std::bit_cast<int64_t>(mixed2_u);
+                const int64_t mixed3 = std::bit_cast<int64_t>(mixed3_u);
+
+                for (uint32_t h = 0; h < 16u; ++h) {
+                    const int64_t mixed = (h < 8u) ? mixed2 : mixed3;
+                    const int64_t vs = vsizes[h];
+                    int64_t rem = mixed % vs;
+                    if (rem < 0) rem += vs;
+                    const uint64_t row_idx = static_cast<uint64_t>(rem + offs[h]);
+                    std::memcpy(dst_row + size_t(h) * 128u,
+                                ple_tbl + row_idx * 128ull,
+                                128u * sizeof(bf16_t));
+                }
+            }
+        };
+
+        if (M < 64u) {
+            run_range(0u, M);
+            return;
+        }
+        const uint32_t hw = std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+        const uint32_t n_threads = std::min<uint32_t>({8u, hw, M / 16u});
+        if (n_threads <= 1u) {
+            run_range(0u, M);
+            return;
+        }
+
+        std::vector<std::thread> workers;
+        workers.reserve(n_threads - 1u);
+        const uint32_t chunk = (M + n_threads - 1u) / n_threads;
+        for (uint32_t t = 1u; t < n_threads; ++t) {
+            const uint32_t b = t * chunk;
+            if (b >= M) break;
+            const uint32_t e = std::min<uint32_t>(b + chunk, M);
+            workers.emplace_back([&, b, e]() { run_range(b, e); });
+        }
+        run_range(0u, std::min<uint32_t>(chunk, M));
+        for (auto& th : workers) th.join();
+    }
+
+    static inline void enc_barrier(id<MTLComputeCommandEncoder> enc) {
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 
     void encode_hc_pre(
@@ -389,17 +529,15 @@ struct Qwen4Engine::Impl {
         void* e = (__bridge void*)enc;
         kd->encode_rmsnorm(e, (__bridge void*)b_h_streams, 0, hc.hc_norm,
                            (__bridge void*)b_h_norm, 0, M, 8192, 2048, eps, true);
-        kd->encode_bf16_linear(e, (__bridge void*)b_h_norm, 0, hc.mix_down_inject,
-                               (__bridge void*)b_hc_di, 0, nullptr, 0, M, false);
-        kd->encode_hc_post_down_inject(e, (__bridge void*)b_hc_di, 0,
-                                       (__bridge void*)b_hc_down_act, 0,
-                                       has_inject ? (__bridge void*)b_hc_inj_w : nullptr, 0,
-                                       M, has_inject);
-        kd->encode_bf16_linear(e, (__bridge void*)b_hc_down_act, 0, hc.mix_up,
-                               (__bridge void*)b_hc_up, 0, nullptr, 0, M, false);
-        kd->encode_hc_mix_streams(e, (__bridge void*)b_hc_up, 0,
-                                  (__bridge void*)b_h_norm, 0,
-                                  (__bridge void*)b_x_mid, 0, M);
+        enc_barrier(enc);
+        kd->encode_hc_down_inject_fused(e, (__bridge void*)b_h_norm, 0, hc.mix_down_inject,
+                                        (__bridge void*)b_hc_down_act, 0,
+                                        has_inject ? (__bridge void*)b_hc_inj_w : nullptr, 0,
+                                        M, has_inject);
+        enc_barrier(enc);
+        kd->encode_hc_up_mix_fused(e, (__bridge void*)b_hc_down_act, 0, hc.mix_up,
+                                   (__bridge void*)b_h_norm, 0,
+                                   (__bridge void*)b_x_mid, 0, M);
     }
 
     void forward_chunk(
@@ -410,7 +548,9 @@ struct Qwen4Engine::Impl {
         bf16_t* out_hidden_last,
         const int32_t* chunk_rope_3d, // [3, M] axis-major or nullptr
         const bf16_t* chunk_vision_embeds,
-        bf16_t* out_hidden_4stream
+        size_t chunk_vision_elems,
+        bf16_t* out_hidden_4stream,
+        int32_t* out_argmax_last
     ) {
         const auto& cfg = loader.manifest().config;
         const uint32_t past_len = cur_seq_len;
@@ -425,7 +565,8 @@ struct Qwen4Engine::Impl {
             }
         }
 
-        const uint32_t need_logits = out_logits_all ? M : (out_logits_last ? 1u : 0u);
+        ensure_idx_capacity(past_len + M);
+        const uint32_t need_logits = out_logits_all ? M : ((out_logits_last || out_argmax_last) ? 1u : 0u);
         ensure_scratch(M, std::max(need_logits, 1u));
 
         // Copy token IDs and physical KV positions
@@ -451,7 +592,7 @@ struct Qwen4Engine::Impl {
 
         // Check whether this chunk contains <|image_pad|> tokens with vision embeddings to inject
         bool cpu_embed_with_vision = false;
-        if (chunk_vision_embeds) {
+        if (chunk_vision_embeds && chunk_vision_elems >= 2048u) {
             for (uint32_t m = 0; m < M; ++m) {
                 if (token_ids[m] == kImageTokenId) {
                     cpu_embed_with_vision = true;
@@ -466,8 +607,11 @@ struct Qwen4Engine::Impl {
             size_t vis_idx = 0;
             for (uint32_t m = 0; m < M; ++m) {
                 const bf16_t* src = nullptr;
-                if (token_ids[m] == kImageTokenId) {
-                    src = chunk_vision_embeds + vis_idx * 2048u;
+                const size_t vis_off = vis_idx * 2048u;
+                if (token_ids[m] == kImageTokenId &&
+                    vis_off < chunk_vision_elems &&
+                    (chunk_vision_elems - vis_off) >= 2048u) {
+                    src = chunk_vision_embeds + vis_off;
                     ++vis_idx;
                 } else {
                     const uint32_t tid = (token_ids[m] >= 0 && static_cast<uint32_t>(token_ids[m]) < vocab)
@@ -497,33 +641,7 @@ struct Qwen4Engine::Impl {
         // Fast zero-copy CPU mmap PLE gather directly into shared b_ple_embed [M, 2048].
         const bool ple_cpu_path = ple.present && !loader.ple_gpu_mapped();
         if (ple_cpu_path) {
-            const auto* mult = reinterpret_cast<const int64_t*>(ple.multipliers.data_cpu);
-            const auto* vsizes = reinterpret_cast<const int64_t*>(ple.vocab_sizes.data_cpu);
-            const auto* offs = reinterpret_cast<const int64_t*>(ple.offsets.data_cpu);
-            const auto* ple_tbl = reinterpret_cast<const bf16_t*>(ple.table.data_cpu);
-            auto* out_ple = static_cast<bf16_t*>([b_ple_embed contents]);
-            for (uint32_t m = 0; m < M; ++m) {
-                const uint32_t p = 2u + m;
-                bf16_t* dst_row = out_ple + size_t(m) * 2048u;
-                for (uint32_t h = 0; h < 16u; ++h) {
-                    const uint32_t ngram = 2u + (h >> 3u);
-                    int64_t mixed = int64_t(ph[p]) * mult[0];
-                    bool hit_eos = false;
-                    for (uint32_t pos = 1u; pos < ngram; ++pos) {
-                        const int32_t prev_tok = ph[p - pos];
-                        if (prev_tok == kEosTokenId) hit_eos = true;
-                        const int64_t shifted = int64_t(hit_eos ? kEosTokenId : prev_tok);
-                        mixed ^= (shifted * mult[pos]);
-                    }
-                    const int64_t vs = vsizes[h];
-                    int64_t rem = mixed % vs;
-                    if (rem < 0) rem += vs;
-                    const uint64_t row_idx = static_cast<uint64_t>(rem + offs[h]);
-                    std::memcpy(dst_row + size_t(h) * 128u,
-                                ple_tbl + row_idx * 128ull,
-                                128u * sizeof(bf16_t));
-                }
-            }
+            gather_ple_cpu(ph, M, static_cast<bf16_t*>([b_ple_embed contents]));
         }
 
         PrefillScratchBuffers pf_sc{
@@ -575,13 +693,15 @@ struct Qwen4Engine::Impl {
         @autoreleasepool {
             id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx->mtl_queue_raw();
             id<MTLCommandBuffer> cb = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            id<MTLComputeCommandEncoder> enc =
+                [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             void* e_raw = (__bridge void*)enc;
 
             // 1. Embed tokens -> 4-stream hyper-connection [M, 8192] (unless already filled w/ vision)
             if (!cpu_embed_with_vision) {
                 qd->encode_embed_tokens_to_hc4(e_raw, (__bridge void*)b_tok_ids, 0,
                                                embed_tokens, (__bridge void*)b_h_streams, 0, M);
+                enc_barrier(enc);
             }
 
             // 2. 40 Transformer Layers
@@ -594,32 +714,38 @@ struct Qwen4Engine::Impl {
                         qd->encode_ple_ngram_gather(e_raw, (__bridge void*)b_ple_hist, 0,
                                                     ple.multipliers, ple.vocab_sizes, ple.offsets, ple.table,
                                                     (__bridge void*)b_ple_embed, 0, M);
+                        enc_barrier(enc);
                     }
                     kd->encode_affine8_linear(e_raw, (__bridge void*)b_ple_embed, 0, ple.kv_proj,
                                               (__bridge void*)b_proj_big, 0, nullptr, 0,
                                               M, false, &pf_sc, opts.fast_i8_prefill);
+                    enc_barrier(enc);
                     qd->encode_ple_gate_and_dilated_conv(
                         e_raw, (__bridge void*)b_proj_big, 0, (__bridge void*)b_h_streams, 0,
                         ple.norm_key, ple.norm_query, ple.norm_conv, ple.conv_w,
                         (__bridge void*)ple_conv_state, 0, ple_sc, M, 2048, 4, cfg.rms_norm_eps);
+                    enc_barrier(enc);
                 }
 
                 // Attn Hyper-Connection pre-block
                 encode_hc_pre(enc, lw.attn_hc, true, M, cfg.rms_norm_eps);
+                enc_barrier(enc);
 
                 if (!lw.is_full_attn) {
-                    // GDN Linear Attention
+                    // GDN Linear Attention: overlap in_proj_qkvz || in_proj_ab (disjoint outputs & scratch!)
                     const auto& st = gdn_states[static_cast<size_t>(lw.sub_idx)];
                     kd->encode_affine8_linear(e_raw, (__bridge void*)b_x_mid, 0, lw.gdn.in_proj_qkvz,
                                               (__bridge void*)b_proj_big, 0, nullptr, 0,
                                               M, false, &pf_sc, opts.fast_i8_prefill);
                     kd->encode_bf16_linear(e_raw, (__bridge void*)b_x_mid, 0, lw.gdn.in_proj_ab,
                                            (__bridge void*)b_gdn_ab, 0, nullptr, 0, M, false);
+                    enc_barrier(enc);
                     kd->encode_gdn_core(e_raw, (__bridge void*)b_proj_big, 0, (__bridge void*)b_gdn_ab, 0,
                                         lw.gdn.conv_w, lw.gdn.a_log, lw.gdn.dt_bias, lw.gdn.norm_w,
                                         (__bridge void*)st.conv_state, 0, (__bridge void*)st.s_state, 0,
                                         (__bridge void*)b_gdn_qkv_conv, 0, (__bridge void*)b_gdn_core, 0,
                                         (__bridge void*)b_attn_out, 0, M, cfg.rms_norm_eps);
+                    enc_barrier(enc);
                     kd->encode_affine8_linear(e_raw, (__bridge void*)b_attn_out, 0, lw.gdn.out_proj,
                                               (__bridge void*)b_blk_out, 0, nullptr, 0,
                                               M, false, &pf_sc, opts.fast_i8_prefill);
@@ -631,6 +757,7 @@ struct Qwen4Engine::Impl {
                     kd->encode_affine8_linear(e_raw, (__bridge void*)b_x_mid, 0, lw.qsa.qkv_idx_proj,
                                               (__bridge void*)b_proj_big, 0, nullptr, 0,
                                               M, false, &pf_sc, opts.fast_i8_prefill);
+                    enc_barrier(enc);
 
                     if (opts.use_trellis_kv) {
                         const auto tmp_view = qst.view(b_qsa_k_tmp, b_qsa_v_tmp);
@@ -638,6 +765,8 @@ struct Qwen4Engine::Impl {
                                                      lw.qsa.q_norm, lw.qsa.k_norm, lw.qsa.q_idx_norm,
                                                      (__bridge void*)b_tmp_kv_pos, 0, r3d, 0,
                                                      tmp_view, qsa_sc, M, rope_cfg, cfg.rms_norm_eps);
+                        enc_barrier(enc);
+                        // Overlap Trellis-KV Viterbi store with QSA indexer compress (disjoint buffers!)
                         trellis_pool->encode_store(e_raw, static_cast<uint32_t>(lw.sub_idx),
                                                    (__bridge void*)b_qsa_k_tmp, 0,
                                                    (__bridge void*)b_qsa_v_tmp, 0,
@@ -652,6 +781,7 @@ struct Qwen4Engine::Impl {
                             static_cast<uint32_t>(cfg.indexer_budget),
                             /*force_two_pass_indexer=*/false,
                             /*append_tail_block=*/true);
+                        enc_barrier(enc);
 
                         TrellisAttnParams tp{};
                         tp.layer = static_cast<uint32_t>(lw.sub_idx);
@@ -670,18 +800,22 @@ struct Qwen4Engine::Impl {
                             qsa_sparse ? (__bridge void*)b_qsa_topk : nullptr, 0,
                             (__bridge void*)b_attn_out, 0,
                             tp);
+                        enc_barrier(enc);
                     } else {
                         const auto qsa_view = qst.view();
                         qd->encode_qsa_prep_qkv_rope(e_raw, (__bridge void*)b_proj_big, 0,
                                                      lw.qsa.q_norm, lw.qsa.k_norm, lw.qsa.q_idx_norm,
                                                      (__bridge void*)b_kv_pos, 0, r3d, 0,
                                                      qsa_view, qsa_sc, M, rope_cfg, cfg.rms_norm_eps);
+                        enc_barrier(enc);
                         qd->encode_qsa_indexer_compress_and_score(
                             e_raw, lw.qsa.k_idx_norm, r3d, 0, qsa_view, qsa_sc, M, past_len,
                             rope_cfg, cfg.rms_norm_eps);
+                        enc_barrier(enc);
                         qd->encode_qsa_attn_bf16_gated(e_raw, (__bridge void*)b_kv_pos, 0,
                                                        qsa_view, qsa_sc, (__bridge void*)b_attn_out, 0,
                                                        M, total_kv_len, true);
+                        enc_barrier(enc);
                     }
 
                     kd->encode_affine8_linear(e_raw, (__bridge void*)b_attn_out, 0, lw.qsa.o_proj,
@@ -690,43 +824,46 @@ struct Qwen4Engine::Impl {
                 }
 
                 // Attn HC residual inject
+                enc_barrier(enc);
                 kd->encode_hc_inject_residual(e_raw, (__bridge void*)b_h_streams, 0,
                                               (__bridge void*)b_blk_out, 0,
                                               (__bridge void*)b_hc_inj_w, 0, M);
+                enc_barrier(enc);
 
                 // MLP Hyper-Connection pre-block
                 encode_hc_pre(enc, lw.mlp_hc, true, M, cfg.rms_norm_eps);
+                enc_barrier(enc);
 
-                // Shared Expert: gate_up [1024, 2048] -> SwiGLU -> down [2048, 512]
-                kd->encode_affine8_linear(e_raw, (__bridge void*)b_x_mid, 0, lw.shared_gate_up,
-                                          (__bridge void*)b_sh_gu, 0, nullptr, 0,
-                                          M, false, &pf_sc, opts.fast_i8_prefill);
-                kd->encode_swiglu_split(e_raw, (__bridge void*)b_sh_gu, 0,
-                                        (__bridge void*)b_sh_mid, 0, M, 512);
-                kd->encode_affine8_linear(e_raw, (__bridge void*)b_sh_mid, 0, lw.shared_down,
-                                          (__bridge void*)b_sh_out, 0, nullptr, 0,
-                                          M, false, &pf_sc, opts.fast_i8_prefill);
-
-                // Routed MoE + shared_gate * shared_out -> b_blk_out
-                kd->encode_moe_block(e_raw, (__bridge void*)b_x_mid, 0,
-                                     lw.moe_gate, lw.moe_shared_gate,
-                                     lw.moe_experts_gu, lw.moe_experts_dn,
-                                     (__bridge void*)b_sh_out, 0,
-                                     (__bridge void*)b_blk_out, 0,
-                                     moe_sc, M, 2048, 512, 256, 8);
+                // Concurrent Shared Expert || Routed MoE + shared_gate * shared_out -> b_blk_out
+                kd->encode_moe_with_shared_concurrent(
+                    e_raw, (__bridge void*)b_x_mid, 0,
+                    lw.shared_gate_up, lw.shared_down,
+                    (__bridge void*)b_sh_gu, 0,
+                    (__bridge void*)b_sh_mid, 0,
+                    (__bridge void*)b_sh_out, 0,
+                    lw.moe_gate, lw.moe_shared_gate,
+                    lw.moe_experts_gu, lw.moe_experts_dn,
+                    (__bridge void*)b_blk_out, 0,
+                    moe_sc, &pf_sc, opts.fast_i8_prefill,
+                    M, 2048, 512, 256, 8);
+                enc_barrier(enc);
 
                 // MLP HC residual inject
                 kd->encode_hc_inject_residual(e_raw, (__bridge void*)b_h_streams, 0,
                                               (__bridge void*)b_blk_out, 0,
                                               (__bridge void*)b_hc_inj_w, 0, M);
+                enc_barrier(enc);
             }
 
             // 3. Final Hyper-Connection Mixer (4 streams -> [M, 2048] in b_x_mid)
-            if (out_logits_last || out_logits_all || out_hidden_last) {
+            if (out_logits_last || out_logits_all || out_hidden_last || out_argmax_last) {
                 encode_hc_pre(enc, final_mixer, false, M, cfg.rms_norm_eps);
+                if (out_logits_all || out_logits_last || out_argmax_last) {
+                    enc_barrier(enc);
+                }
             }
 
-            // 4. lm_head (only for requested token rows)
+            // 4. lm_head (only for requested token rows; m0 chunks are disjoint and run concurrently!)
             if (out_logits_all) {
                 for (uint32_t m0 = 0; m0 < M; m0 += 32u) {
                     const uint32_t mc = std::min<uint32_t>(32u, M - m0);
@@ -741,7 +878,7 @@ struct Qwen4Engine::Impl {
                                                   mc, true, nullptr, false);
                     }
                 }
-            } else if (out_logits_last) {
+            } else if (out_logits_last || out_argmax_last) {
                 const uint64_t x_off = uint64_t(M - 1u) * 2048ull * 2ull;
                 if (lm_head.entry->dtype == DType::BF16) {
                     kd->encode_bf16_linear(e_raw, (__bridge void*)b_x_mid, x_off, lm_head,
@@ -753,7 +890,29 @@ struct Qwen4Engine::Impl {
                 }
             }
 
+            // 5. Optional GPU argmax fast path (reads 4 bytes on CPU instead of scanning 248,320 floats)
+            if (out_argmax_last) {
+                enc_barrier(enc);
+                const uint64_t last_logits_off = out_logits_all
+                    ? (uint64_t(M - 1u) * uint64_t(cfg.vocab_size) * 4ull)
+                    : 0ull;
+                qd->encode_argmax_f32(e_raw,
+                                      (__bridge void*)b_logits_f32, last_logits_off,
+                                      (__bridge void*)b_argmax_ids, 0,
+                                      nullptr, 0,
+                                      1u, static_cast<uint32_t>(cfg.vocab_size));
+            }
+
             [enc endEncoding];
+            if (out_hidden_last) {
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                [blit copyFromBuffer:b_x_mid
+                        sourceOffset:uint64_t(M - 1u) * 2048ull * sizeof(bf16_t)
+                            toBuffer:b_hidden_last_stage
+                   destinationOffset:0
+                                size:2048ull * sizeof(bf16_t)];
+                [blit endEncoding];
+            }
             [cb commit];
             [cb waitUntilCompleted];
             if ([cb status] != MTLCommandBufferStatusCompleted) {
@@ -773,12 +932,70 @@ struct Qwen4Engine::Impl {
             const size_t off = out_logits_all ? (size_t(M - 1u) * size_t(cfg.vocab_size)) : 0;
             std::memcpy(out_logits_last, src + off, size_t(cfg.vocab_size) * 4);
         }
+        if (out_argmax_last) {
+            *out_argmax_last = *static_cast<const int32_t*>([b_argmax_ids contents]);
+        }
         if (out_hidden_last) {
-            const bf16_t* h_ptr = static_cast<const bf16_t*>([b_x_mid contents]);
-            std::memcpy(out_hidden_last, h_ptr + size_t(M - 1u) * 2048u, 2048u * sizeof(bf16_t));
+            std::memcpy(out_hidden_last, [b_hidden_last_stage contents], 2048u * sizeof(bf16_t));
         }
         if (out_hidden_4stream) {
             std::memcpy(out_hidden_4stream, [b_h_streams contents], size_t(M) * 8192u * sizeof(bf16_t));
+        }
+    }
+
+    void forward_internal(
+        const int32_t* token_ids,
+        uint32_t M,
+        float* out_logits_last,
+        float* out_logits_all,
+        bf16_t* out_hidden_last,
+        const int32_t* rope_pos_3d,
+        const bf16_t* vision_embeds,
+        size_t vision_embeds_elems,
+        bf16_t* out_hidden_4stream,
+        int32_t* out_argmax_last
+    ) {
+        if (M == 0) return;
+        const uint32_t chunk = std::max<uint32_t>(1u, opts.prefill_chunk);
+        const size_t vocab = static_cast<size_t>(loader.manifest().config.vocab_size);
+        std::vector<int32_t> chunk_r3d_buf;
+
+        size_t vis_offset = 0;
+        for (uint32_t pos = 0; pos < M; pos += chunk) {
+            const uint32_t c = std::min<uint32_t>(chunk, M - pos);
+            const bool is_last = (pos + c == M);
+            float* chunk_last = is_last ? out_logits_last : nullptr;
+            float* chunk_all = out_logits_all ? (out_logits_all + size_t(pos) * vocab) : nullptr;
+            bf16_t* chunk_h = is_last ? out_hidden_last : nullptr;
+            bf16_t* chunk_h4 = out_hidden_4stream ? (out_hidden_4stream + size_t(pos) * 8192u) : nullptr;
+            int32_t* chunk_argmax = is_last ? out_argmax_last : nullptr;
+
+            const int32_t* chunk_r3d = nullptr;
+            if (rope_pos_3d) {
+                if (pos == 0 && c == M) {
+                    chunk_r3d = rope_pos_3d;
+                } else {
+                    chunk_r3d_buf.resize(size_t(c) * 3u);
+                    std::memcpy(chunk_r3d_buf.data(),          rope_pos_3d + pos,          c * sizeof(int32_t));
+                    std::memcpy(chunk_r3d_buf.data() + c,      rope_pos_3d + M + pos,      c * sizeof(int32_t));
+                    std::memcpy(chunk_r3d_buf.data() + 2u * c, rope_pos_3d + 2u * M + pos, c * sizeof(int32_t));
+                    chunk_r3d = chunk_r3d_buf.data();
+                }
+            }
+
+            const size_t off_elems = vis_offset * 2048u;
+            const bf16_t* chunk_vis = (vision_embeds && off_elems < vision_embeds_elems)
+                                          ? (vision_embeds + off_elems)
+                                          : nullptr;
+            const size_t chunk_vis_elems = chunk_vis ? (vision_embeds_elems - off_elems) : 0u;
+            forward_chunk(token_ids + pos, c, chunk_last, chunk_all, chunk_h,
+                          chunk_r3d, chunk_vis, chunk_vis_elems, chunk_h4, chunk_argmax);
+
+            if (vision_embeds) {
+                for (uint32_t k = 0; k < c; ++k) {
+                    if (token_ids[pos + k] == kImageTokenId) ++vis_offset;
+                }
+            }
         }
     }
 };
@@ -872,26 +1089,28 @@ void Qwen4Engine::init(const EngineOptions& opts) {
         st.s_state = alloc_shared(dev, 32ull * 128 * 128 * 4);
     }
 
-    const uint32_t max_blocks = (opts.max_seq_len + 3u) / 4u;
+    const uint32_t max_blocks = std::max<uint32_t>((opts.max_seq_len + 3u) / 4u, 64u);
+    const uint32_t init_idx_blocks = std::min<uint32_t>(max_blocks, 8192u);
+    impl_->idx_blocks_cap = init_idx_blocks;
     impl_->qsa_states.resize(static_cast<size_t>(qsa_cnt));
     for (auto& st : impl_->qsa_states) {
         if (!opts.use_trellis_kv) {
-            st.k_cache = alloc_shared(dev, uint64_t(opts.max_seq_len) * 2 * 256 * 2);
-            st.v_cache = alloc_shared(dev, uint64_t(opts.max_seq_len) * 2 * 256 * 2);
+            st.k_cache = alloc_private(dev, uint64_t(opts.max_seq_len) * 2 * 256 * 2);
+            st.v_cache = alloc_private(dev, uint64_t(opts.max_seq_len) * 2 * 256 * 2);
         }
-        st.idx_k_comp = alloc_shared(dev, uint64_t(max_blocks) * 128 * 2);
+        st.idx_k_comp = alloc_shared(dev, uint64_t(init_idx_blocks) * 128 * 2);
         st.idx_tail_k = alloc_shared(dev, 4 * 128 * 2);
         st.idx_tail_pos = alloc_shared(dev, 4 * 3 * 4);
     }
 
-    // M3: Trellis-KV unified paged pool (10 trunk + 1 MTP QSA layers)
+    // M3: Trellis-KV unified paged pool (10 trunk QSA layers, unified with HeavyMetalBatchEngine & L2 cache)
     if (opts.use_trellis_kv) {
         const uint32_t min_pages = (opts.max_seq_len + kTrellisPageSize - 1u) / kTrellisPageSize;
         const uint32_t pool_pages = (opts.kv_pool_pages > 0u)
                                         ? std::max(opts.kv_pool_pages, min_pages)
                                         : std::max(min_pages, 256u);
         TrellisKvPoolConfig tcfg;
-        tcfg.num_layers = static_cast<uint32_t>(qsa_cnt + std::max(cfg.mtp_num_hidden_layers, 1));
+        tcfg.num_layers = static_cast<uint32_t>(qsa_cnt);
         tcfg.max_pages = pool_pages;
         tcfg.num_kv_heads = static_cast<uint32_t>(cfg.num_key_value_heads);
         tcfg.page_size = kTrellisPageSize;
@@ -938,6 +1157,7 @@ void Qwen4Engine::reset_state() {
         std::memset([st.idx_tail_k contents], 0, [st.idx_tail_k length]);
         std::memset([st.idx_tail_pos contents], 0, [st.idx_tail_pos length]);
     }
+    impl_->shrink_idx_if_oversized();
     if (impl_->opts.use_trellis_kv && impl_->trellis_pool) {
         const uint32_t n_pages = (impl_->opts.max_seq_len + kTrellisPageSize - 1u) / kTrellisPageSize;
         impl_->host_page_table.resize(n_pages);
@@ -975,7 +1195,9 @@ const std::vector<int32_t>& Qwen4Engine::page_table() const noexcept {
 }
 
 void Qwen4Engine::sync_idx_k_from_pages(std::span<const uint32_t> phys_page_ids) {
-    if (!impl_->kv_storage) return;
+    if (!impl_->kv_storage || phys_page_ids.empty()) return;
+    impl_->ensure_idx_capacity(static_cast<uint32_t>(phys_page_ids.size()) * kKvPageTokens,
+                               /*preserve_existing=*/false);
     const size_t chunk_bytes = impl_->kv_storage->idx_bytes_per_layer(); // 16 * 128 * 2 = 4096 B
     for (size_t lp = 0; lp < phys_page_ids.size(); ++lp) {
         const uint32_t pid = phys_page_ids[lp];
@@ -988,7 +1210,11 @@ void Qwen4Engine::sync_idx_k_from_pages(std::span<const uint32_t> phys_page_ids)
 }
 
 void Qwen4Engine::save_idx_k_to_pages(uint32_t start_logical_page, std::span<const uint32_t> phys_page_ids) {
-    if (!impl_->kv_storage) return;
+    if (!impl_->kv_storage || phys_page_ids.empty()) return;
+    const size_t need_blocks = (size_t(start_logical_page) + phys_page_ids.size()) * 16u;
+    if (need_blocks > impl_->idx_blocks_cap) {
+        throw std::out_of_range("save_idx_k_to_pages logical page range exceeds idx_k_comp capacity");
+    }
     const size_t chunk_bytes = impl_->kv_storage->idx_bytes_per_layer();
     for (size_t i = 0; i < phys_page_ids.size(); ++i) {
         const uint32_t lp = start_logical_page + static_cast<uint32_t>(i);
@@ -1003,7 +1229,7 @@ void Qwen4Engine::save_idx_k_to_pages(uint32_t start_logical_page, std::span<con
 
 RecurrentStateSnapshot Qwen4Engine::capture_recurrent_state() const {
     const size_t ple_bytes = [impl_->ple_conv_state length];
-    size_t total = sizeof(RecurrentSnapHeader) + ple_bytes;
+    size_t total = sizeof(AnchorHeader) + ple_bytes;
     for (const auto& st : impl_->gdn_states) {
         total += [st.conv_state length] + [st.s_state length];
     }
@@ -1017,9 +1243,9 @@ RecurrentStateSnapshot Qwen4Engine::capture_recurrent_state() const {
     snap.blob.resize(total);
 
     auto* p = snap.blob.data();
-    RecurrentSnapHeader hdr{
-        kRecurrentSnapMagic,
-        kRecurrentSnapVersion,
+    AnchorHeader hdr{
+        kAnchorMagic,
+        kAnchorVersion,
         impl_->cur_seq_len,
         impl_->cur_rope_delta,
         impl_->ple_prev_tokens[0],
@@ -1053,12 +1279,12 @@ void Qwen4Engine::restore_recurrent_state(const RecurrentStateSnapshot& snap) {
 }
 
 void Qwen4Engine::restore_recurrent_state(std::span<const uint8_t> blob) {
-    if (blob.size() < sizeof(RecurrentSnapHeader)) {
+    if (blob.size() < sizeof(AnchorHeader)) {
         throw std::runtime_error("RecurrentStateSnapshot blob truncated");
     }
-    RecurrentSnapHeader hdr{};
+    AnchorHeader hdr{};
     std::memcpy(&hdr, blob.data(), sizeof(hdr));
-    if (hdr.magic != kRecurrentSnapMagic || hdr.version != kRecurrentSnapVersion ||
+    if (hdr.magic != kAnchorMagic || hdr.version != kAnchorVersion ||
         hdr.num_gdn != impl_->gdn_states.size() || hdr.num_qsa != impl_->qsa_states.size()) {
         throw std::runtime_error("RecurrentStateSnapshot header mismatch");
     }
@@ -1160,43 +1386,11 @@ void Qwen4Engine::forward(
     const bf16_t* vision_embeds,
     bf16_t* out_hidden_4stream
 ) {
-    if (M == 0) return;
-    const uint32_t chunk = std::max<uint32_t>(1u, impl_->opts.prefill_chunk);
-    const size_t vocab = static_cast<size_t>(impl_->loader.manifest().config.vocab_size);
-    std::vector<int32_t> chunk_r3d_buf;
-
-    size_t vis_offset = 0;
-    for (uint32_t pos = 0; pos < M; pos += chunk) {
-        const uint32_t c = std::min<uint32_t>(chunk, M - pos);
-        const bool is_last = (pos + c == M);
-        float* chunk_last = is_last ? out_logits_last : nullptr;
-        float* chunk_all = out_logits_all ? (out_logits_all + size_t(pos) * vocab) : nullptr;
-        bf16_t* chunk_h = is_last ? out_hidden_last : nullptr;
-        bf16_t* chunk_h4 = out_hidden_4stream ? (out_hidden_4stream + size_t(pos) * 8192u) : nullptr;
-
-        const int32_t* chunk_r3d = nullptr;
-        if (rope_pos_3d) {
-            if (pos == 0 && c == M) {
-                chunk_r3d = rope_pos_3d;
-            } else {
-                chunk_r3d_buf.resize(size_t(c) * 3u);
-                std::memcpy(chunk_r3d_buf.data(),             rope_pos_3d + pos,              c * sizeof(int32_t));
-                std::memcpy(chunk_r3d_buf.data() + c,         rope_pos_3d + M + pos,          c * sizeof(int32_t));
-                std::memcpy(chunk_r3d_buf.data() + 2u * c,    rope_pos_3d + 2u * M + pos,     c * sizeof(int32_t));
-                chunk_r3d = chunk_r3d_buf.data();
-            }
-        }
-
-        const bf16_t* chunk_vis = vision_embeds ? (vision_embeds + vis_offset * 2048u) : nullptr;
-        impl_->forward_chunk(token_ids + pos, c, chunk_last, chunk_all, chunk_h,
-                             chunk_r3d, chunk_vis, chunk_h4);
-
-        if (vision_embeds) {
-            for (uint32_t k = 0; k < c; ++k) {
-                if (token_ids[pos + k] == kImageTokenId) ++vis_offset;
-            }
-        }
-    }
+    impl_->forward_internal(
+        token_ids, M, out_logits_last, out_logits_all, out_hidden_last,
+        rope_pos_3d, vision_embeds,
+        vision_embeds ? std::numeric_limits<size_t>::max() : 0u,
+        out_hidden_4stream, nullptr);
 }
 
 GenerateStats Qwen4Engine::generate(
@@ -1243,9 +1437,19 @@ GenerateStats Qwen4Engine::generate_multimodal(
     const auto& ids = *ids_ptr;
     const uint32_t total_prompt = static_cast<uint32_t>(ids.size());
     st.prompt_tokens = total_prompt;
+    if (total_prompt > impl_->opts.max_seq_len) {
+        throw std::runtime_error("Prompt length exceeds max_seq_len (" +
+                                 std::to_string(impl_->opts.max_seq_len) + ")");
+    }
 
     const size_t vocab = static_cast<size_t>(impl_->loader.manifest().config.vocab_size);
-    std::vector<float> logits(vocab);
+    const bool use_gpu_argmax = (params.temperature <= 0.0f &&
+                                 params.presence_penalty == 0.0f &&
+                                 params.repetition_penalty == 1.0f);
+    std::vector<float> logits;
+    if (!use_gpu_argmax) {
+        logits.resize(vocab);
+    }
     Sampler sampler(params.seed);
     std::unordered_map<int32_t, int32_t> seen;
 
@@ -1270,28 +1474,52 @@ GenerateStats Qwen4Engine::generate_multimodal(
 
     uint32_t matched_tokens = 0;
     Hash256 parent_hash{};
-    if (impl_->prefix_cache && impl_->opts.use_trellis_kv && total_prompt >= kKvPageTokens) {
-        // Match prefix up to total_prompt - 1 so at least 1 token runs forward to produce logits
-        const size_t searchable = (total_prompt > 1u) ? (total_prompt - 1u) : 0u;
-        auto match = impl_->prefix_cache->match_prefix(
-            std::span<const int32_t>(ids.data(), searchable), vis_spans);
-        st.prefix_restore_ms = match.restore_ms;
+    if (impl_->prefix_cache && impl_->opts.use_trellis_kv) {
+        if (total_prompt > kKvPageTokens) {
+            // Match prefix up to total_prompt - 1 so at least 1 token runs forward to produce logits
+            const size_t searchable = total_prompt - 1u;
+            auto match = impl_->prefix_cache->match_prefix(
+                std::span<const int32_t>(ids.data(), searchable), vis_spans);
+            st.prefix_restore_ms = match.restore_ms;
 
-        if (match.matched_tokens > 0 && match.anchor_state) {
-            matched_tokens = match.matched_tokens;
-            st.cached_prefix_tokens = matched_tokens;
-            held_cached_pages = match.kv_page_ids;
-            parent_hash = match.matched_page_hash;
+            if (match.matched_tokens > 0 && match.anchor_state) {
+                bool restored = false;
+                try {
+                    restore_recurrent_state(*match.anchor_state);
+                    restored = true;
+                } catch (const std::exception&) {
+                    restored = false;
+                }
+                if (restored) {
+                    matched_tokens = match.matched_tokens;
+                    st.cached_prefix_tokens = matched_tokens;
+                    held_cached_pages = std::move(match.kv_page_ids);
+                    parent_hash = match.matched_page_hash;
 
-            // Restore GDN/PLE/QSA recurrent state and bind L1 Trellis-KV pages zero-copy!
-            restore_recurrent_state(*match.anchor_state);
-            sync_idx_k_from_pages(held_cached_pages);
+                    // Bind L1 compressed QSA indexer keys zero-copy
+                    sync_idx_k_from_pages(held_cached_pages);
+                } else {
+                    if (!match.kv_page_ids.empty()) {
+                        impl_->prefix_cache->release_pages(match.kv_page_ids);
+                    }
+                    reset_state();
+                }
+            } else {
+                if (!match.kv_page_ids.empty()) {
+                    impl_->prefix_cache->release_pages(match.kv_page_ids);
+                }
+                reset_state();
+            }
         } else {
+            // Prompt <= 64 tokens: reset recurrent state cleanly and still allocate pages from PrefixCache
+            // so we never overwrite cached L1 physical pages!
             reset_state();
         }
 
-        // Allocate fresh physical pages for the uncached suffix + max_tokens generation
-        const uint32_t max_total_tokens = total_prompt + params.max_tokens;
+        // Allocate fresh physical pages for the uncached suffix + max_tokens generation (capped to max_seq_len)
+        const uint32_t max_total_tokens = static_cast<uint32_t>(
+            std::min<uint64_t>(uint64_t(total_prompt) + uint64_t(params.max_tokens),
+                               uint64_t(impl_->opts.max_seq_len)));
         const uint32_t total_pages_needed = (max_total_tokens + kKvPageTokens - 1u) / kKvPageTokens;
         const uint32_t matched_pages = matched_tokens / kKvPageTokens;
         const uint32_t need_fresh = (total_pages_needed > matched_pages) ? (total_pages_needed - matched_pages) : 0u;
@@ -1305,87 +1533,152 @@ GenerateStats Qwen4Engine::generate_multimodal(
         for (uint32_t p : held_cached_pages) pt.push_back(static_cast<int32_t>(p));
         for (uint32_t p : allocated_fresh_pages) pt.push_back(static_cast<int32_t>(p));
         set_page_table(pt);
+    } else {
+        // Non-prefix-cache path: always reset sequence/GDN/PLE/QSA state cleanly before generation
+        reset_state();
     }
 
-    // Prefill uncached suffix [matched_tokens .. total_prompt - 1]
-    const auto t0 = std::chrono::steady_clock::now();
-    const uint32_t suffix_len = total_prompt - matched_tokens;
-    const int32_t* suffix_r3d = nullptr;
-    std::vector<int32_t> suffix_r3d_buf;
-    if (r3d_ptr) {
-        if (matched_tokens == 0) {
-            suffix_r3d = r3d_ptr;
-        } else {
-            suffix_r3d_buf.resize(size_t(suffix_len) * 3u);
-            std::memcpy(suffix_r3d_buf.data(),                 r3d_ptr + matched_tokens,                     suffix_len * 4);
-            std::memcpy(suffix_r3d_buf.data() + suffix_len,    r3d_ptr + total_prompt + matched_tokens,      suffix_len * 4);
-            std::memcpy(suffix_r3d_buf.data() + 2 * suffix_len, r3d_ptr + 2 * total_prompt + matched_tokens, suffix_len * 4);
-            suffix_r3d = suffix_r3d_buf.data();
-        }
-    }
-    const bf16_t* suffix_vis = nullptr;
-    if (vis_ptr) {
-        size_t skipped_vis = 0;
-        for (uint32_t i = 0; i < matched_tokens; ++i) {
-            if (ids[i] == kImageTokenId) ++skipped_vis;
-        }
-        suffix_vis = vis_ptr + skipped_vis * 2048u;
-    }
-
-    forward(ids.data() + matched_tokens, suffix_len, logits.data(), nullptr, nullptr, suffix_r3d, suffix_vis);
-    if (!image_bytes_list.empty()) {
-        set_rope_delta(prep.mrope.rope_delta);
-    }
-    const auto t1 = std::chrono::steady_clock::now();
-    st.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-
-    // Commit newly populated full 64-token prompt pages + GDN anchor to PrefixCache (L1 + async L2 NVMe)
-    if (impl_->prefix_cache && impl_->opts.use_trellis_kv) {
-        const uint32_t full_prompt_pages = total_prompt / kKvPageTokens;
-        const uint32_t matched_pages = matched_tokens / kKvPageTokens;
-        if (full_prompt_pages > matched_pages) {
-            const uint32_t n_new = full_prompt_pages - matched_pages;
-            std::vector<uint32_t> new_pids(allocated_fresh_pages.begin(), allocated_fresh_pages.begin() + n_new);
-            save_idx_k_to_pages(matched_pages, new_pids);
-
-            auto cres = impl_->prefix_cache->commit_pages(
-                parent_hash,
-                matched_tokens,
-                std::span<const int32_t>(ids.data() + matched_tokens, size_t(n_new) * kKvPageTokens),
-                new_pids,
-                vis_spans,
-                /*keep_ref=*/true,
-                /*pin=*/false);
-
-            // Replace allocated_fresh_pages prefix with canonical committed pages (and keep refs for decode!)
-            for (uint32_t i = 0; i < n_new; ++i) {
-                held_cached_pages.push_back(cres.page_ids[i]);
-                set_logical_page(matched_pages + i, static_cast<int32_t>(cres.page_ids[i]));
-            }
-            allocated_fresh_pages.erase(allocated_fresh_pages.begin(), allocated_fresh_pages.begin() + n_new);
-
-            // If prompt ended cleanly on a 64-token boundary, also anchor GDN state immediately!
-            if (total_prompt == full_prompt_pages * kKvPageTokens) {
-                auto snap = capture_recurrent_state();
-                impl_->prefix_cache->save_anchor(cres.last_page_hash, total_prompt, std::move(snap.blob));
+    auto run_prompt_slice = [&](uint32_t start, uint32_t len, float* logits_out, int32_t* argmax_out) {
+        if (len == 0) return;
+        const int32_t* slice_r3d = nullptr;
+        std::vector<int32_t> slice_r3d_buf;
+        if (r3d_ptr) {
+            if (start == 0 && len == total_prompt) {
+                slice_r3d = r3d_ptr;
+            } else {
+                slice_r3d_buf.resize(size_t(len) * 3u);
+                std::memcpy(slice_r3d_buf.data(),            r3d_ptr + start,                     size_t(len) * sizeof(int32_t));
+                std::memcpy(slice_r3d_buf.data() + len,      r3d_ptr + total_prompt + start,      size_t(len) * sizeof(int32_t));
+                std::memcpy(slice_r3d_buf.data() + 2u * len, r3d_ptr + 2u * total_prompt + start, size_t(len) * sizeof(int32_t));
+                slice_r3d = slice_r3d_buf.data();
             }
         }
-    }
+        const bf16_t* slice_vis = nullptr;
+        size_t slice_vis_elems = 0;
+        if (vis_ptr) {
+            size_t skipped_vis = 0;
+            for (uint32_t i = 0; i < start; ++i) {
+                if (ids[i] == kImageTokenId) ++skipped_vis;
+            }
+            const size_t skipped_elems = skipped_vis * 2048u;
+            if (skipped_elems < prep.vision_embeds.size()) {
+                slice_vis = vis_ptr + skipped_elems;
+                slice_vis_elems = prep.vision_embeds.size() - skipped_elems;
+            }
+        }
+        impl_->forward_internal(ids.data() + start, len,
+                                logits_out, nullptr, nullptr,
+                                slice_r3d, slice_vis, slice_vis_elems,
+                                nullptr, argmax_out);
+    };
 
-    int32_t next_tok = sampler.sample(logits.data(), vocab, params, &seen);
-    const auto td0 = std::chrono::steady_clock::now();
-    for (uint32_t step = 0; step < params.max_tokens; ++step) {
-        if (is_stop(next_tok)) break;
-        out_generated_ids.push_back(next_tok);
-        seen[next_tok]++;
-        if (on_token) on_token(next_tok, impl_->tokenizer.token_bytes(next_tok));
-        if (step + 1 >= params.max_tokens) break;
-        forward(&next_tok, 1u, logits.data());
-        next_tok = sampler.sample(logits.data(), vocab, params, &seen);
+    // Prefill uncached suffix [matched_tokens .. total_prompt - 1].
+    // When PrefixCache is active and there are new full 64-token pages, split prefill at the exact last
+    // 64-token boundary (full_prompt_pages * 64) so the GDN recurrent anchor is ALWAYS captured & saved!
+    const uint32_t full_prompt_pages = total_prompt / kKvPageTokens;
+    const uint32_t matched_pages = matched_tokens / kKvPageTokens;
+    const uint32_t anchor_boundary = full_prompt_pages * kKvPageTokens;
+    const bool split_for_anchor = (impl_->prefix_cache && impl_->opts.use_trellis_kv &&
+                                   total_prompt >= kKvPageTokens &&
+                                   matched_tokens < anchor_boundary);
+
+    int32_t next_tok = 0;
+    const bool need_first_tok = (params.max_tokens > 0);
+    float* final_logits_ptr = (need_first_tok && !use_gpu_argmax) ? logits.data() : nullptr;
+    int32_t* final_argmax_ptr = (need_first_tok && use_gpu_argmax) ? &next_tok : nullptr;
+    double prefill_ms = 0.0;
+
+    if (split_for_anchor) {
+        const bool has_tail = (anchor_boundary < total_prompt);
+        const auto ta0 = std::chrono::steady_clock::now();
+        run_prompt_slice(matched_tokens,
+                         anchor_boundary - matched_tokens,
+                         has_tail ? nullptr : final_logits_ptr,
+                         has_tail ? nullptr : final_argmax_ptr);
+        const auto ta1 = std::chrono::steady_clock::now();
+        prefill_ms += std::chrono::duration<double, std::milli>(ta1 - ta0).count();
+
+        if (!has_tail && !image_bytes_list.empty()) {
+            set_rope_delta(prep.mrope.rope_delta);
+        }
+
+        // Commit newly populated full 64-token prompt pages + GDN anchor to PrefixCache (L1 + async L2 NVMe)
+        const uint32_t n_new = full_prompt_pages - matched_pages;
+        std::vector<uint32_t> new_pids(allocated_fresh_pages.begin(),
+                                       allocated_fresh_pages.begin() + static_cast<ptrdiff_t>(n_new));
+        save_idx_k_to_pages(matched_pages, new_pids);
+
+        auto cres = impl_->prefix_cache->commit_pages(
+            parent_hash,
+            matched_tokens,
+            std::span<const int32_t>(ids.data() + matched_tokens, size_t(n_new) * kKvPageTokens),
+            new_pids,
+            vis_spans,
+            /*keep_ref=*/true,
+            /*pin=*/false);
+
+        // Replace allocated_fresh_pages prefix with canonical committed pages (and keep refs for tail + decode!)
+        for (uint32_t i = 0; i < n_new; ++i) {
+            held_cached_pages.push_back(cres.page_ids[i]);
+            impl_->host_page_table[matched_pages + i] = static_cast<int32_t>(cres.page_ids[i]);
+        }
+        impl_->sync_page_table_to_gpu();
+        allocated_fresh_pages.erase(allocated_fresh_pages.begin(),
+                                    allocated_fresh_pages.begin() + static_cast<ptrdiff_t>(n_new));
+
+        auto snap = capture_recurrent_state();
+        impl_->prefix_cache->save_anchor(cres.last_page_hash, anchor_boundary, std::move(snap.blob));
+
+        if (has_tail) {
+            const auto tb0 = std::chrono::steady_clock::now();
+            run_prompt_slice(anchor_boundary,
+                             total_prompt - anchor_boundary,
+                             final_logits_ptr,
+                             final_argmax_ptr);
+            const auto tb1 = std::chrono::steady_clock::now();
+            prefill_ms += std::chrono::duration<double, std::milli>(tb1 - tb0).count();
+            if (!image_bytes_list.empty()) {
+                set_rope_delta(prep.mrope.rope_delta);
+            }
+        }
+    } else {
+        const auto t0 = std::chrono::steady_clock::now();
+        run_prompt_slice(matched_tokens,
+                         total_prompt - matched_tokens,
+                         final_logits_ptr,
+                         final_argmax_ptr);
+        const auto t1 = std::chrono::steady_clock::now();
+        prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (!image_bytes_list.empty()) {
+            set_rope_delta(prep.mrope.rope_delta);
+        }
     }
-    const auto td1 = std::chrono::steady_clock::now();
-    st.generated_tokens = static_cast<uint32_t>(out_generated_ids.size());
-    st.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+    st.prefill_ms = prefill_ms;
+
+    if (params.max_tokens > 0) {
+        if (!use_gpu_argmax) {
+            next_tok = sampler.sample(logits.data(), vocab, params, &seen);
+        }
+        const auto td0 = std::chrono::steady_clock::now();
+        for (uint32_t step = 0; step < params.max_tokens; ++step) {
+            if (is_stop(next_tok)) break;
+            out_generated_ids.push_back(next_tok);
+            if (!use_gpu_argmax) seen[next_tok]++;
+            if (on_token) on_token(next_tok, impl_->tokenizer.token_bytes(next_tok));
+            if (step + 1 >= params.max_tokens || impl_->cur_seq_len >= impl_->opts.max_seq_len) break;
+            const int32_t tok_in = next_tok;
+            if (use_gpu_argmax) {
+                impl_->forward_chunk(&tok_in, 1u, nullptr, nullptr, nullptr,
+                                     nullptr, nullptr, 0u, nullptr, &next_tok);
+            } else {
+                forward(&tok_in, 1u, logits.data());
+                next_tok = sampler.sample(logits.data(), vocab, params, &seen);
+            }
+        }
+        const auto td1 = std::chrono::steady_clock::now();
+        st.generated_tokens = static_cast<uint32_t>(out_generated_ids.size());
+        st.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+    }
     return st;
 }
 

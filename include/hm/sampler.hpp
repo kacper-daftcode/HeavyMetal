@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace hm {
@@ -35,82 +37,144 @@ public:
         const SamplingParams& p,
         const std::unordered_map<int32_t, int32_t>* seen_counts = nullptr
     ) {
-        if (p.temperature <= 0.0f && p.presence_penalty == 0.0f && p.repetition_penalty == 1.0f) {
+        if (!logits || vocab_size == 0) return 0;
+
+        const bool has_penalties = (seen_counts != nullptr && !seen_counts->empty() &&
+                                    (p.presence_penalty != 0.0f || p.repetition_penalty != 1.0f));
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+
+        auto get_logit = [&](size_t i) noexcept -> float {
+            float v = logits[i];
+            if (has_penalties) {
+                auto it = seen_counts->find(static_cast<int32_t>(i));
+                if (it != seen_counts->end() && it->second > 0) {
+                    v -= p.presence_penalty;
+                    if (p.repetition_penalty != 1.0f) {
+                        v = (v > 0.0f) ? (v / p.repetition_penalty) : (v * p.repetition_penalty);
+                    }
+                }
+            }
+            return std::isnan(v) ? neg_inf : v;
+        };
+
+        // Greedy fast path (with or without penalties): single O(V) pass, zero allocations!
+        if (p.temperature <= 0.0f) {
             int32_t best_id = 0;
-            float best_val = logits[0];
-            for (size_t i = 1; i < vocab_size; ++i) {
-                if (logits[i] > best_val) {
-                    best_val = logits[i];
-                    best_id = static_cast<int32_t>(i);
+            float best_val = neg_inf;
+            if (!has_penalties) {
+                for (size_t i = 0; i < vocab_size; ++i) {
+                    const float v = logits[i];
+                    if (v > best_val) {
+                        best_val = v;
+                        best_id = static_cast<int32_t>(i);
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < vocab_size; ++i) {
+                    const float v = get_logit(i);
+                    if (v > best_val) {
+                        best_val = v;
+                        best_id = static_cast<int32_t>(i);
+                    }
                 }
             }
             return best_id;
         }
 
-        // Fast candidate pre-filter: find top-K (or full vocab if top_k <= 0)
-        std::vector<std::pair<float, int32_t>> cands;
-        if (p.top_k > 0 && static_cast<size_t>(p.top_k) < vocab_size) {
-            cands.reserve(static_cast<size_t>(p.top_k) * 2);
-            // Quick threshold pass using partial sort on full vector
-            std::vector<std::pair<float, int32_t>> all(vocab_size);
+        const double inv_temp = 1.0 / static_cast<double>(std::max(p.temperature, 1e-6f));
+        const bool use_topk = (p.top_k > 0 && static_cast<size_t>(p.top_k) < vocab_size);
+        const bool use_topp = (p.top_p > 0.0f && p.top_p < 1.0f);
+
+        // Pure temperature softmax without top-k / top-p truncation: O(V) without sorting 248K pairs
+        if (!use_topk && !use_topp) {
+            float max_l = neg_inf;
+            int32_t max_id = 0;
             for (size_t i = 0; i < vocab_size; ++i) {
-                float v = logits[i];
-                if (seen_counts) {
-                    auto it = seen_counts->find(static_cast<int32_t>(i));
-                    if (it != seen_counts->end() && it->second > 0) {
-                        v -= p.presence_penalty;
-                        if (p.repetition_penalty != 1.0f) {
-                            v = (v > 0.0f) ? (v / p.repetition_penalty) : (v * p.repetition_penalty);
-                        }
-                    }
+                const float v = get_logit(i);
+                if (v > max_l) {
+                    max_l = v;
+                    max_id = static_cast<int32_t>(i);
                 }
-                all[i] = {v, static_cast<int32_t>(i)};
             }
+            if (!std::isfinite(max_l)) return max_id;
+
+            std::vector<double> probs(vocab_size);
+            double sum = 0.0;
+            for (size_t i = 0; i < vocab_size; ++i) {
+                const float v = get_logit(i);
+                const double pr = std::isfinite(v)
+                                      ? std::exp((static_cast<double>(v) - static_cast<double>(max_l)) * inv_temp)
+                                      : 0.0;
+                probs[i] = pr;
+                sum += pr;
+            }
+            if (!(sum > 0.0) || !std::isfinite(sum)) return max_id;
+
+            std::uniform_real_distribution<double> u01(0.0, sum);
+            const double r = u01(rng_);
+            double acc = 0.0;
+            for (size_t i = 0; i < vocab_size; ++i) {
+                acc += probs[i];
+                if (r < acc) return static_cast<int32_t>(i);
+            }
+            return static_cast<int32_t>(vocab_size - 1);
+        }
+
+        // Candidate selection: size-k min-heap (zero 2 MiB full-vocab copy!) or full vocab for top-p only
+        std::vector<std::pair<float, int32_t>> cands;
+        if (use_topk) {
             const size_t k = static_cast<size_t>(p.top_k);
-            std::nth_element(all.begin(), all.begin() + k, all.end(),
-                             [](const auto& a, const auto& b) { return a.first > b.first; });
-            all.resize(k);
-            std::sort(all.begin(), all.end(),
-                      [](const auto& a, const auto& b) { return a.first > b.first; });
-            cands = std::move(all);
+            struct WorseFirst {
+                bool operator()(const std::pair<float, int32_t>& a,
+                                const std::pair<float, int32_t>& b) const noexcept {
+                    if (a.first != b.first) return a.first > b.first;
+                    return a.second < b.second;
+                }
+            };
+            WorseFirst cmp;
+            cands.reserve(k);
+            for (size_t i = 0; i < vocab_size; ++i) {
+                const int32_t id = static_cast<int32_t>(i);
+                const float v = get_logit(i);
+                if (cands.size() < k) {
+                    cands.emplace_back(v, id);
+                    if (cands.size() == k) std::make_heap(cands.begin(), cands.end(), cmp);
+                } else if (v > cands.front().first) {
+                    std::pop_heap(cands.begin(), cands.end(), cmp);
+                    cands.back() = {v, id};
+                    std::push_heap(cands.begin(), cands.end(), cmp);
+                }
+            }
         } else {
             cands.resize(vocab_size);
             for (size_t i = 0; i < vocab_size; ++i) {
-                float v = logits[i];
-                if (seen_counts) {
-                    auto it = seen_counts->find(static_cast<int32_t>(i));
-                    if (it != seen_counts->end() && it->second > 0) {
-                        v -= p.presence_penalty;
-                        if (p.repetition_penalty != 1.0f) {
-                            v = (v > 0.0f) ? (v / p.repetition_penalty) : (v * p.repetition_penalty);
-                        }
-                    }
-                }
-                cands[i] = {v, static_cast<int32_t>(i)};
+                cands[i] = {get_logit(i), static_cast<int32_t>(i)};
             }
-            std::sort(cands.begin(), cands.end(),
-                      [](const auto& a, const auto& b) { return a.first > b.first; });
         }
 
-        if (p.temperature <= 0.0f) {
-            return cands[0].second;
-        }
+        std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        });
 
-        // Temperature-scaled softmax
-        const float inv_temp = 1.0f / p.temperature;
-        const float max_l = cands[0].first;
+        const double max_l = static_cast<double>(cands[0].first);
+        if (!std::isfinite(max_l)) return cands[0].second;
+
         double sum = 0.0;
         std::vector<double> probs(cands.size());
         for (size_t i = 0; i < cands.size(); ++i) {
-            double pr = std::exp(static_cast<double>((cands[i].first - max_l) * inv_temp));
+            const double val = static_cast<double>(cands[i].first);
+            const double pr = std::isfinite(val) ? std::exp((val - max_l) * inv_temp) : 0.0;
             probs[i] = pr;
             sum += pr;
         }
-        for (double& pr : probs) pr /= sum;
+        if (!(sum > 0.0) || !std::isfinite(sum)) return cands[0].second;
+        const double inv_sum = 1.0 / sum;
+        for (double& pr : probs) pr *= inv_sum;
 
         // Top-p nucleus truncation
         size_t keep = probs.size();
-        if (p.top_p > 0.0f && p.top_p < 1.0f) {
+        if (use_topp) {
             double cum = 0.0;
             for (size_t i = 0; i < probs.size(); ++i) {
                 cum += probs[i];
@@ -123,13 +187,16 @@ public:
 
         double kept_sum = 0.0;
         for (size_t i = 0; i < keep; ++i) kept_sum += probs[i];
+        if (!(kept_sum > 0.0) || !std::isfinite(kept_sum)) {
+            return cands[0].second;
+        }
 
         std::uniform_real_distribution<double> u01(0.0, kept_sum);
-        double r = u01(rng_);
+        const double r = u01(rng_);
         double acc = 0.0;
         for (size_t i = 0; i < keep; ++i) {
             acc += probs[i];
-            if (r <= acc) return cands[i].second;
+            if (r < acc) return cands[i].second;
         }
         return cands[keep - 1].second;
     }

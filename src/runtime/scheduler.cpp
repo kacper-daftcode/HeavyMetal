@@ -48,6 +48,7 @@ void ContinuousBatchScheduler::Slot::clear_for_reuse(uint32_t id) {
     pending_committed_token = -1;
     pending_draft_tokens.clear();
     pending_draft_logits.clear();
+    pending_draft_dists.clear();
     seen_counts.clear();
     has_first_token = false;
     ttft_ms = 0.0;
@@ -95,8 +96,11 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(
     config_.decode_steps_per_prefill = std::max<uint32_t>(1u, config_.decode_steps_per_prefill);
 
     slots_.resize(config_.max_slots);
+    published_slots_.resize(config_.max_slots);
     for (uint32_t i = 0; i < config_.max_slots; ++i) {
         slots_[i].clear_for_reuse(i);
+        published_slots_[i].slot_id = i;
+        published_slots_[i].phase = SlotPhase::Empty;
     }
 }
 
@@ -125,7 +129,7 @@ ContinuousBatchScheduler::~ContinuousBatchScheduler() {
     pending_queue_.clear();
     active_request_ids_.clear();
     pending_cancels_.clear();
-    published_snapshots_.clear();
+    published_slots_.clear();
     published_has_work_ = false;
 }
 
@@ -133,28 +137,89 @@ bool ContinuousBatchScheduler::is_stop_token(const SamplingParams& p, int32_t to
     return std::find(p.stop_token_ids.begin(), p.stop_token_ids.end(), tok) != p.stop_token_ids.end();
 }
 
-SlotSnapshot ContinuousBatchScheduler::make_snapshot(const Slot& s) {
-    SlotSnapshot snap{};
-    snap.slot_id = s.slot_id;
-    snap.request_id = s.request_id;
-    snap.priority = s.priority;
-    snap.phase = s.phase;
-    snap.prompt_len = static_cast<uint32_t>(s.prompt_ids.size());
-    snap.prefill_pos = s.prefill_pos;
-    snap.seq_len = s.seq_len;
-    snap.generated_tokens = static_cast<uint32_t>(s.generated_ids.size());
-    snap.prefix_matched_tokens = s.prefix_matched_tokens;
-    snap.prefix_hit_l1 = s.prefix_hit_l1;
-    snap.prefix_hit_l2 = s.prefix_hit_l2;
-    snap.mtp_enabled = s.mtp_enabled;
-    snap.kv_pages = s.kv_pages;
-    snap.generated_ids = s.generated_ids;
-    snap.ttft_ms = s.ttft_ms;
-    snap.decode_tok_s = s.decode_tok_s;
-    snap.mtp_accepted = s.mtp_accepted;
-    snap.mtp_drafted = s.mtp_drafted;
-    snap.finish_reason = s.finish_reason;
-    return snap;
+uint32_t ContinuousBatchScheduler::effective_mtp_draft_k(
+    uint32_t slot_draft_k,
+    uint32_t active_decoders
+) const noexcept {
+    if (slot_draft_k == 0u || active_decoders > config_.mtp_max_active_slots) {
+        return 0u;
+    }
+    if (!config_.mtp_adaptive_k) {
+        return slot_draft_k;
+    }
+    uint32_t k_cap = 0u;
+    if (active_decoders <= 2u) {
+        k_cap = 3u;
+    } else if (active_decoders <= 4u) {
+        k_cap = 1u;
+    } else {
+        k_cap = 0u;
+    }
+    return std::min(slot_draft_k, k_cap);
+}
+
+void ContinuousBatchScheduler::update_snapshot_incremental(SlotSnapshot& dst, const Slot& s) {
+    if (s.phase == SlotPhase::Empty) {
+        if (dst.phase != SlotPhase::Empty) {
+            dst.phase = SlotPhase::Empty;
+            dst.request_id = 0;
+            dst.prompt_len = 0;
+            dst.prefill_pos = 0;
+            dst.seq_len = 0;
+            dst.generated_tokens = 0;
+            dst.prefix_matched_tokens = 0;
+            dst.prefix_hit_l1 = false;
+            dst.prefix_hit_l2 = false;
+            dst.kv_pages.clear();
+            dst.generated_ids.clear();
+            dst.ttft_ms = 0.0;
+            dst.decode_tok_s = 0.0;
+            dst.mtp_accepted = 0;
+            dst.mtp_drafted = 0;
+            dst.finish_reason = FinishReason::None;
+        }
+        return;
+    }
+
+    const bool new_request = (dst.phase == SlotPhase::Empty || dst.request_id != s.request_id);
+    dst.slot_id = s.slot_id;
+    dst.request_id = s.request_id;
+    dst.priority = s.priority;
+    dst.phase = s.phase;
+    dst.prompt_len = static_cast<uint32_t>(s.prompt_ids.size());
+    dst.prefill_pos = s.prefill_pos;
+    dst.seq_len = s.seq_len;
+    dst.generated_tokens = static_cast<uint32_t>(s.generated_ids.size());
+    dst.prefix_matched_tokens = s.prefix_matched_tokens;
+    dst.prefix_hit_l1 = s.prefix_hit_l1;
+    dst.prefix_hit_l2 = s.prefix_hit_l2;
+    dst.mtp_enabled = s.mtp_enabled;
+    dst.ttft_ms = s.ttft_ms;
+    dst.decode_tok_s = s.decode_tok_s;
+    dst.mtp_accepted = s.mtp_accepted;
+    dst.mtp_drafted = s.mtp_drafted;
+    dst.finish_reason = s.finish_reason;
+
+    if (new_request) {
+        dst.kv_pages.assign(s.kv_pages.begin(), s.kv_pages.end());
+        dst.generated_ids.assign(s.generated_ids.begin(), s.generated_ids.end());
+    } else {
+        // Incremental O(delta) append — avoids O(N) deep-copy & reallocation on every decode step!
+        if (s.kv_pages.size() > dst.kv_pages.size()) {
+            dst.kv_pages.insert(dst.kv_pages.end(),
+                                s.kv_pages.begin() + static_cast<ptrdiff_t>(dst.kv_pages.size()),
+                                s.kv_pages.end());
+        } else if (s.kv_pages.size() < dst.kv_pages.size()) {
+            dst.kv_pages.assign(s.kv_pages.begin(), s.kv_pages.end());
+        }
+        if (s.generated_ids.size() > dst.generated_ids.size()) {
+            dst.generated_ids.insert(dst.generated_ids.end(),
+                                     s.generated_ids.begin() + static_cast<ptrdiff_t>(dst.generated_ids.size()),
+                                     s.generated_ids.end());
+        } else if (s.generated_ids.size() < dst.generated_ids.size()) {
+            dst.generated_ids.assign(s.generated_ids.begin(), s.generated_ids.end());
+        }
+    }
 }
 
 // ============================================================================
@@ -192,9 +257,6 @@ void ContinuousBatchScheduler::publish_state_locked() {
                             ? (static_cast<double>(total_mtp_accepted_) / static_cast<double>(total_mtp_drafted_))
                             : 0.0;
 
-    std::vector<SlotSnapshot> snaps;
-    snaps.reserve(slots_.size());
-
     double rate_sum = sum_completed_decode_tok_s_;
     uint64_t rate_cnt = count_completed_decode_rates_;
     for (const auto& sl : slots_) {
@@ -209,7 +271,6 @@ void ContinuousBatchScheduler::publish_state_locked() {
         } else if (sl.phase == SlotPhase::Prefilling) {
             ++m.prefilling_slots;
         }
-        snaps.push_back(make_snapshot(sl));
     }
     m.avg_decode_tok_s = (rate_cnt > 0) ? (rate_sum / static_cast<double>(rate_cnt)) : 0.0;
     m.avg_ttft_ms = (count_ttft_samples_ > 0) ? (sum_ttft_ms_ / static_cast<double>(count_ttft_samples_)) : 0.0;
@@ -217,9 +278,12 @@ void ContinuousBatchScheduler::publish_state_locked() {
     std::lock_guard<std::mutex> lk(ctrl_mu_);
     m.queued_requests = static_cast<uint32_t>(pending_queue_.size());
     m.total_requests_submitted = total_requests_submitted_;
-    m.total_requests_cancelled = total_requests_cancelled_ + total_queued_cancelled_;
+    m.total_requests_cancelled =
+        total_requests_cancelled_.load(std::memory_order_relaxed) + total_queued_cancelled_;
     published_metrics_ = m;
-    published_snapshots_ = std::move(snaps);
+    for (size_t i = 0; i < slots_.size() && i < published_slots_.size(); ++i) {
+        update_snapshot_incremental(published_slots_[i], slots_[i]);
+    }
     published_has_work_ = !pending_queue_.empty() || (m.active_slots > 0);
 }
 
@@ -300,7 +364,8 @@ bool ContinuousBatchScheduler::cancel_request(uint64_t request_id) {
                 pending_queue_.erase(it);
                 ++total_queued_cancelled_;
                 published_metrics_.queued_requests = static_cast<uint32_t>(pending_queue_.size());
-                published_metrics_.total_requests_cancelled = total_requests_cancelled_ + total_queued_cancelled_;
+                published_metrics_.total_requests_cancelled =
+                    total_requests_cancelled_.load(std::memory_order_relaxed) + total_queued_cancelled_;
                 published_has_work_ = !pending_queue_.empty() || (published_metrics_.active_slots > 0);
                 found = true;
                 break;
@@ -330,13 +395,20 @@ SchedulerMetrics ContinuousBatchScheduler::metrics() const {
 
 std::vector<SlotSnapshot> ContinuousBatchScheduler::active_slot_snapshots() const {
     std::lock_guard<std::mutex> lk(ctrl_mu_);
-    return published_snapshots_;
+    std::vector<SlotSnapshot> out;
+    out.reserve(published_slots_.size());
+    for (const auto& snap : published_slots_) {
+        if (snap.phase != SlotPhase::Empty) {
+            out.push_back(snap);
+        }
+    }
+    return out;
 }
 
 std::optional<SlotSnapshot> ContinuousBatchScheduler::get_slot_snapshot(uint64_t request_id) const {
     std::lock_guard<std::mutex> lk(ctrl_mu_);
-    for (const auto& snap : published_snapshots_) {
-        if (snap.request_id == request_id) {
+    for (const auto& snap : published_slots_) {
+        if (snap.phase != SlotPhase::Empty && snap.request_id == request_id) {
             return snap;
         }
     }
@@ -370,7 +442,7 @@ void ContinuousBatchScheduler::finalize_slot_locked(
     backend_->release_slot(slot.slot_id);
 
     if (reason == FinishReason::Cancelled) {
-        ++total_requests_cancelled_;
+        total_requests_cancelled_.fetch_add(1, std::memory_order_relaxed);
     } else {
         ++total_requests_completed_;
     }
@@ -471,38 +543,69 @@ void ContinuousBatchScheduler::admit_pending_locked(
     std::vector<DeferredCallback>& callbacks,
     std::vector<DeferredAdmitCallback>& admit_callbacks
 ) {
-    // Count free slots first without touching ctrl_mu_ if full
+    // Count free & active slots and estimate L1 KV page headroom before touching ctrl_mu_
     uint32_t free_slots = 0;
+    uint32_t active_slots = 0;
+    uint32_t reserved_pages = 0;
+    uint32_t avail_pages = UINT32_MAX;
+
+    if (prefix_cache_) {
+        const PrefixCacheStats ps = prefix_cache_->stats();
+        const uint32_t non_evictable = std::min(ps.l1_pages_cached, ps.l1_pages_in_use + ps.l1_pages_pinned);
+        avail_pages = ps.l1_pages_free + (ps.l1_pages_cached - non_evictable);
+    }
+
     for (const auto& sl : slots_) {
-        if (sl.phase == SlotPhase::Empty) ++free_slots;
+        if (sl.phase == SlotPhase::Empty) {
+            ++free_slots;
+        } else {
+            ++active_slots;
+            if (prefix_cache_) {
+                const uint32_t owned = static_cast<uint32_t>(sl.kv_pages.size() + sl.uncommitted_pages.size());
+                if (sl.phase == SlotPhase::Prefilling) {
+                    const uint32_t prompt_pages =
+                        (static_cast<uint32_t>(sl.prompt_ids.size()) + kKvPageTokens - 1u) / kKvPageTokens;
+                    const uint32_t need = prompt_pages + 1u;
+                    if (need > owned) reserved_pages += (need - owned);
+                } else if (sl.phase == SlotPhase::Decoding) {
+                    // Reserve 1 page of headroom per active decoder so decode steps never deadlock
+                    reserved_pages += 1u;
+                }
+            }
+        }
     }
     if (free_slots == 0) return;
 
-    // Pop up to free_slots items atomically from pending_queue_ -> active_request_ids_
+    // Pop up to free_slots items atomically from pending_queue_ -> active_request_ids_,
+    // avoiding over-committing L1 KV pages into deadlock when active_slots >= 1.
     std::vector<PendingItem> to_admit;
     {
         std::lock_guard<std::mutex> ctrl_lk(ctrl_mu_);
         while (free_slots > 0 && !pending_queue_.empty()) {
+            const auto& front_req = pending_queue_.front().req;
+            const bool valid_prompt =
+                !front_req.prompt_ids.empty() && front_req.prompt_ids.size() <= config_.max_seq_len;
+            if (prefix_cache_ && valid_prompt) {
+                const uint32_t cand_pages =
+                    (static_cast<uint32_t>(front_req.prompt_ids.size()) + kKvPageTokens - 1u) / kKvPageTokens + 1u;
+                if (active_slots >= 1u && reserved_pages + cand_pages > avail_pages) {
+                    break; // Defer admission until active slots finish and free L1 KV pages
+                }
+                reserved_pages += cand_pages;
+            }
             PendingItem item = std::move(pending_queue_.front());
             pending_queue_.erase(pending_queue_.begin());
             active_request_ids_.insert(item.req.request_id);
             to_admit.push_back(std::move(item));
-            --free_slots;
+            if (valid_prompt) {
+                --free_slots;
+                ++active_slots;
+            }
         }
         published_metrics_.queued_requests = static_cast<uint32_t>(pending_queue_.size());
     }
 
     for (auto& item : to_admit) {
-        // Find a free slot
-        Slot* free_slot = nullptr;
-        for (auto& sl : slots_) {
-            if (sl.phase == SlotPhase::Empty) {
-                free_slot = &sl;
-                break;
-            }
-        }
-        if (!free_slot) break;
-
         auto& req = item.req;
         const auto now = std::chrono::steady_clock::now();
 
@@ -516,6 +619,16 @@ void ContinuousBatchScheduler::admit_pending_locked(
             pending_cancels_.erase(req.request_id);
             continue;
         }
+
+        // Find a free slot
+        Slot* free_slot = nullptr;
+        for (auto& sl : slots_) {
+            if (sl.phase == SlotPhase::Empty) {
+                free_slot = &sl;
+                break;
+            }
+        }
+        if (!free_slot) break;
 
         const uint32_t sid = free_slot->slot_id;
         free_slot->clear_for_reuse(sid);
@@ -696,23 +809,35 @@ void ContinuousBatchScheduler::run_prefill_step(
     }
 
     const size_t vocab = backend_->vocab_size();
-    if (out.last_logits.size() < vocab) {
-        finalize_slot_locked(slot, FinishReason::Error, /*emit_terminal_callback=*/true, callbacks);
-        ++summary.requests_completed;
-        return;
-    }
+    const bool has_penalties = (slot.sampling_params.presence_penalty != 0.0f ||
+                                slot.sampling_params.repetition_penalty != 1.0f);
+    const bool use_gpu_argmax = (slot.sampling_params.temperature <= 0.0f && !has_penalties &&
+                                 out.last_argmax >= 0 && static_cast<size_t>(out.last_argmax) < vocab);
 
-    // Reuse exact verify_speculative with K=0 so sampling matches speculative verification 100%!
-    const SpeculativeVerifyResult first_res = verify_speculative(
-        std::span<const int32_t>{},
-        out.last_logits.data(),
-        nullptr,
-        vocab,
-        slot.sampling_params,
-        slot.rng,
-        &slot.seen_counts
-    );
-    const int32_t tok0 = first_res.emitted_tokens[0];
+    int32_t tok0 = 0;
+    if (use_gpu_argmax) {
+        tok0 = out.last_argmax;
+    } else {
+        const float* logits_ptr = out.last_logits_view
+                                      ? out.last_logits_view
+                                      : (out.last_logits.size() >= vocab ? out.last_logits.data() : nullptr);
+        if (!logits_ptr) {
+            finalize_slot_locked(slot, FinishReason::Error, /*emit_terminal_callback=*/true, callbacks);
+            ++summary.requests_completed;
+            return;
+        }
+        // Reuse exact verify_speculative with K=0 so sampling matches speculative verification 100%!
+        const SpeculativeVerifyResult first_res = verify_speculative(
+            std::span<const int32_t>{},
+            logits_ptr,
+            nullptr,
+            vocab,
+            slot.sampling_params,
+            slot.rng,
+            &slot.seen_counts
+        );
+        tok0 = first_res.emitted_tokens[0];
+    }
 
     const auto now = std::chrono::steady_clock::now();
     slot.first_token_at = now;
@@ -755,32 +880,41 @@ void ContinuousBatchScheduler::run_prefill_step(
     slot.pending_committed_token = tok0;
     slot.pending_draft_tokens.clear();
     slot.pending_draft_logits.clear();
+    slot.pending_draft_dists.clear();
     slot.phase = SlotPhase::Decoding;
 
     uint32_t active_decoders = 1u;
     for (const auto& other : slots_) {
         if (other.slot_id != slot.slot_id && other.phase == SlotPhase::Decoding) ++active_decoders;
     }
-    if (slot.mtp_enabled && slot.mtp_draft_k > 0 && active_decoders <= config_.mtp_max_active_slots) {
+    const uint32_t eff_k = slot.mtp_enabled ? effective_mtp_draft_k(slot.mtp_draft_k, active_decoders) : 0u;
+    if (eff_k > 0u) {
         const uint32_t rem_gen = slot.sampling_params.max_tokens - static_cast<uint32_t>(slot.generated_ids.size());
         const uint32_t rem_ctx = (config_.max_seq_len > slot.seq_len + 1u)
                                      ? (config_.max_seq_len - slot.seq_len - 1u)
                                      : 0u;
-        const uint32_t k = std::min<uint32_t>({slot.mtp_draft_k, rem_gen, rem_ctx});
+        const uint32_t k = std::min<uint32_t>({eff_k, rem_gen, rem_ctx});
         if (k > 0) {
             DraftMtp3Request dreq{};
             dreq.slot_id = slot.slot_id;
             dreq.pos = slot.seq_len - 1u;
             dreq.committed_token = tok0;
             dreq.k = k;
-            dreq.need_logits = (slot.sampling_params.temperature > 0.0f);
+            dreq.need_logits = false;
+            dreq.return_dists = (slot.sampling_params.temperature > 0.0f);
             dreq.sampling = &slot.sampling_params;
             dreq.rng = &slot.rng;
             dreq.seen_counts = &slot.seen_counts;
 
             MtpDraftResult dres = backend_->draft_mtp3(dreq);
             slot.pending_draft_tokens = std::move(dres.draft_tokens);
-            slot.pending_draft_logits = std::move(dres.draft_logits);
+            if (!dres.draft_dists.empty()) {
+                slot.pending_draft_dists = std::move(dres.draft_dists);
+                slot.pending_draft_logits.clear();
+            } else {
+                slot.pending_draft_logits = std::move(dres.draft_logits);
+                slot.pending_draft_dists.clear();
+            }
         }
     }
 }
@@ -809,9 +943,17 @@ void ContinuousBatchScheduler::run_decode_batch_step(
     uint32_t total_m = 0;
     for (uint32_t sid : batch_slot_ids) {
         Slot& sl = slots_[sid];
-        const uint32_t k_steps = 1u + static_cast<uint32_t>(sl.pending_draft_tokens.size());
+        uint32_t k_steps = 1u + static_cast<uint32_t>(sl.pending_draft_tokens.size());
         if (!ensure_slot_pages(sl, sl.seq_len + k_steps)) {
-            continue;
+            if (k_steps > 1u && ensure_slot_pages(sl, sl.seq_len + 1u)) {
+                // Under extreme KV pressure, drop speculative drafts so this decoder can finish and free pages
+                sl.pending_draft_tokens.clear();
+                sl.pending_draft_logits.clear();
+                sl.pending_draft_dists.clear();
+                k_steps = 1u;
+            } else {
+                continue;
+            }
         }
         active_ids.push_back(sid);
         page_lists.push_back(sl.all_page_ids());
@@ -841,13 +983,31 @@ void ContinuousBatchScheduler::run_decode_batch_step(
     const auto now = std::chrono::steady_clock::now();
     apply_pending_cancels_locked();
 
+    enum class VerifyOutcomeKind : uint8_t {
+        Cancelled = 0,
+        Error = 1,
+        Finished = 2,
+        Continuing = 3,
+    };
+    struct SlotVerifyOutcome {
+        uint32_t slot_id = 0;
+        VerifyOutcomeKind kind = VerifyOutcomeKind::Continuing;
+        FinishReason finish_reason = FinishReason::None;
+        int32_t last_emitted = -1;
+    };
+
+    std::vector<CommitVerifySlotInput> pending_commits;
+    pending_commits.reserve(active_ids.size());
+    std::vector<SlotVerifyOutcome> outcomes;
+    outcomes.reserve(active_ids.size());
+
+    // Phase 1: Verify ALL slots while zero-copy target_logits_view pointers remain valid (zero backend calls!).
     for (size_t i = 0; i < active_ids.size(); ++i) {
         const uint32_t sid = active_ids[i];
         Slot& sl = slots_[sid];
 
         if (sl.cancel_requested) {
-            finalize_slot_locked(sl, FinishReason::Cancelled, /*emit_terminal_callback=*/true, callbacks);
-            ++summary.requests_completed;
+            outcomes.push_back({sid, VerifyOutcomeKind::Cancelled, FinishReason::Cancelled, -1});
             continue;
         }
 
@@ -865,21 +1025,42 @@ void ContinuousBatchScheduler::run_decode_batch_step(
         }
 
         const uint32_t K = static_cast<uint32_t>(sl.pending_draft_tokens.size());
-        if (!out || out->target_logits.size() < size_t(K + 1u) * vocab) {
-            finalize_slot_locked(sl, FinishReason::Error, /*emit_terminal_callback=*/true, callbacks);
-            ++summary.requests_completed;
+        const bool has_penalties = (sl.sampling_params.presence_penalty != 0.0f ||
+                                    sl.sampling_params.repetition_penalty != 1.0f);
+        const bool use_argmax = (out != nullptr && sl.sampling_params.temperature <= 0.0f && !has_penalties &&
+                                 out->target_argmax.size() >= size_t(K + 1u));
+        const float* target_logits_ptr = nullptr;
+        if (out != nullptr) {
+            const bool has_view = (out->target_logits_view != nullptr) &&
+                                  (out->target_logits_count == 0 ||
+                                   out->target_logits_count >= size_t(K + 1u) * vocab);
+            if (has_view) {
+                target_logits_ptr = out->target_logits_view;
+            } else if (out->target_logits.size() >= size_t(K + 1u) * vocab) {
+                target_logits_ptr = out->target_logits.data();
+            }
+        }
+
+        if (!out || (!use_argmax && !target_logits_ptr)) {
+            outcomes.push_back({sid, VerifyOutcomeKind::Error, FinishReason::Error, -1});
             continue;
         }
 
         const float* draft_logits_ptr = sl.pending_draft_logits.empty() ? nullptr : sl.pending_draft_logits.data();
+        const std::span<const detail::FilteredDistribution> pre_q = sl.pending_draft_dists;
+        const std::span<const int32_t> pre_argmax =
+            use_argmax ? std::span<const int32_t>(out->target_argmax) : std::span<const int32_t>{};
+
         SpeculativeVerifyResult vres = verify_speculative(
             sl.pending_draft_tokens,
-            out->target_logits.data(),
+            target_logits_ptr,
             draft_logits_ptr,
             vocab,
             sl.sampling_params,
             sl.rng,
-            &sl.seen_counts
+            &sl.seen_counts,
+            pre_q,
+            pre_argmax
         );
 
         sl.mtp_drafted += vres.num_drafted;
@@ -939,46 +1120,103 @@ void ContinuousBatchScheduler::run_decode_batch_step(
             sl.decode_tok_s = 1000.0 * static_cast<double>(sl.generated_ids.size() - 1) / dec_ms;
         }
 
-        const uint32_t committed_seq = old_seq_len + 1u + (finished ? effective_accepted : vres.num_accepted);
-        backend_->commit_slot_verify(sid, committed_seq, vres.num_drafted,
-                                     finished ? effective_accepted : vres.num_accepted);
+        const uint32_t eff_accepted = finished ? effective_accepted : vres.num_accepted;
+        const uint32_t committed_seq = old_seq_len + 1u + eff_accepted;
         sl.seq_len = committed_seq;
 
+        pending_commits.push_back(CommitVerifySlotInput{
+            sid, committed_seq, vres.num_drafted, eff_accepted
+        });
+        outcomes.push_back({
+            sid,
+            finished ? VerifyOutcomeKind::Finished : VerifyOutcomeKind::Continuing,
+            finish_reason,
+            last_emitted
+        });
+    }
+
+    // Phase 2: Commit ALL verified slots in ONE batched backend call, then commit pages/anchors & finalize!
+    if (!pending_commits.empty()) {
+        backend_->commit_slots_verify_batch(pending_commits);
+    }
+
+    // Count continuing decoders across the whole scheduler for adaptive MTP3 draft depth on the next step
+    uint32_t next_active_decoders = 0u;
+    for (const auto& oc : outcomes) {
+        if (oc.kind == VerifyOutcomeKind::Continuing) ++next_active_decoders;
+    }
+    for (const auto& s : slots_) {
+        if (s.phase == SlotPhase::Decoding &&
+            std::find(active_ids.begin(), active_ids.end(), s.slot_id) == active_ids.end()) {
+            ++next_active_decoders;
+        }
+    }
+
+    std::vector<DraftMtp3Request> draft_reqs;
+    draft_reqs.reserve(active_ids.size());
+
+    for (const auto& oc : outcomes) {
+        Slot& sl = slots_[oc.slot_id];
+
+        if (oc.kind == VerifyOutcomeKind::Cancelled || oc.kind == VerifyOutcomeKind::Error) {
+            finalize_slot_locked(sl, oc.finish_reason, /*emit_terminal_callback=*/true, callbacks);
+            ++summary.requests_completed;
+            continue;
+        }
+
+        const bool finished = (oc.kind == VerifyOutcomeKind::Finished);
         if (config_.commit_generated_pages) {
             commit_completed_pages_and_anchors(sl, finished && sl.is_turn_boundary);
         }
 
         if (finished) {
-            finalize_slot_locked(sl, finish_reason, /*emit_terminal_callback=*/false, callbacks);
+            finalize_slot_locked(sl, oc.finish_reason, /*emit_terminal_callback=*/false, callbacks);
             ++summary.requests_completed;
             continue;
         }
 
-        // Set next pending committed token and draft up to K=3 tokens via MTP3
-        sl.pending_committed_token = last_emitted;
+        // Prepare next step and enqueue MTP3 draft request for batched execution
+        sl.pending_committed_token = oc.last_emitted;
         sl.pending_draft_tokens.clear();
         sl.pending_draft_logits.clear();
+        sl.pending_draft_dists.clear();
 
-        if (sl.mtp_enabled && sl.mtp_draft_k > 0 && active_ids.size() <= config_.mtp_max_active_slots) {
+        const uint32_t eff_k = sl.mtp_enabled ? effective_mtp_draft_k(sl.mtp_draft_k, next_active_decoders) : 0u;
+        if (eff_k > 0u) {
             const uint32_t rem_gen = sl.sampling_params.max_tokens - static_cast<uint32_t>(sl.generated_ids.size());
             const uint32_t rem_ctx = (config_.max_seq_len > sl.seq_len + 1u)
                                          ? (config_.max_seq_len - sl.seq_len - 1u)
                                          : 0u;
-            const uint32_t k = std::min<uint32_t>({sl.mtp_draft_k, rem_gen, rem_ctx});
+            const uint32_t k = std::min<uint32_t>({eff_k, rem_gen, rem_ctx});
             if (k > 0) {
                 DraftMtp3Request dreq{};
-                dreq.slot_id = sid;
+                dreq.slot_id = oc.slot_id;
                 dreq.pos = sl.seq_len - 1u;
                 dreq.committed_token = sl.pending_committed_token;
                 dreq.k = k;
-                dreq.need_logits = (sl.sampling_params.temperature > 0.0f);
+                dreq.need_logits = false;
+                dreq.return_dists = (sl.sampling_params.temperature > 0.0f);
                 dreq.sampling = &sl.sampling_params;
                 dreq.rng = &sl.rng;
                 dreq.seen_counts = &sl.seen_counts;
+                draft_reqs.push_back(dreq);
+            }
+        }
+    }
 
-                MtpDraftResult dres = backend_->draft_mtp3(dreq);
-                sl.pending_draft_tokens = std::move(dres.draft_tokens);
+    // Phase 3: Draft next K tokens across ALL continuing slots in ONE batched backend dispatch!
+    if (!draft_reqs.empty()) {
+        std::vector<MtpDraftResult> draft_results = backend_->draft_mtp3_batch(draft_reqs);
+        for (size_t di = 0; di < draft_reqs.size() && di < draft_results.size(); ++di) {
+            Slot& sl = slots_[draft_reqs[di].slot_id];
+            auto& dres = draft_results[di];
+            sl.pending_draft_tokens = std::move(dres.draft_tokens);
+            if (!dres.draft_dists.empty()) {
+                sl.pending_draft_dists = std::move(dres.draft_dists);
+                sl.pending_draft_logits.clear();
+            } else {
                 sl.pending_draft_logits = std::move(dres.draft_logits);
+                sl.pending_draft_dists.clear();
             }
         }
     }
@@ -1061,6 +1299,7 @@ StepSummary ContinuousBatchScheduler::step() {
                 run_prefill = true;
             }
 
+            bool want_decode = !run_prefill;
             if (run_prefill) {
                 // Pick highest-priority prefilling slot (round-robin among equal priorities)
                 uint32_t chosen = prefilling[0];
@@ -1076,10 +1315,18 @@ StepSummary ContinuousBatchScheduler::step() {
                     }
                 }
                 prefill_rr_cursor_ = (chosen + 1u) % config_.max_slots;
-                consecutive_decode_steps_ = 0;
 
                 run_prefill_step(chosen, has_interactive_decoder, !decoding.empty(), summary, callbacks);
-            } else {
+                if (summary.did_work) {
+                    consecutive_decode_steps_ = 0;
+                } else if (!decoding.empty()) {
+                    // Prefill could not allocate L1 KV pages; immediately run decode batch in the SAME tick
+                    // so active decoders finish and free KV pages (prevents Interactive prefill starvation livelock!).
+                    want_decode = true;
+                }
+            }
+
+            if (want_decode && !decoding.empty()) {
                 // Pack up to C=8 decoding slots into ONE unified batch with M = sum(1 + K_i) <= max_batch_tokens (32)
                 std::sort(decoding.begin(), decoding.end(), [&](uint32_t a, uint32_t b) {
                     const uint8_t pa = static_cast<uint8_t>(slots_[a].priority);

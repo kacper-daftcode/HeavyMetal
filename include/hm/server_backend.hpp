@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -77,6 +78,7 @@ public:
         const std::vector<ExtractedImage>& images
     );
     void attach_slot_multimodal(uint64_t request_id, SlotMultimodalInput mm);
+    void erase_pending_multimodal(uint64_t request_id);
     void bind_request_to_slot(uint32_t slot_id, uint64_t request_id);
 
     // BatchStepBackend interface
@@ -93,7 +95,9 @@ public:
         uint32_t num_drafted,
         uint32_t num_accepted
     ) override;
+    void commit_slots_verify_batch(std::span<const CommitVerifySlotInput> commits) override;
     MtpDraftResult draft_mtp3(const DraftMtp3Request& req) override;
+    std::vector<MtpDraftResult> draft_mtp3_batch(std::span<const DraftMtp3Request> reqs) override;
     bool restore_gdn_anchor(
         uint32_t slot_id,
         uint32_t seq_len,

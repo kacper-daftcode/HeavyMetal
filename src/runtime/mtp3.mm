@@ -66,6 +66,14 @@ struct SelectedLogprobArgs {
 };
 static_assert(sizeof(SelectedLogprobArgs) == 16);
 
+struct GdnRollbackBatchArgs {
+    uint32_t num_slots;
+    uint32_t u4_per_slot;
+    uint32_t hist_per_slot;
+    uint32_t _pad;
+};
+static_assert(sizeof(GdnRollbackBatchArgs) == 16);
+
 struct GdnNormGateArgs {
     uint32_t M;
     uint32_t num_v_heads;
@@ -78,15 +86,20 @@ struct GdnNormGateArgs {
 };
 static_assert(sizeof(GdnNormGateArgs) == 32);
 
-inline id<MTLComputePipelineState> pso(const MetalContext& ctx, const char* name) {
-    return (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw(name);
-}
-
 inline id<MTLBuffer> alloc_shared(id<MTLDevice> dev, size_t nbytes) {
     id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(nbytes, 64)
                                        options:MTLResourceStorageModeShared];
     if (!b) {
         throw std::runtime_error("Mtp3 Metal buffer allocation failed (" + std::to_string(nbytes) + " bytes)");
+    }
+    return b;
+}
+
+inline id<MTLBuffer> alloc_private(id<MTLDevice> dev, size_t nbytes) {
+    id<MTLBuffer> b = [dev newBufferWithLength:std::max<size_t>(nbytes, 64)
+                                       options:MTLResourceStorageModePrivate];
+    if (!b) {
+        throw std::runtime_error("Mtp3 Metal private buffer allocation failed (" + std::to_string(nbytes) + " bytes)");
     }
     return b;
 }
@@ -121,10 +134,18 @@ struct MtpSlotCache {
 } // namespace
 
 // ============================================================================
-// MtpBatchDispatcher
+// MtpBatchDispatcher (Eagerly Cached PSOs — Zero pipe_mtx Locks / Allocs!)
 // ============================================================================
 
-MtpBatchDispatcher::MtpBatchDispatcher(const MetalContext& ctx) : ctx_(ctx) {}
+MtpBatchDispatcher::MtpBatchDispatcher(const MetalContext& ctx)
+    : ctx_(ctx),
+      pso_mtp_broadcast_add_hc4_(ctx.mtl_pipeline_raw("hm_mtp_broadcast_add_hc4")),
+      pso_gdn_conv1d_silu_batched_(ctx.mtl_pipeline_raw("hm_gdn_conv1d_silu_batched")),
+      pso_gdn_delta_recurrent_batched_(ctx.mtl_pipeline_raw("hm_gdn_delta_recurrent_batched")),
+      pso_gdn_rmsnorm_gated_(ctx.mtl_pipeline_raw("hm_gdn_rmsnorm_gated")),
+      pso_gdn_state_snapshot_copy_(ctx.mtl_pipeline_raw("hm_gdn_state_snapshot_copy")),
+      pso_gdn_state_rollback_batch_(ctx.mtl_pipeline_raw("hm_gdn_state_rollback_batch")),
+      pso_selected_logprob_f32_(ctx.mtl_pipeline_raw("hm_selected_logprob_f32")) {}
 
 void MtpBatchDispatcher::encode_mtp_broadcast_add_hc4(
     void* mtl_encoder_raw,
@@ -139,7 +160,7 @@ void MtpBatchDispatcher::encode_mtp_broadcast_add_hc4(
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
     MtpBroadcastAddArgs args{M, hidden, hc_count, 0u};
 
-    [enc setComputePipelineState:pso(ctx_, "hm_mtp_broadcast_add_hc4")];
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_mtp_broadcast_add_hc4_];
     [enc setBuffer:(__bridge id<MTLBuffer>)e_buf offset:e_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)hs_buf offset:hs_off atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)x_mtp_buf offset:x_mtp_off atIndex:2];
@@ -165,7 +186,7 @@ void MtpBatchDispatcher::encode_gdn_conv1d_silu_batched(
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
     GdnConvBatchedArgs args{num_slots, conv_dim, src_stride, 4u, conv_state_stride, 0u, 0u, 0u};
 
-    [enc setComputePipelineState:pso(ctx_, "hm_gdn_conv1d_silu_batched")];
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_gdn_conv1d_silu_batched_];
     [enc setBuffer:(__bridge id<MTLBuffer>)qkvz_buf offset:qkvz_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)conv_w.mtl_buffer_raw offset:conv_w.data_offset atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)conv_state_pool_buf offset:conv_state_pool_off atIndex:2];
@@ -203,7 +224,7 @@ void MtpBatchDispatcher::encode_gdn_delta_recurrent_batched(
         conv_dim, ab_stride, state_slot_stride, eps
     };
 
-    [enc setComputePipelineState:pso(ctx_, "hm_gdn_delta_recurrent_batched")];
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_gdn_delta_recurrent_batched_];
     [enc setBuffer:(__bridge id<MTLBuffer>)qkv_conv_buf offset:qkv_conv_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)ab_buf offset:ab_off atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)a_log.mtl_buffer_raw offset:a_log.data_offset atIndex:2];
@@ -247,6 +268,10 @@ void MtpBatchDispatcher::encode_gdn_core_batched(
         num_slots, CONV_DIM, QKVZ_DIM, CONV_DIM * 3u
     );
 
+    // Concurrent-safe barrier: delta recurrence reads qkv_conv_scratch written by conv1d_silu.
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
     encode_gdn_delta_recurrent_batched(
         mtl_encoder_raw, qkv_conv_scratch, qkv_conv_off, ab_buf, ab_off,
         a_log, dt_bias, s_state_pool_buf, s_state_pool_off,
@@ -255,10 +280,12 @@ void MtpBatchDispatcher::encode_gdn_core_batched(
         num_slots, NK, NV, HD, CONV_DIM, 64u, NV * HD * HD, eps
     );
 
+    // Concurrent-safe barrier: rmsnorm_gated reads core_out_scratch written by delta recurrence.
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
     // Token-wise RMSNormGated across all packed M = total_tokens rows (Engine 3)
-    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
     GdnNormGateArgs nga{total_tokens, NV, HD, QKVZ_DIM, CONV_DIM, eps, 0u, 0u};
-    [enc setComputePipelineState:pso(ctx_, "hm_gdn_rmsnorm_gated")];
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_gdn_rmsnorm_gated_];
     [enc setBuffer:(__bridge id<MTLBuffer>)core_out_scratch offset:core_out_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)qkvz_buf offset:qkvz_off atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)norm_w.mtl_buffer_raw offset:norm_w.data_offset atIndex:2];
@@ -299,12 +326,41 @@ void MtpBatchDispatcher::encode_gdn_state_snapshot_copy(
     };
 
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
-    [enc setComputePipelineState:pso(ctx_, "hm_gdn_state_snapshot_copy")];
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_gdn_state_snapshot_copy_];
     [enc setBuffer:(__bridge id<MTLBuffer>)src_buf offset:src_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)dst_buf offset:dst_off atIndex:1];
     [enc setBytes:&args length:sizeof(args) atIndex:2];
     [enc dispatchThreads:MTLSizeMake(num_u4, num_layers, 1)
         threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(num_u4, 256u), 1, 1)];
+}
+
+void MtpBatchDispatcher::encode_gdn_state_rollback_batch(
+    void* mtl_encoder_raw,
+    void* src_hist_buf, uint64_t src_hist_off,
+    void* dst_state_buf, uint64_t dst_state_off,
+    void* slot_ids_buf, uint64_t slot_ids_off,
+    void* accepted_counts_buf, uint64_t accepted_counts_off,
+    uint32_t num_slots,
+    uint32_t bytes_per_slot,
+    uint32_t hist_per_slot
+) const {
+    if (num_slots == 0u || bytes_per_slot == 0u || hist_per_slot == 0u) return;
+    if ((bytes_per_slot & 15u) != 0u) {
+        throw std::invalid_argument("encode_gdn_state_rollback_batch requires 16-byte aligned bytes_per_slot");
+    }
+
+    const uint32_t u4_per_slot = bytes_per_slot >> 4u;
+    GdnRollbackBatchArgs args{num_slots, u4_per_slot, hist_per_slot, 0u};
+
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_gdn_state_rollback_batch_];
+    [enc setBuffer:(__bridge id<MTLBuffer>)src_hist_buf offset:src_hist_off atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)dst_state_buf offset:dst_state_off atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)slot_ids_buf offset:slot_ids_off atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)accepted_counts_buf offset:accepted_counts_off atIndex:3];
+    [enc setBytes:&args length:sizeof(args) atIndex:4];
+    [enc dispatchThreads:MTLSizeMake(u4_per_slot, num_slots, 1)
+        threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(u4_per_slot, 256u), 1, 1)];
 }
 
 void MtpBatchDispatcher::encode_selected_logprob_f32(
@@ -320,13 +376,13 @@ void MtpBatchDispatcher::encode_selected_logprob_f32(
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
     SelectedLogprobArgs args{K, vocab_size, 0u, 0u};
 
-    [enc setComputePipelineState:pso(ctx_, "hm_selected_logprob_f32")];
+    [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_selected_logprob_f32_];
     [enc setBuffer:(__bridge id<MTLBuffer>)logits_f32_buf offset:logits_f32_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)selected_ids_buf offset:selected_ids_off atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)max_vals_buf offset:max_vals_off atIndex:2];
     [enc setBuffer:(__bridge id<MTLBuffer>)out_logprobs_buf offset:out_logprobs_off atIndex:3];
     [enc setBytes:&args length:sizeof(args) atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake(K, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(K, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
 }
 
 // ============================================================================
@@ -378,11 +434,17 @@ struct Mtp3Drafter::Impl {
 
     // Scratch buffers sized for max_m
     uint32_t scratch_max_m = 0;
+    uint32_t tok_meta_cap = 0;
     uint32_t logits_cap = 0;
+    uint32_t lp_meta_cap = 0;
+    uint32_t sync_cap = 0;
     id<MTLBuffer> b_tok_ids = nil;        // [max(cap, max_draft_k + 1)] int32
     id<MTLBuffer> b_kv_pos = nil;         // [max(cap, max_draft_k)] int32
     id<MTLBuffer> b_rope_3d = nil;        // [cap, 3] int32
     id<MTLBuffer> b_h_in = nil;           // [cap, 8192] bf16 (host upload staging)
+    id<MTLBuffer> b_h_sync = nil;         // [sync_cap, 8192] bf16 (fused 1-token sync upload)
+    id<MTLBuffer> b_sync_tok_ids = nil;   // [sync_cap] int32
+    id<MTLBuffer> b_sync_kv_pos = nil;    // [sync_cap] int32
     id<MTLBuffer> b_emb = nil;            // [cap, 2048] bf16
     id<MTLBuffer> b_emb_norm = nil;       // [cap, 2048] bf16
     id<MTLBuffer> b_e = nil;              // [cap, 2048] bf16
@@ -443,7 +505,7 @@ struct Mtp3Drafter::Impl {
         }
     }
 
-    void ensure_scratch(uint32_t M, uint32_t need_logits_rows) {
+    void ensure_scratch(uint32_t M, uint32_t need_logits_rows, uint32_t need_meta_elems = 0u) {
         id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->mtl_device_raw();
         const uint32_t max_blocks = (cfg.max_seq_len + 3u) / 4u;
 
@@ -451,65 +513,94 @@ struct Mtp3Drafter::Impl {
             const uint32_t cap = std::max<uint32_t>({M, cfg.prefill_chunk, 16u});
             scratch_max_m = cap;
 
-            b_tok_ids = alloc_shared(dev, size_t(std::max<uint32_t>(cap, cfg.max_draft_k + 4u)) * 4);
-            b_kv_pos = alloc_shared(dev, size_t(std::max<uint32_t>(cap, cfg.max_draft_k + 4u)) * 4);
+            // CPU-written staging buffers remain Shared
             b_rope_3d = alloc_shared(dev, size_t(cap) * 3 * 4);
             b_h_in = alloc_shared(dev, size_t(cap) * 8192 * 2);
-            b_emb = alloc_shared(dev, size_t(cap) * 2048 * 2);
-            b_emb_norm = alloc_shared(dev, size_t(cap) * 2048 * 2);
-            b_e = alloc_shared(dev, size_t(cap) * 2048 * 2);
-            b_hs = alloc_shared(dev, size_t(cap) * 4 * 2048 * 2);
-            b_h_streams = alloc_shared(dev, size_t(cap) * 8192 * 2);
-            b_h_norm = alloc_shared(dev, size_t(cap) * 8192 * 2);
-            b_hc_di = alloc_shared(dev, size_t(cap) * 260 * 2);
-            b_hc_down_act = alloc_shared(dev, size_t(cap) * 256 * 2);
-            b_hc_inj_w = alloc_shared(dev, size_t(cap) * 4 * 4);
-            b_hc_up = alloc_shared(dev, size_t(cap) * 8192 * 2);
-            b_x_mid = alloc_shared(dev, size_t(cap) * 2048 * 2);
-            b_blk_out = alloc_shared(dev, size_t(cap) * 2048 * 2);
-            b_attn_out = alloc_shared(dev, size_t(cap) * 4096 * 2);
-            b_qkv_idx = alloc_shared(dev, size_t(cap) * 9856 * 2);
-            b_sh_gu = alloc_shared(dev, size_t(cap) * 1024 * 2);
-            b_sh_mid = alloc_shared(dev, size_t(cap) * 512 * 2);
-            b_sh_out = alloc_shared(dev, size_t(cap) * 2048 * 2);
 
-            b_qsa_q = alloc_shared(dev, size_t(cap) * 4096 * 2);
-            b_qsa_gate = alloc_shared(dev, size_t(cap) * 4096 * 2);
-            b_qsa_qidx = alloc_shared(dev, size_t(cap) * 512 * 2);
-            b_qsa_topk = alloc_shared(dev, size_t(cap) * 512 * 4);
+            // GPU-only activation & scratch buffers use Private storage (zero CPU cache snooping)
+            b_emb = alloc_private(dev, size_t(cap) * 2048 * 2);
+            b_emb_norm = alloc_private(dev, size_t(cap) * 2048 * 2);
+            b_e = alloc_private(dev, size_t(cap) * 2048 * 2);
+            b_hs = alloc_private(dev, size_t(cap) * 4 * 2048 * 2);
+            b_h_streams = alloc_private(dev, size_t(cap) * 8192 * 2);
+            b_h_norm = alloc_private(dev, size_t(cap) * 8192 * 2);
+            b_hc_di = alloc_private(dev, size_t(cap) * 260 * 2);
+            b_hc_down_act = alloc_private(dev, size_t(cap) * 256 * 2);
+            b_hc_inj_w = alloc_private(dev, size_t(cap) * 4 * 4);
+            b_hc_up = alloc_private(dev, size_t(cap) * 8192 * 2);
+            b_x_mid = alloc_private(dev, size_t(cap) * 2048 * 2);
+            b_blk_out = alloc_private(dev, size_t(cap) * 2048 * 2);
+            b_attn_out = alloc_private(dev, size_t(cap) * 4096 * 2);
+            b_qkv_idx = alloc_private(dev, size_t(cap) * 9856 * 2);
+            b_sh_gu = alloc_private(dev, size_t(cap) * 1024 * 2);
+            b_sh_mid = alloc_private(dev, size_t(cap) * 512 * 2);
+            b_sh_out = alloc_private(dev, size_t(cap) * 2048 * 2);
+
+            b_qsa_q = alloc_private(dev, size_t(cap) * 4096 * 2);
+            b_qsa_gate = alloc_private(dev, size_t(cap) * 4096 * 2);
+            b_qsa_qidx = alloc_private(dev, size_t(cap) * 512 * 2);
+            b_qsa_topk = alloc_private(dev, size_t(cap) * 512 * 4);
             if (max_blocks > 2048u) {
-                b_qsa_idx_scores = alloc_shared(dev, size_t(std::min<uint32_t>(cap, 8u)) * size_t(max_blocks) * 4);
+                b_qsa_idx_scores = alloc_private(dev, size_t(std::min<uint32_t>(cap, 8u)) * size_t(max_blocks) * 4);
             }
-            b_qsa_splitk_o = alloc_shared(dev, 16ull * std::min<uint32_t>(cap, 8u) * 16 * 256 * 4);
-            b_qsa_splitk_ml = alloc_shared(dev, 16ull * std::min<uint32_t>(cap, 8u) * 16 * 2 * 4);
+            b_qsa_splitk_o = alloc_private(dev, 16ull * std::min<uint32_t>(cap, 8u) * 16 * 256 * 4);
+            b_qsa_splitk_ml = alloc_private(dev, 16ull * std::min<uint32_t>(cap, 8u) * 16 * 2 * 4);
 
-            b_moe_logits = alloc_shared(dev, size_t(cap) * 256 * 4);
-            b_moe_topk_ids = alloc_shared(dev, size_t(cap) * 8 * 2);
-            b_moe_topk_w = alloc_shared(dev, size_t(cap) * 8 * 4);
-            b_moe_sg_out = alloc_shared(dev, size_t(cap) * 4);
-            b_moe_offsets = alloc_shared(dev, 257 * 4);
-            b_moe_sorted_slot = alloc_shared(dev, size_t(cap) * 8 * 4);
-            b_moe_sorted_w = alloc_shared(dev, size_t(cap) * 8 * 4);
-            b_moe_act_gemv = alloc_shared(dev, 256 * 4);
-            b_moe_act_nax = alloc_shared(dev, 256 * 4);
-            b_moe_indirect = alloc_shared(dev, 12 * 4);
-            b_moe_mid = alloc_shared(dev, size_t(cap) * 8 * 512 * 2);
-            b_moe_slot_out = alloc_shared(dev, size_t(cap) * 8 * 2048 * 2);
+            b_moe_logits = alloc_private(dev, size_t(cap) * 256 * 4);
+            b_moe_topk_ids = alloc_private(dev, size_t(cap) * 8 * 2);
+            b_moe_topk_w = alloc_private(dev, size_t(cap) * 8 * 4);
+            b_moe_sg_out = alloc_private(dev, size_t(cap) * 4);
+            b_moe_offsets = alloc_private(dev, 257 * 4);
+            b_moe_sorted_slot = alloc_private(dev, size_t(cap) * 8 * 4);
+            b_moe_sorted_w = alloc_private(dev, size_t(cap) * 8 * 4);
+            b_moe_act_gemv = alloc_private(dev, 256 * 4);
+            b_moe_act_nax = alloc_private(dev, 256 * 4);
+            b_moe_indirect = alloc_private(dev, 12 * 4);
+            b_moe_mid = alloc_private(dev, size_t(cap) * 8 * 512 * 2);
+            b_moe_slot_out = alloc_private(dev, size_t(cap) * 8 * 2048 * 2);
 
             // Max dense matrix in MTP: qkv_idx_proj [9856, 2048] (and fc_hidden runs with M*4!)
-            b_pf_w_bf16 = alloc_shared(dev, 9856ull * 2048 * 2);
-            b_pf_x_i8 = alloc_shared(dev, size_t(cap) * 4 * 4096);
-            b_pf_w_i8 = alloc_shared(dev, 9856ull * 2048);
-            b_pf_s_a = alloc_shared(dev, size_t(cap) * 4 * 4);
-            b_pf_s_w = alloc_shared(dev, 9856ull * 4);
+            b_pf_w_bf16 = alloc_private(dev, 9856ull * 2048 * 2);
+            b_pf_x_i8 = alloc_private(dev, size_t(cap) * 4 * 4096);
+            b_pf_w_i8 = alloc_private(dev, 9856ull * 2048);
+            b_pf_s_a = alloc_private(dev, size_t(cap) * 4 * 4);
+            b_pf_s_w = alloc_private(dev, 9856ull * 4);
+        }
+
+        const uint32_t req_tok_meta = std::max<uint32_t>({scratch_max_m, cfg.max_draft_k + 4u, need_meta_elems});
+        if (req_tok_meta > tok_meta_cap) {
+            tok_meta_cap = req_tok_meta;
+            b_tok_ids = alloc_shared(dev, size_t(tok_meta_cap) * 4);
+            b_kv_pos = alloc_shared(dev, size_t(tok_meta_cap) * 4);
         }
 
         if (need_logits_rows > logits_cap) {
             logits_cap = std::max<uint32_t>(need_logits_rows, cfg.max_draft_k);
             b_logits_f32 = alloc_shared(dev, size_t(logits_cap) * size_t(model_cfg.vocab_size) * 4);
-            b_draft_max_vals = alloc_shared(dev, size_t(logits_cap) * 4);
-            b_draft_logprobs = alloc_shared(dev, size_t(logits_cap) * 4);
         }
+
+        const uint32_t req_lp_meta = std::max<uint32_t>({logits_cap, cfg.max_draft_k, need_meta_elems});
+        if (req_lp_meta > lp_meta_cap) {
+            lp_meta_cap = req_lp_meta;
+            b_draft_max_vals = alloc_shared(dev, size_t(lp_meta_cap) * 4);
+            b_draft_logprobs = alloc_shared(dev, size_t(lp_meta_cap) * 4);
+        }
+    }
+
+    void ensure_sync_scratch(uint32_t C_sync) {
+        if (C_sync == 0u) return;
+        if (C_sync > sync_cap) {
+            id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->mtl_device_raw();
+            sync_cap = std::max<uint32_t>(C_sync, cfg.max_slots);
+            b_h_sync = alloc_shared(dev, size_t(sync_cap) * 8192u * sizeof(bf16_t));
+            b_sync_tok_ids = alloc_shared(dev, size_t(sync_cap) * sizeof(int32_t));
+            b_sync_kv_pos = alloc_shared(dev, size_t(sync_cap) * sizeof(int32_t));
+        }
+    }
+
+    static inline void enc_barrier(void* e_raw) {
+        id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)e_raw;
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 
     void encode_linear_auto(
@@ -541,21 +632,40 @@ struct Mtp3Drafter::Impl {
     ) const {
         kd->encode_rmsnorm(e_raw, (__bridge void*)b_h_streams, 0, hc.hc_norm,
                            (__bridge void*)b_h_norm, 0, M, 8192, 2048, eps, true);
-        kd->encode_bf16_linear(e_raw, (__bridge void*)b_h_norm, 0, hc.mix_down_inject,
-                               (__bridge void*)b_hc_di, 0, nullptr, 0, M, false);
-        kd->encode_hc_post_down_inject(e_raw, (__bridge void*)b_hc_di, 0,
-                                       (__bridge void*)b_hc_down_act, 0,
-                                       has_inject ? (__bridge void*)b_hc_inj_w : nullptr, 0,
-                                       M, has_inject);
-        kd->encode_bf16_linear(e_raw, (__bridge void*)b_hc_down_act, 0, hc.mix_up,
-                               (__bridge void*)b_hc_up, 0, nullptr, 0, M, false);
-        kd->encode_hc_mix_streams(e_raw, (__bridge void*)b_hc_up, 0,
-                                  (__bridge void*)b_h_norm, 0,
-                                  (__bridge void*)b_x_mid, 0, M);
+        enc_barrier(e_raw);
+        kd->encode_hc_down_inject_fused(e_raw, (__bridge void*)b_h_norm, 0, hc.mix_down_inject,
+                                        (__bridge void*)b_hc_down_act, 0,
+                                        has_inject ? (__bridge void*)b_hc_inj_w : nullptr, 0,
+                                        M, has_inject);
+        enc_barrier(e_raw);
+        kd->encode_hc_up_mix_fused(e_raw, (__bridge void*)b_hc_down_act, 0, hc.mix_up,
+                                   (__bridge void*)b_h_norm, 0,
+                                   (__bridge void*)b_x_mid, 0, M);
+    }
+
+    void encode_mlp_moe(
+        void* e_raw,
+        const MoeScratchBuffers& moe_sc,
+        const PrefillScratchBuffers& pf_sc,
+        uint32_t M
+    ) const {
+        kd->encode_moe_with_shared_concurrent(
+            e_raw, (__bridge void*)b_x_mid, 0,
+            shared_gate_up, shared_down,
+            (__bridge void*)b_sh_gu, 0,
+            (__bridge void*)b_sh_mid, 0,
+            (__bridge void*)b_sh_out, 0,
+            moe_gate, moe_shared_gate,
+            moe_experts_gu, moe_experts_dn,
+            (__bridge void*)b_blk_out, 0,
+            moe_sc, &pf_sc, cfg.fast_i8_prefill,
+            M, 2048, 512, 256, 8);
     }
 
     // Encode exact Qwen4 MTP forward steps 1..6 (and optionally 7: mixer + lm_head) for M tokens.
-    // Leaves y_mtp [M, 8192] intact in `b_h_streams` for chained drafting!
+    // Leaves y_mtp [M, 8192] intact in `b_h_streams` for chained drafting when `run_head == true`.
+    // When `run_head == false` (KV prefill / fused 1-token sync), returns right after updating
+    // `slot` QSA KV + indexer state (0-ULP identical KV cache, skips dead attn/o_proj/MoE).
     void encode_mtp_forward(
         void* e_raw,
         MtpSlotCache& slot,
@@ -609,81 +719,269 @@ struct Mtp3Drafter::Impl {
             (__bridge void*)b_moe_slot_out,
         };
 
-        // Step 1: emb = embed_tokens[next_token_ids] ([M, 2048] BF16)
+        // Steps 1-4 (Concurrent 2-branch overlap):
+        //   Wave A: embed_tokens_bf16 || pre_fc_norm_hidden (disjoint buffers!)
         qd->encode_embed_tokens_bf16(e_raw, tok_ids_buf, tok_ids_off,
                                      embed_tokens, (__bridge void*)b_emb, 0, M,
                                      static_cast<uint32_t>(model_cfg.hidden_size),
                                      static_cast<uint32_t>(model_cfg.vocab_size));
-
-        // Step 2: e = fc_embedding(pre_fc_norm_embedding(emb)) ([M, 2048] BF16)
-        kd->encode_rmsnorm(e_raw, (__bridge void*)b_emb, 0, pre_fc_norm_embedding,
-                           (__bridge void*)b_emb_norm, 0, M, 2048, 2048, eps, true);
-        encode_linear_auto(e_raw, (__bridge void*)b_emb_norm, 0, fc_embedding,
-                           (__bridge void*)b_e, 0, nullptr, 0, M, false, &pf_sc);
-
-        // Step 3: h_n = pre_fc_norm_hidden(h_last_4stream) ([M, 8192], group_size=8192 — all 4 streams as ONE row!)
         kd->encode_rmsnorm(e_raw, h_in_buf, h_in_off, pre_fc_norm_hidden,
                            (__bridge void*)b_h_norm, 0, M, 8192, 8192, eps, true);
+        enc_barrier(e_raw);
 
-        // Step 4: Reshape h_n [M, 8192] -> [M * 4, 2048], run hs = fc_hidden(h_n) ([M * 4, 2048])
+        //   Wave B: pre_fc_norm_embedding || fc_hidden (disjoint buffers; only fc_hidden touches pf_sc!)
+        kd->encode_rmsnorm(e_raw, (__bridge void*)b_emb, 0, pre_fc_norm_embedding,
+                           (__bridge void*)b_emb_norm, 0, M, 2048, 2048, eps, true);
         encode_linear_auto(e_raw, (__bridge void*)b_h_norm, 0, fc_hidden,
                            (__bridge void*)b_hs, 0, nullptr, 0, M * 4u, false, &pf_sc);
+        enc_barrier(e_raw);
+
+        //   Wave C: fc_embedding (safe to reuse pf_sc after Wave B barrier!)
+        encode_linear_auto(e_raw, (__bridge void*)b_emb_norm, 0, fc_embedding,
+                           (__bridge void*)b_e, 0, nullptr, 0, M, false, &pf_sc);
+        enc_barrier(e_raw);
 
         // Step 5: Fuse x_mtp[m, s, d] = e[m, d] + hs[m * 4 + s, d] ([M, 8192]) into b_h_streams
         md->encode_mtp_broadcast_add_hc4(e_raw, (__bridge void*)b_e, 0,
                                          (__bridge void*)b_hs, 0,
                                          (__bridge void*)b_h_streams, 0, M, 2048, 4);
+        enc_barrier(e_raw);
 
         // Step 6: mtp.layers.0 (Attn HC -> QSA -> Residual -> MLP HC -> Shared+Routed MoE -> Residual)
         const auto qsa_view = slot.view();
         encode_hc_pre(e_raw, attn_hc, true, M, eps);
+        enc_barrier(e_raw);
         encode_linear_auto(e_raw, (__bridge void*)b_x_mid, 0, qkv_idx_proj,
                            (__bridge void*)b_qkv_idx, 0, nullptr, 0, M, false, &pf_sc);
+        enc_barrier(e_raw);
         qd->encode_qsa_prep_qkv_rope(e_raw, (__bridge void*)b_qkv_idx, 0,
                                      q_norm, k_norm, q_idx_norm,
                                      kv_pos_buf, kv_pos_off, rope_3d_buf, rope_3d_off,
                                      qsa_view, qsa_sc, M, rope_cfg, eps);
+        enc_barrier(e_raw);
         qd->encode_qsa_indexer_compress_and_score(e_raw, k_idx_norm, rope_3d_buf, rope_3d_off,
                                                   qsa_view, qsa_sc, M, past_len,
                                                   rope_cfg, eps);
+        if (!run_head) return;
+
+        enc_barrier(e_raw);
         qd->encode_qsa_attn_bf16_gated(e_raw, kv_pos_buf, kv_pos_off,
                                        qsa_view, qsa_sc, (__bridge void*)b_attn_out, 0,
                                        M, past_len + M, true);
+        enc_barrier(e_raw);
         encode_linear_auto(e_raw, (__bridge void*)b_attn_out, 0, o_proj,
                            (__bridge void*)b_blk_out, 0, nullptr, 0, M, false, &pf_sc);
+        enc_barrier(e_raw);
         kd->encode_hc_inject_residual(e_raw, (__bridge void*)b_h_streams, 0,
                                       (__bridge void*)b_blk_out, 0,
                                       (__bridge void*)b_hc_inj_w, 0, M);
+        enc_barrier(e_raw);
 
         encode_hc_pre(e_raw, mlp_hc, true, M, eps);
-        encode_linear_auto(e_raw, (__bridge void*)b_x_mid, 0, shared_gate_up,
-                           (__bridge void*)b_sh_gu, 0, nullptr, 0, M, false, &pf_sc);
-        kd->encode_swiglu_split(e_raw, (__bridge void*)b_sh_gu, 0,
-                                (__bridge void*)b_sh_mid, 0, M, 512);
-        encode_linear_auto(e_raw, (__bridge void*)b_sh_mid, 0, shared_down,
-                           (__bridge void*)b_sh_out, 0, nullptr, 0, M, false, &pf_sc);
-        kd->encode_moe_block(e_raw, (__bridge void*)b_x_mid, 0,
-                             moe_gate, moe_shared_gate,
-                             moe_experts_gu, moe_experts_dn,
-                             (__bridge void*)b_sh_out, 0,
-                             (__bridge void*)b_blk_out, 0,
-                             moe_sc, M, 2048, 512, 256, 8);
+        enc_barrier(e_raw);
+        encode_mlp_moe(e_raw, moe_sc, pf_sc, M);
+        enc_barrier(e_raw);
         kd->encode_hc_inject_residual(e_raw, (__bridge void*)b_h_streams, 0,
                                       (__bridge void*)b_blk_out, 0,
                                       (__bridge void*)b_hc_inj_w, 0, M);
+        enc_barrier(e_raw);
         // NOTE: b_h_streams now holds y_mtp [M, 8192]!
 
         // Step 7: mtp.hyper_connection_mixer(y_mtp) -> out [M, 2048] -> lm_head(out) -> logits [M, vocab]
-        if (run_head) {
-            encode_hc_pre(e_raw, final_mixer, false, M, eps);
-            // Note: do NOT pass pf_sc to lm_head (248320*2048 would exceed b_pf_w_bf16); M<=32 uses GEMV/NAX directly.
-            for (uint32_t m0 = 0; m0 < M; m0 += 32u) {
-                const uint32_t mc = std::min<uint32_t>(32u, M - m0);
-                const uint64_t x_off = uint64_t(m0) * 2048ull * 2ull;
-                const uint64_t y_off = logits_f32_off + uint64_t(m0) * uint64_t(model_cfg.vocab_size) * 4ull;
-                encode_linear_auto(e_raw, (__bridge void*)b_x_mid, x_off, lm_head,
-                                   nullptr, 0, logits_f32_buf, y_off, mc, true, nullptr);
+        encode_hc_pre(e_raw, final_mixer, false, M, eps);
+        enc_barrier(e_raw);
+        // Note: do NOT pass pf_sc to lm_head (248320*2048 would exceed b_pf_w_bf16); M<=32 uses GEMV/NAX directly.
+        // Disjoint m0 chunks run concurrently!
+        for (uint32_t m0 = 0; m0 < M; m0 += 32u) {
+            const uint32_t mc = std::min<uint32_t>(32u, M - m0);
+            const uint64_t x_off = uint64_t(m0) * 2048ull * 2ull;
+            const uint64_t y_off = logits_f32_off + uint64_t(m0) * uint64_t(model_cfg.vocab_size) * 4ull;
+            encode_linear_auto(e_raw, (__bridge void*)b_x_mid, x_off, lm_head,
+                               nullptr, 0, logits_f32_buf, y_off, mc, true, nullptr);
+        }
+    }
+
+    struct BatchSlotStep {
+        MtpSlotCache* slot = nullptr;
+        uint32_t past_len = 0;
+        bool active = true;
+    };
+
+    // Unified M=C MTP forward across C concurrent slots:
+    //   - Dense projections, hyper-connections, MoE, and lm_head (540 MB!) run ONCE with M = C!
+    //   - All C slots' qsa_prep_qkv_rope run concurrently, then per-slot indexer + attn.
+    //   - Leaves y_mtp [C, 8192] in `b_h_streams` for chained step k+1 when `run_head == true`.
+    //   - When `run_head == false` (fused 1-token sync), returns right after updating QSA KV + indexer state!
+    void encode_mtp_forward_batch(
+        void* e_raw,
+        std::span<const BatchSlotStep> step_slots,
+        void* h_in_buf, uint64_t h_in_off,
+        void* tok_ids_buf, uint64_t tok_ids_off,
+        void* kv_pos_buf, uint64_t kv_pos_off,
+        bool run_head,
+        void* logits_f32_buf, uint64_t logits_f32_off
+    ) const {
+        const uint32_t C = static_cast<uint32_t>(step_slots.size());
+        if (C == 0u) return;
+
+        const float eps = model_cfg.rms_norm_eps;
+        QsaRopeConfig rope_cfg{};
+        rope_cfg.rotary_dim = static_cast<uint32_t>(model_cfg.head_dim * model_cfg.partial_rotary_factor);
+        rope_cfg.rope_theta = model_cfg.rope_theta;
+
+        PrefillScratchBuffers pf_sc{
+            (__bridge void*)b_pf_w_bf16,
+            (__bridge void*)b_pf_x_i8,
+            (__bridge void*)b_pf_w_i8,
+            (__bridge void*)b_pf_s_a,
+            (__bridge void*)b_pf_s_w,
+        };
+
+        MoeScratchBuffers moe_sc{
+            (__bridge void*)b_moe_logits,
+            (__bridge void*)b_moe_topk_ids,
+            (__bridge void*)b_moe_topk_w,
+            (__bridge void*)b_moe_sg_out,
+            (__bridge void*)b_moe_offsets,
+            (__bridge void*)b_moe_sorted_slot,
+            (__bridge void*)b_moe_sorted_w,
+            (__bridge void*)b_moe_act_gemv,
+            (__bridge void*)b_moe_act_nax,
+            (__bridge void*)b_moe_indirect,
+            (__bridge void*)b_moe_mid,
+            (__bridge void*)b_moe_slot_out,
+        };
+
+        // Steps 1-5: Unified across all C slots with concurrent 2-branch overlap
+        //   Wave A: embed_tokens_bf16 || pre_fc_norm_hidden
+        qd->encode_embed_tokens_bf16(e_raw, tok_ids_buf, tok_ids_off,
+                                     embed_tokens, (__bridge void*)b_emb, 0, C,
+                                     static_cast<uint32_t>(model_cfg.hidden_size),
+                                     static_cast<uint32_t>(model_cfg.vocab_size));
+        kd->encode_rmsnorm(e_raw, h_in_buf, h_in_off, pre_fc_norm_hidden,
+                           (__bridge void*)b_h_norm, 0, C, 8192, 8192, eps, true);
+        enc_barrier(e_raw);
+
+        //   Wave B: pre_fc_norm_embedding || fc_hidden
+        kd->encode_rmsnorm(e_raw, (__bridge void*)b_emb, 0, pre_fc_norm_embedding,
+                           (__bridge void*)b_emb_norm, 0, C, 2048, 2048, eps, true);
+        encode_linear_auto(e_raw, (__bridge void*)b_h_norm, 0, fc_hidden,
+                           (__bridge void*)b_hs, 0, nullptr, 0, C * 4u, false,
+                           (C * 4u <= 16u) ? nullptr : &pf_sc);
+        enc_barrier(e_raw);
+
+        //   Wave C: fc_embedding
+        encode_linear_auto(e_raw, (__bridge void*)b_emb_norm, 0, fc_embedding,
+                           (__bridge void*)b_e, 0, nullptr, 0, C, false, &pf_sc);
+        enc_barrier(e_raw);
+
+        md->encode_mtp_broadcast_add_hc4(e_raw, (__bridge void*)b_e, 0,
+                                         (__bridge void*)b_hs, 0,
+                                         (__bridge void*)b_h_streams, 0, C, 2048, 4);
+        enc_barrier(e_raw);
+
+        // Step 6: Unified Attn HC & qkv_idx_proj -> concurrent qsa_prep_qkv_rope -> per-slot indexer+attn
+        encode_hc_pre(e_raw, attn_hc, true, C, eps);
+        enc_barrier(e_raw);
+        encode_linear_auto(e_raw, (__bridge void*)b_x_mid, 0, qkv_idx_proj,
+                           (__bridge void*)b_qkv_idx, 0, nullptr, 0, C, false, &pf_sc);
+        enc_barrier(e_raw);
+
+        auto make_slot_qsa_sc = [&](uint32_t i, MtpSlotCache& sl, uint32_t cur_past) -> QsaScratchBuffers {
+            const uint64_t q_off = uint64_t(i) * 4096ull * 2ull;
+            const uint64_t qidx_off = uint64_t(i) * 512ull * 2ull;
+            const uint64_t topk_off = uint64_t(i) * 512ull * 4ull;
+            QsaScratchBuffers qsa_sc{};
+            qsa_sc.q_buf = (__bridge void*)b_qsa_q;
+            qsa_sc.q_off = q_off;
+            qsa_sc.gate_buf = (__bridge void*)b_qsa_gate;
+            qsa_sc.gate_off = q_off;
+            qsa_sc.q_idx_buf = (__bridge void*)b_qsa_qidx;
+            qsa_sc.q_idx_off = qidx_off;
+            qsa_sc.k_idx_raw_buf = (__bridge void*)sl.k_idx_raw_hist;
+            qsa_sc.k_idx_raw_off = uint64_t(cur_past) * 128ull * 2ull;
+            qsa_sc.topk_blocks = (__bridge void*)b_qsa_topk;
+            qsa_sc.topk_blocks_off = topk_off;
+            qsa_sc.idx_scores = (__bridge void*)b_qsa_idx_scores;
+            qsa_sc.splitk_o = (__bridge void*)b_qsa_splitk_o;
+            qsa_sc.splitk_ml = (__bridge void*)b_qsa_splitk_ml;
+            qsa_sc.max_splits = 16u;
+            return qsa_sc;
+        };
+
+        // Pass 1: All C active slots' encode_qsa_prep_qkv_rope run CONCURRENTLY (disjoint slot caches & offsets!)
+        for (uint32_t i = 0; i < C; ++i) {
+            if (!step_slots[i].active) continue;
+            MtpSlotCache& sl = *step_slots[i].slot;
+            const uint32_t cur_past = step_slots[i].past_len;
+            const uint64_t qkv_off = uint64_t(i) * 9856ull * 2ull;
+            const uint64_t pos_off = kv_pos_off + uint64_t(i) * 4ull;
+            const auto qsa_view = sl.view();
+            const auto qsa_sc = make_slot_qsa_sc(i, sl, cur_past);
+
+            qd->encode_qsa_prep_qkv_rope(e_raw, (__bridge void*)b_qkv_idx, qkv_off,
+                                         q_norm, k_norm, q_idx_norm,
+                                         kv_pos_buf, pos_off, nullptr, 0,
+                                         qsa_view, qsa_sc, 1u, rope_cfg, eps);
+        }
+        enc_barrier(e_raw);
+
+        // Pass 2: Per-slot indexer compress/score + gated attn (barrier between indexer->attn and between slots
+        // since b_qsa_idx_scores / b_qsa_splitk_o / b_qsa_splitk_ml are shared across slots)
+        bool any_prev_slot = false;
+        for (uint32_t i = 0; i < C; ++i) {
+            if (!step_slots[i].active) continue;
+            if (any_prev_slot) {
+                enc_barrier(e_raw);
             }
+            any_prev_slot = true;
+
+            MtpSlotCache& sl = *step_slots[i].slot;
+            const uint32_t cur_past = step_slots[i].past_len;
+            const uint64_t q_off = uint64_t(i) * 4096ull * 2ull;
+            const uint64_t pos_off = kv_pos_off + uint64_t(i) * 4ull;
+            const auto qsa_view = sl.view();
+            const auto qsa_sc = make_slot_qsa_sc(i, sl, cur_past);
+
+            qd->encode_qsa_indexer_compress_and_score(e_raw, k_idx_norm, nullptr, 0,
+                                                      qsa_view, qsa_sc, 1u, cur_past,
+                                                      rope_cfg, eps);
+            if (run_head) {
+                enc_barrier(e_raw);
+                qd->encode_qsa_attn_bf16_gated(e_raw, kv_pos_buf, pos_off,
+                                               qsa_view, qsa_sc, (__bridge void*)b_attn_out, q_off,
+                                               1u, cur_past + 1u, true);
+            }
+        }
+        if (!run_head) return;
+
+        enc_barrier(e_raw);
+        encode_linear_auto(e_raw, (__bridge void*)b_attn_out, 0, o_proj,
+                           (__bridge void*)b_blk_out, 0, nullptr, 0, C, false, &pf_sc);
+        enc_barrier(e_raw);
+        kd->encode_hc_inject_residual(e_raw, (__bridge void*)b_h_streams, 0,
+                                      (__bridge void*)b_blk_out, 0,
+                                      (__bridge void*)b_hc_inj_w, 0, C);
+        enc_barrier(e_raw);
+
+        encode_hc_pre(e_raw, mlp_hc, true, C, eps);
+        enc_barrier(e_raw);
+        encode_mlp_moe(e_raw, moe_sc, pf_sc, C);
+        enc_barrier(e_raw);
+        kd->encode_hc_inject_residual(e_raw, (__bridge void*)b_h_streams, 0,
+                                      (__bridge void*)b_blk_out, 0,
+                                      (__bridge void*)b_hc_inj_w, 0, C);
+        enc_barrier(e_raw);
+
+        // Step 7: Unified final mixer + lm_head (weights read ONCE for all C slots; disjoint m0 chunks overlap!)
+        encode_hc_pre(e_raw, final_mixer, false, C, eps);
+        enc_barrier(e_raw);
+        for (uint32_t m0 = 0; m0 < C; m0 += 32u) {
+            const uint32_t mc = std::min<uint32_t>(32u, C - m0);
+            const uint64_t x_off = uint64_t(m0) * 2048ull * 2ull;
+            const uint64_t y_off = logits_f32_off + uint64_t(m0) * uint64_t(model_cfg.vocab_size) * 4ull;
+            encode_linear_auto(e_raw, (__bridge void*)b_x_mid, x_off, lm_head,
+                               nullptr, 0, logits_f32_buf, y_off, mc, true, nullptr);
         }
     }
 
@@ -697,20 +995,61 @@ struct Mtp3Drafter::Impl {
             std::memset([slot.idx_tail_pos contents], 0, [slot.idx_tail_pos length]);
             return;
         }
-        if (pos > slot.cur_seq_len) {
-            // Forward jump (synthetic caller without prior prefill): zero tail safely
-            slot.cur_seq_len = pos;
-            std::memset([slot.idx_tail_k contents], 0, [slot.idx_tail_k length]);
-            std::memset([slot.idx_tail_pos contents], 0, [slot.idx_tail_pos length]);
-            return;
-        }
 
-        // Exact QSA indexer tail reconstruction for any pos in [0, cur_seq_len]:
-        //   - idx_k_comp[0 .. pos/4 - 1] and k_cache/v_cache[0 .. pos - 1] are already intact!
-        //   - idx_tail_k[0 .. tail_len - 1] and idx_tail_pos[0 .. tail_len - 1] are restored
-        //     from k_idx_raw_hist and rope_pos_hist!
         const uint32_t cr = static_cast<uint32_t>(model_cfg.indexer_compress_ratio);
         const uint32_t idx_dim = static_cast<uint32_t>(model_cfg.indexer_head_dim);
+
+        if (pos > slot.cur_seq_len) {
+            // Forward jump (synthetic caller without prior prefill): explicitly zero the gap
+            // [old_len, pos) in k_cache, v_cache, idx_k_comp, and k_idx_raw_hist so no stale or
+            // uninitialized memory can ever pollute QSA attention or indexer scores!
+            const uint32_t old_len = slot.cur_seq_len;
+            const uint32_t gap = pos - old_len;
+            const uint32_t kv_row_bytes =
+                static_cast<uint32_t>(model_cfg.num_key_value_heads * model_cfg.head_dim * sizeof(bf16_t));
+
+            std::memset(static_cast<uint8_t*>([slot.k_idx_raw_hist contents]) +
+                            size_t(old_len) * size_t(idx_dim) * 2u,
+                        0, size_t(gap) * size_t(idx_dim) * 2u);
+            for (uint32_t p = old_len; p < pos; ++p) {
+                const size_t p_idx = size_t(p) * 3u;
+                slot.rope_pos_hist[p_idx + 0u] = static_cast<int32_t>(p);
+                slot.rope_pos_hist[p_idx + 1u] = static_cast<int32_t>(p);
+                slot.rope_pos_hist[p_idx + 2u] = static_cast<int32_t>(p);
+            }
+
+            @autoreleasepool {
+                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx->mtl_queue_raw();
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                const NSUInteger kv_off = NSUInteger(old_len) * NSUInteger(kv_row_bytes);
+                const NSUInteger kv_len = NSUInteger(gap) * NSUInteger(kv_row_bytes);
+                if (kv_len > 0) {
+                    [blit fillBuffer:slot.k_cache range:NSMakeRange(kv_off, kv_len) value:0];
+                    [blit fillBuffer:slot.v_cache range:NSMakeRange(kv_off, kv_len) value:0];
+                }
+                const uint32_t b_start = old_len / cr;
+                const uint32_t b_end = pos / cr;
+                if (b_end > b_start) {
+                    const NSUInteger comp_off = NSUInteger(b_start) * NSUInteger(idx_dim) * 2u;
+                    const NSUInteger comp_len = NSUInteger(b_end - b_start) * NSUInteger(idx_dim) * 2u;
+                    [blit fillBuffer:slot.idx_k_comp range:NSMakeRange(comp_off, comp_len) value:0];
+                }
+                [blit endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if ([cb status] != MTLCommandBufferStatusCompleted) {
+                    NSError* err = [cb error];
+                    std::string msg = err ? [[err localizedDescription] UTF8String] : "blit zero failed";
+                    throw std::runtime_error("Mtp3Drafter rollback_slot_to gap zero failed: " + msg);
+                }
+            }
+        }
+
+        // Exact QSA indexer tail reconstruction for any pos in [0, cur_seq_len] (and forward-zeroed gaps):
+        //   - idx_k_comp[0 .. pos/4 - 1] and k_cache/v_cache[0 .. pos - 1] are intact/zeroed!
+        //   - idx_tail_k[0 .. tail_len - 1] and idx_tail_pos[0 .. tail_len - 1] are restored
+        //     from k_idx_raw_hist and rope_pos_hist!
         const uint32_t tail_base = (pos / cr) * cr;
         const uint32_t tail_len = pos - tail_base;
 
@@ -748,6 +1087,274 @@ struct Mtp3Drafter::Impl {
                 slot.rope_pos_hist[idx + 2u] = p;
             }
         }
+    }
+
+    MtpDraftResult draft_k_single_impl(
+        const bf16_t* h_last_4stream,
+        void* h_last_buf,
+        uint64_t h_last_off,
+        int32_t committed_token,
+        uint32_t pos,
+        uint32_t K,
+        bool return_logits,
+        const SamplingParams* sampling,
+        std::mt19937_64* rng,
+        const std::unordered_map<int32_t, int32_t>* seen_counts,
+        uint32_t slot_id,
+        bool has_sync_step,
+        const bf16_t* sync_h_4stream,
+        int32_t sync_token,
+        uint32_t sync_pos,
+        bool need_logprobs
+    ) {
+        check_slot(slot_id);
+        MtpDraftResult res{};
+        res.start_pos = pos;
+        res.end_pos = pos;
+        if (K == 0u) return res;
+
+        const bool do_sync = (has_sync_step && sync_h_4stream != nullptr);
+        if (do_sync && sync_pos + 1u != pos) {
+            throw std::invalid_argument("Mtp3Drafter::draft_k fused sync requires sync_pos + 1 == pos");
+        }
+        if (pos + K > cfg.max_seq_len) {
+            throw std::runtime_error("Mtp3Drafter::draft_k exceeds max_seq_len");
+        }
+        if (!h_last_buf && !h_last_4stream) {
+            throw std::invalid_argument("Mtp3Drafter::draft_k missing h_last_4stream / h_last_buf");
+        }
+
+        auto& sl = slots[slot_id];
+        const uint32_t align_pos = do_sync ? sync_pos : pos;
+        if (align_pos != sl.cur_seq_len) {
+            rollback_slot_to(sl, align_pos);
+        }
+
+        ensure_scratch(1u, return_logits ? K : 1u, K + 1u);
+        if (!h_last_buf) {
+            std::memcpy([b_h_in contents], h_last_4stream, 8192u * sizeof(bf16_t));
+            h_last_buf = (__bridge void*)b_h_in;
+            h_last_off = 0ull;
+        }
+        if (do_sync) {
+            ensure_sync_scratch(1u);
+            std::memcpy([b_h_sync contents], sync_h_4stream, 8192u * sizeof(bf16_t));
+            static_cast<int32_t*>([b_sync_tok_ids contents])[0] = sync_token;
+            static_cast<int32_t*>([b_sync_kv_pos contents])[0] = static_cast<int32_t>(sync_pos);
+            record_rope_positions(sl, sync_pos, 1u, nullptr);
+        }
+
+        const size_t vocab = static_cast<size_t>(model_cfg.vocab_size);
+        const bool has_penalties = (sampling != nullptr &&
+                                    (sampling->presence_penalty != 0.0f || sampling->repetition_penalty != 1.0f));
+        const bool use_fused_gpu_greedy = (sampling == nullptr ||
+                                           (sampling->temperature <= 0.0f && !has_penalties));
+
+        const auto t0 = std::chrono::steady_clock::now();
+
+        if (use_fused_gpu_greedy) {
+            // ULTRA-FAST PATH: Encode optional fused 1-token sync + ALL K chained MTP steps +
+            // GPU argmax (+ optional exact GPU logprob) into ONE SINGLE concurrent Metal CB!
+            int32_t* tok_ids = static_cast<int32_t*>([b_tok_ids contents]);
+            tok_ids[0] = committed_token;
+            int32_t* kvp = static_cast<int32_t*>([b_kv_pos contents]);
+            for (uint32_t k = 0; k < K; ++k) {
+                kvp[k] = static_cast<int32_t>(pos + k);
+            }
+            record_rope_positions(sl, pos, K, nullptr);
+
+            @autoreleasepool {
+                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx->mtl_queue_raw();
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc =
+                    [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                void* e_raw = (__bridge void*)enc;
+
+                if (do_sync) {
+                    encode_mtp_forward(
+                        e_raw, sl,
+                        (__bridge void*)b_h_sync, 0,
+                        (__bridge void*)b_sync_tok_ids, 0,
+                        (__bridge void*)b_sync_kv_pos, 0,
+                        nullptr, 0,
+                        1u, sync_pos,
+                        /*run_head=*/false,
+                        nullptr, 0
+                    );
+                    enc_barrier(e_raw);
+                }
+
+                for (uint32_t k = 0; k < K; ++k) {
+                    void* step_h_buf = (k == 0u) ? h_last_buf : (__bridge void*)b_h_streams;
+                    const uint64_t step_h_off = (k == 0u) ? h_last_off : 0ull;
+                    // Reuse row 0 of b_logits_f32 when full logits are not requested to keep it hot in L2/SLC
+                    const uint64_t logits_off = return_logits ? (uint64_t(k) * uint64_t(vocab) * 4ull) : 0ull;
+
+                    encode_mtp_forward(
+                        e_raw, sl,
+                        step_h_buf, step_h_off,
+                        (__bridge void*)b_tok_ids, uint64_t(k) * 4ull,
+                        (__bridge void*)b_kv_pos, uint64_t(k) * 4ull,
+                        nullptr, 0,
+                        1u, pos + k,
+                        /*run_head=*/true,
+                        (__bridge void*)b_logits_f32, logits_off
+                    );
+                    enc_barrier(e_raw);
+
+                    // Argmax directly into b_tok_ids[k + 1] so step k + 1 reads it with zero CPU sync!
+                    qd->encode_argmax_f32(
+                        e_raw,
+                        (__bridge void*)b_logits_f32, logits_off,
+                        (__bridge void*)b_tok_ids, uint64_t(k + 1u) * 4ull,
+                        need_logprobs ? (__bridge void*)b_draft_max_vals : nullptr,
+                        need_logprobs ? (uint64_t(k) * 4ull) : 0ull,
+                        1u, static_cast<uint32_t>(vocab)
+                    );
+
+                    if (need_logprobs) {
+                        enc_barrier(e_raw);
+                        // Compute exact log_softmax(logits)[draft_tok[k]] immediately while logits are hot in L2/SLC
+                        md->encode_selected_logprob_f32(
+                            e_raw,
+                            (__bridge void*)b_logits_f32, logits_off,
+                            (__bridge void*)b_tok_ids, uint64_t(k + 1u) * 4ull,
+                            (__bridge void*)b_draft_max_vals, uint64_t(k) * 4ull,
+                            (__bridge void*)b_draft_logprobs, uint64_t(k) * 4ull,
+                            1u, static_cast<uint32_t>(vocab)
+                        );
+                    }
+
+                    if (k + 1u < K) {
+                        enc_barrier(e_raw);
+                    }
+                }
+
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if ([cb status] != MTLCommandBufferStatusCompleted) {
+                    NSError* err = [cb error];
+                    std::string msg = err ? [[err localizedDescription] UTF8String] : "command buffer failed";
+                    throw std::runtime_error("Mtp3Drafter draft_k (fused greedy) failed: " + msg);
+                }
+            }
+
+            sl.cur_seq_len = pos + K;
+            res.end_pos = pos + K;
+            res.draft_tokens.resize(K);
+            res.draft_logprobs.resize(K);
+            const int32_t* out_ids = static_cast<const int32_t*>([b_tok_ids contents]);
+            const float* out_lp = need_logprobs ? static_cast<const float*>([b_draft_logprobs contents]) : nullptr;
+            for (uint32_t k = 0; k < K; ++k) {
+                res.draft_tokens[k] = out_ids[k + 1u];
+                res.draft_logprobs[k] = need_logprobs ? out_lp[k] : 0.0f;
+            }
+            if (return_logits) {
+                res.draft_logits.resize(size_t(K) * vocab);
+                std::memcpy(res.draft_logits.data(), [b_logits_f32 contents], size_t(K) * vocab * 4u);
+            }
+        } else {
+            // Stochastic (or penalized greedy) path: sample each draft token from the exact filtered
+            // distribution so verify_speculative() achieves 100% lossless target distribution parity!
+            std::mt19937_64 local_rng(sampling->seed);
+            std::mt19937_64& active_rng = rng ? *rng : local_rng;
+            std::unordered_map<int32_t, int32_t> local_seen;
+            const std::unordered_map<int32_t, int32_t>* active_seen = nullptr;
+            if (has_penalties) {
+                if (seen_counts) local_seen = *seen_counts;
+                active_seen = &local_seen;
+            }
+
+            res.draft_tokens.reserve(K);
+            res.draft_logprobs.reserve(K);
+            if (sampling->temperature > 0.0f) res.draft_dists.reserve(K);
+            if (return_logits) res.draft_logits.resize(size_t(K) * vocab);
+
+            int32_t cur_tok = committed_token;
+            for (uint32_t k = 0; k < K; ++k) {
+                int32_t* tok_ids = static_cast<int32_t*>([b_tok_ids contents]);
+                tok_ids[0] = cur_tok;
+                int32_t* kvp = static_cast<int32_t*>([b_kv_pos contents]);
+                kvp[0] = static_cast<int32_t>(pos + k);
+                record_rope_positions(sl, pos + k, 1u, nullptr);
+
+                void* step_h_buf = (k == 0u) ? h_last_buf : (__bridge void*)b_h_streams;
+                const uint64_t step_h_off = (k == 0u) ? h_last_off : 0ull;
+
+                @autoreleasepool {
+                    id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx->mtl_queue_raw();
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc =
+                        [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                    void* e_raw = (__bridge void*)enc;
+
+                    if (k == 0u && do_sync) {
+                        encode_mtp_forward(
+                            e_raw, sl,
+                            (__bridge void*)b_h_sync, 0,
+                            (__bridge void*)b_sync_tok_ids, 0,
+                            (__bridge void*)b_sync_kv_pos, 0,
+                            nullptr, 0,
+                            1u, sync_pos,
+                            /*run_head=*/false,
+                            nullptr, 0
+                        );
+                        enc_barrier(e_raw);
+                    }
+
+                    encode_mtp_forward(
+                        e_raw, sl,
+                        step_h_buf, step_h_off,
+                        (__bridge void*)b_tok_ids, 0,
+                        (__bridge void*)b_kv_pos, 0,
+                        nullptr, 0,
+                        1u, pos + k,
+                        /*run_head=*/true,
+                        (__bridge void*)b_logits_f32, 0
+                    );
+
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    if ([cb status] != MTLCommandBufferStatusCompleted) {
+                        NSError* err = [cb error];
+                        std::string msg = err ? [[err localizedDescription] UTF8String] : "command buffer failed";
+                        throw std::runtime_error("Mtp3Drafter draft_k (stochastic) failed: " + msg);
+                    }
+                }
+
+                const float* row = static_cast<const float*>([b_logits_f32 contents]);
+                if (return_logits) {
+                    std::memcpy(res.draft_logits.data() + size_t(k) * vocab, row, vocab * 4u);
+                }
+
+                int32_t sampled = 0;
+                float lp = 0.0f;
+                if (sampling->temperature <= 0.0f) {
+                    // Penalized greedy: skip slow 248K std::exp() loop (greedy verify never uses draft_logprobs!)
+                    sampled = detail::greedy_argmax_penalized(row, vocab, *sampling, active_seen);
+                    lp = 0.0f;
+                } else {
+                    auto q_dist = detail::build_filtered_distribution(row, vocab, *sampling, active_seen);
+                    sampled = q_dist.sample(active_rng);
+                    const double p_s = q_dist.prob_of(sampled);
+                    lp = static_cast<float>(std::log(std::max(p_s, 1e-30)));
+                    res.draft_dists.push_back(std::move(q_dist));
+                }
+
+                res.draft_tokens.push_back(sampled);
+                res.draft_logprobs.push_back(lp);
+                if (has_penalties) ++local_seen[sampled];
+                cur_tok = sampled;
+                sl.cur_seq_len = pos + k + 1u;
+            }
+            res.end_pos = pos + K;
+        }
+
+        const auto t1 = std::chrono::steady_clock::now();
+        res.draft_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return res;
     }
 };
 
@@ -825,9 +1432,9 @@ void Mtp3Drafter::init(const MetalContext& ctx, const HmqModelLoader& loader, Mt
 
     impl_->slots.resize(impl_->cfg.max_slots);
     for (auto& sl : impl_->slots) {
-        sl.k_cache = alloc_shared(dev, uint64_t(max_seq) * 2 * 256 * 2);
-        sl.v_cache = alloc_shared(dev, uint64_t(max_seq) * 2 * 256 * 2);
-        sl.idx_k_comp = alloc_shared(dev, uint64_t(max_blocks) * 128 * 2);
+        sl.k_cache = alloc_private(dev, uint64_t(max_seq) * 2 * 256 * 2);
+        sl.v_cache = alloc_private(dev, uint64_t(max_seq) * 2 * 256 * 2);
+        sl.idx_k_comp = alloc_private(dev, uint64_t(max_blocks) * 128 * 2);
         sl.idx_tail_k = alloc_shared(dev, 4 * 128 * 2);
         sl.idx_tail_pos = alloc_shared(dev, 4 * 3 * 4);
         sl.k_idx_raw_hist = alloc_shared(dev, uint64_t(max_seq) * 128 * 2);
@@ -889,10 +1496,29 @@ void Mtp3Drafter::prefill_mtp(
     const uint32_t chunk = impl_->cfg.prefill_chunk;
     impl_->ensure_scratch(std::min(M, chunk), 1u);
 
+    std::vector<int32_t> chunk_r3d_buf;
+    if (rope_pos_3d && M > chunk) {
+        chunk_r3d_buf.resize(size_t(chunk) * 3u);
+    }
+
     for (uint32_t off = 0; off < M; off += chunk) {
         const uint32_t c = std::min(chunk, M - off);
         std::memcpy([impl_->b_h_in contents], h_streams_4 + size_t(off) * 8192u, size_t(c) * 8192u * sizeof(bf16_t));
-        const int32_t* chunk_r3d = rope_pos_3d ? (rope_pos_3d + size_t(off) * 3u) : nullptr;
+        const int32_t* chunk_r3d = nullptr;
+        if (rope_pos_3d) {
+            if (off == 0u && c == M) {
+                chunk_r3d = rope_pos_3d;
+            } else {
+                // Properly slice axis-major [3, M] -> [3, c] (T, H, W planes separately!)
+                std::memcpy(chunk_r3d_buf.data() + 0u * size_t(c),
+                            rope_pos_3d + 0u * size_t(M) + size_t(off), size_t(c) * sizeof(int32_t));
+                std::memcpy(chunk_r3d_buf.data() + 1u * size_t(c),
+                            rope_pos_3d + 1u * size_t(M) + size_t(off), size_t(c) * sizeof(int32_t));
+                std::memcpy(chunk_r3d_buf.data() + 2u * size_t(c),
+                            rope_pos_3d + 2u * size_t(M) + size_t(off), size_t(c) * sizeof(int32_t));
+                chunk_r3d = chunk_r3d_buf.data();
+            }
+        }
         prefill_mtp_gpu((__bridge void*)impl_->b_h_in, 0, next_tokens + off, c, past_len + off, slot_id, chunk_r3d);
     }
 }
@@ -929,15 +1555,25 @@ void Mtp3Drafter::prefill_mtp_gpu(
 
         void* r3d_buf = nullptr;
         if (rope_pos_3d) {
-            std::memcpy([impl_->b_rope_3d contents], rope_pos_3d + size_t(off) * 3u, size_t(c) * 3u * 4u);
+            // Properly copy axis-major [3, M] chunk [off..off+c) into [3, c]
+            int32_t* dst_r3d = static_cast<int32_t*>([impl_->b_rope_3d contents]);
+            std::memcpy(dst_r3d + 0u * size_t(c),
+                        rope_pos_3d + 0u * size_t(M) + size_t(off), size_t(c) * sizeof(int32_t));
+            std::memcpy(dst_r3d + 1u * size_t(c),
+                        rope_pos_3d + 1u * size_t(M) + size_t(off), size_t(c) * sizeof(int32_t));
+            std::memcpy(dst_r3d + 2u * size_t(c),
+                        rope_pos_3d + 2u * size_t(M) + size_t(off), size_t(c) * sizeof(int32_t));
             r3d_buf = (__bridge void*)impl_->b_rope_3d;
+            impl_->record_rope_positions(sl, cur_past, c, dst_r3d);
+        } else {
+            impl_->record_rope_positions(sl, cur_past, c, nullptr);
         }
-        impl_->record_rope_positions(sl, cur_past, c, rope_pos_3d ? (rope_pos_3d + size_t(off) * 3u) : nullptr);
 
         @autoreleasepool {
             id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)impl_->ctx->mtl_queue_raw();
             id<MTLCommandBuffer> cb = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            id<MTLComputeCommandEncoder> enc =
+                [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 
             impl_->encode_mtp_forward(
                 (__bridge void*)enc, sl,
@@ -974,17 +1610,10 @@ MtpDraftResult Mtp3Drafter::draft_k(
     const std::unordered_map<int32_t, int32_t>* seen_counts,
     uint32_t slot_id
 ) {
-    impl_->check_slot(slot_id);
-    if (K == 0u) {
-        MtpDraftResult empty{};
-        empty.start_pos = pos;
-        empty.end_pos = pos;
-        return empty;
-    }
-    impl_->ensure_scratch(1u, K);
-    std::memcpy([impl_->b_h_in contents], h_last_4stream, 8192u * sizeof(bf16_t));
-    return draft_k_gpu((__bridge void*)impl_->b_h_in, 0, committed_token, pos, K,
-                       return_logits, sampling, rng, seen_counts, slot_id);
+    return impl_->draft_k_single_impl(
+        h_last_4stream, nullptr, 0, committed_token, pos, K,
+        return_logits, sampling, rng, seen_counts, slot_id,
+        /*has_sync_step=*/false, nullptr, 0, 0, /*need_logprobs=*/true);
 }
 
 MtpDraftResult Mtp3Drafter::draft_k_gpu(
@@ -999,82 +1628,234 @@ MtpDraftResult Mtp3Drafter::draft_k_gpu(
     const std::unordered_map<int32_t, int32_t>* seen_counts,
     uint32_t slot_id
 ) {
-    impl_->check_slot(slot_id);
-    MtpDraftResult res{};
-    res.start_pos = pos;
-    res.end_pos = pos;
-    if (K == 0u) return res;
+    return impl_->draft_k_single_impl(
+        nullptr, h_last_buf, h_last_off, committed_token, pos, K,
+        return_logits, sampling, rng, seen_counts, slot_id,
+        /*has_sync_step=*/false, nullptr, 0, 0, /*need_logprobs=*/true);
+}
 
-    if (pos + K > impl_->cfg.max_seq_len) {
-        throw std::runtime_error("Mtp3Drafter::draft_k exceeds max_seq_len");
+std::vector<MtpDraftResult> Mtp3Drafter::draft_k_batch(std::span<const MtpBatchDraftItem> items) {
+    std::vector<MtpDraftResult> results(items.size());
+    if (items.empty()) return results;
+
+    if (!impl_->initialized) {
+        throw std::runtime_error("Mtp3Drafter is not initialized");
     }
 
-    auto& sl = impl_->slots[slot_id];
-    if (pos != sl.cur_seq_len) {
-        impl_->rollback_slot_to(sl, pos);
+    // Collect active items (k > 0) and validate slots/bounds/uniqueness
+    std::vector<size_t> active_indices;
+    std::vector<size_t> sync_indices;
+    active_indices.reserve(items.size());
+    sync_indices.reserve(items.size());
+    uint32_t max_k = 0u;
+    bool all_greedy_no_pen = true;
+    bool any_want_logits = false;
+    bool any_gpu_h = false;
+    bool any_need_logprobs = false;
+
+    for (size_t idx = 0; idx < items.size(); ++idx) {
+        const auto& it = items[idx];
+        impl_->check_slot(it.slot_id);
+        results[idx].start_pos = it.pos;
+        results[idx].end_pos = it.pos;
+        if (it.k == 0u) continue;
+
+        if (!it.h_last_buf && !it.h_last_4stream) {
+            throw std::invalid_argument("Mtp3Drafter::draft_k_batch item missing h_last_4stream / h_last_buf");
+        }
+        const bool do_sync = (it.has_sync_step && it.sync_h_4stream != nullptr);
+        if (do_sync && it.sync_pos + 1u != it.pos) {
+            throw std::invalid_argument("Mtp3Drafter::draft_k_batch fused sync requires sync_pos + 1 == pos");
+        }
+        if (it.pos + it.k > impl_->cfg.max_seq_len) {
+            throw std::runtime_error("Mtp3Drafter::draft_k_batch exceeds max_seq_len");
+        }
+        for (size_t prev_idx : active_indices) {
+            if (items[prev_idx].slot_id == it.slot_id) {
+                throw std::invalid_argument("Mtp3Drafter::draft_k_batch duplicate slot_id in batch");
+            }
+        }
+
+        active_indices.push_back(idx);
+        if (do_sync) sync_indices.push_back(idx);
+        max_k = std::max(max_k, it.k);
+        const bool has_pen = (it.sampling != nullptr &&
+                              (it.sampling->presence_penalty != 0.0f || it.sampling->repetition_penalty != 1.0f));
+        const bool is_greedy_no_pen = (it.sampling == nullptr ||
+                                       (it.sampling->temperature <= 0.0f && !has_pen));
+        if (!is_greedy_no_pen) all_greedy_no_pen = false;
+        if (it.return_logits && !it.return_dists) any_want_logits = true;
+        if (it.h_last_buf != nullptr) any_gpu_h = true;
+        if (it.need_logprobs) any_need_logprobs = true;
     }
 
-    impl_->ensure_scratch(1u, K);
+    if (active_indices.empty()) return results;
+
+    // Single-slot fast path: preserve fused sync + need_logprobs without extra staging copies
+    if (active_indices.size() == 1u) {
+        const size_t idx = active_indices[0];
+        const auto& it = items[idx];
+        const bool want_logits = it.return_logits && !it.return_dists;
+        results[idx] = impl_->draft_k_single_impl(
+            it.h_last_4stream, it.h_last_buf, it.h_last_off,
+            it.committed_token, it.pos, it.k,
+            want_logits, it.sampling, it.rng, it.seen_counts, it.slot_id,
+            it.has_sync_step, it.sync_h_4stream, it.sync_token, it.sync_pos,
+            it.need_logprobs);
+        return results;
+    }
+
+    const uint32_t C = static_cast<uint32_t>(active_indices.size());
+    const uint32_t C_sync = static_cast<uint32_t>(sync_indices.size());
     const size_t vocab = static_cast<size_t>(impl_->model_cfg.vocab_size);
-    const bool has_penalties = (sampling != nullptr &&
-                                (sampling->presence_penalty != 0.0f || sampling->repetition_penalty != 1.0f));
-    const bool use_fused_gpu_greedy = (sampling == nullptr ||
-                                       (sampling->temperature <= 0.0f && !has_penalties));
+
+    // Align every active slot's MTP QSA KV cache to sync_pos (if fused sync) or item.pos
+    for (uint32_t i = 0; i < C; ++i) {
+        const auto& it = items[active_indices[i]];
+        auto& sl = impl_->slots[it.slot_id];
+        const bool do_sync = (it.has_sync_step && it.sync_h_4stream != nullptr);
+        const uint32_t align_pos = do_sync ? it.sync_pos : it.pos;
+        if (align_pos != sl.cur_seq_len) {
+            impl_->rollback_slot_to(sl, align_pos);
+        }
+    }
+
+    // Prepare compact fused 1-token sync batch (M = C_sync <= C)
+    std::vector<Impl::BatchSlotStep> sync_step_slots;
+    if (C_sync > 0u) {
+        impl_->ensure_sync_scratch(C_sync);
+        sync_step_slots.resize(C_sync);
+        auto* h_sync_dst = static_cast<bf16_t*>([impl_->b_h_sync contents]);
+        auto* sync_toks = static_cast<int32_t*>([impl_->b_sync_tok_ids contents]);
+        auto* sync_kvp = static_cast<int32_t*>([impl_->b_sync_kv_pos contents]);
+        for (uint32_t s = 0; s < C_sync; ++s) {
+            const auto& it = items[sync_indices[s]];
+            auto& sl = impl_->slots[it.slot_id];
+            std::memcpy(h_sync_dst + size_t(s) * 8192u, it.sync_h_4stream, 8192u * sizeof(bf16_t));
+            sync_toks[s] = it.sync_token;
+            sync_kvp[s] = static_cast<int32_t>(it.sync_pos);
+            sync_step_slots[s].slot = &sl;
+            sync_step_slots[s].past_len = it.sync_pos;
+            sync_step_slots[s].active = true;
+            impl_->record_rope_positions(sl, it.sync_pos, 1u, nullptr);
+        }
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
 
-    if (use_fused_gpu_greedy) {
-        // ULTRA-FAST PATH: Encode ALL K chained MTP steps + GPU argmax + exact GPU logprob
-        // into ONE SINGLE Metal command buffer (ZERO intermediate CPU-GPU syncs!).
-        int32_t* tok_ids = static_cast<int32_t*>([impl_->b_tok_ids contents]);
-        tok_ids[0] = committed_token;
-        int32_t* kvp = static_cast<int32_t*>([impl_->b_kv_pos contents]);
-        for (uint32_t k = 0; k < K; ++k) {
-            kvp[k] = static_cast<int32_t>(pos + k);
+    if (all_greedy_no_pen) {
+        // ULTRA-FAST BATCHED PATH: Encode optional fused sync (M = C_sync) + ALL max_k chained MTP
+        // steps across ALL C slots (M = C) into ONE SINGLE concurrent Metal command buffer!
+        const uint32_t need_logits_rows = any_want_logits ? (C * max_k) : C;
+        impl_->ensure_scratch(C, need_logits_rows, C * (max_k + 1u));
+
+        // Upload CPU-backed h_last_4stream slices into b_h_in [C, 8192]
+        auto* h_in_dst = static_cast<bf16_t*>([impl_->b_h_in contents]);
+        auto* tok_ids = static_cast<int32_t*>([impl_->b_tok_ids contents]);
+        auto* kvp = static_cast<int32_t*>([impl_->b_kv_pos contents]);
+
+        for (uint32_t i = 0; i < C; ++i) {
+            const auto& it = items[active_indices[i]];
+            auto& sl = impl_->slots[it.slot_id];
+            if (!it.h_last_buf) {
+                std::memcpy(h_in_dst + size_t(i) * 8192u, it.h_last_4stream, 8192u * sizeof(bf16_t));
+            }
+            tok_ids[i] = it.committed_token;
+            for (uint32_t k = 0; k < max_k; ++k) {
+                kvp[size_t(k) * C + i] = (k < it.k) ? static_cast<int32_t>(it.pos + k) : 0;
+            }
+            impl_->record_rope_positions(sl, it.pos, it.k, nullptr);
         }
-        impl_->record_rope_positions(sl, pos, K, nullptr);
+
+        std::vector<Impl::BatchSlotStep> step_slots(C);
 
         @autoreleasepool {
             id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)impl_->ctx->mtl_queue_raw();
             id<MTLCommandBuffer> cb = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            if (any_gpu_h) {
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                for (uint32_t i = 0; i < C; ++i) {
+                    const auto& it = items[active_indices[i]];
+                    if (it.h_last_buf != nullptr) {
+                        [blit copyFromBuffer:(__bridge id<MTLBuffer>)it.h_last_buf
+                                sourceOffset:it.h_last_off
+                                    toBuffer:impl_->b_h_in
+                           destinationOffset:NSUInteger(i) * 8192u * sizeof(bf16_t)
+                                        size:8192u * sizeof(bf16_t)];
+                    }
+                }
+                [blit endEncoding];
+            }
+
+            id<MTLComputeCommandEncoder> enc =
+                [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             void* e_raw = (__bridge void*)enc;
 
-            for (uint32_t k = 0; k < K; ++k) {
-                void* step_h_buf = (k == 0u) ? h_last_buf : (__bridge void*)impl_->b_h_streams;
-                const uint64_t step_h_off = (k == 0u) ? h_last_off : 0ull;
-                // Reuse row 0 of b_logits_f32 when full logits are not requested to keep it hot in L2/SLC
-                const uint64_t logits_off = return_logits ? (uint64_t(k) * uint64_t(vocab) * 4ull) : 0ull;
+            if (C_sync > 0u) {
+                impl_->encode_mtp_forward_batch(
+                    e_raw, sync_step_slots,
+                    (__bridge void*)impl_->b_h_sync, 0,
+                    (__bridge void*)impl_->b_sync_tok_ids, 0,
+                    (__bridge void*)impl_->b_sync_kv_pos, 0,
+                    /*run_head=*/false,
+                    nullptr, 0
+                );
+                Impl::enc_barrier(e_raw);
+            }
 
-                impl_->encode_mtp_forward(
-                    e_raw, sl,
-                    step_h_buf, step_h_off,
-                    (__bridge void*)impl_->b_tok_ids, uint64_t(k) * 4ull,
-                    (__bridge void*)impl_->b_kv_pos, uint64_t(k) * 4ull,
-                    nullptr, 0,
-                    1u, pos + k,
+            for (uint32_t k = 0; k < max_k; ++k) {
+                for (uint32_t i = 0; i < C; ++i) {
+                    const auto& it = items[active_indices[i]];
+                    step_slots[i].slot = &impl_->slots[it.slot_id];
+                    step_slots[i].past_len = it.pos + k;
+                    step_slots[i].active = (k < it.k);
+                }
+
+                void* step_h_buf = (k == 0u) ? (__bridge void*)impl_->b_h_in
+                                             : (__bridge void*)impl_->b_h_streams;
+                const uint64_t tok_in_off = uint64_t(k) * uint64_t(C) * 4ull;
+                const uint64_t tok_out_off = uint64_t(k + 1u) * uint64_t(C) * 4ull;
+                const uint64_t kv_off = uint64_t(k) * uint64_t(C) * 4ull;
+                const uint64_t lp_off = uint64_t(k) * uint64_t(C) * 4ull;
+                const uint64_t logits_off = any_want_logits
+                                                ? (uint64_t(k) * uint64_t(C) * uint64_t(vocab) * 4ull)
+                                                : 0ull;
+
+                impl_->encode_mtp_forward_batch(
+                    e_raw, step_slots,
+                    step_h_buf, 0,
+                    (__bridge void*)impl_->b_tok_ids, tok_in_off,
+                    (__bridge void*)impl_->b_kv_pos, kv_off,
                     /*run_head=*/true,
                     (__bridge void*)impl_->b_logits_f32, logits_off
                 );
+                Impl::enc_barrier(e_raw);
 
-                // Argmax directly into b_tok_ids[k + 1] so step k + 1 reads it with zero CPU sync!
                 impl_->qd->encode_argmax_f32(
                     e_raw,
                     (__bridge void*)impl_->b_logits_f32, logits_off,
-                    (__bridge void*)impl_->b_tok_ids, uint64_t(k + 1u) * 4ull,
-                    (__bridge void*)impl_->b_draft_max_vals, uint64_t(k) * 4ull,
-                    1u, static_cast<uint32_t>(vocab)
+                    (__bridge void*)impl_->b_tok_ids, tok_out_off,
+                    any_need_logprobs ? (__bridge void*)impl_->b_draft_max_vals : nullptr,
+                    any_need_logprobs ? lp_off : 0ull,
+                    C, static_cast<uint32_t>(vocab)
                 );
 
-                // Compute exact log_softmax(logits)[draft_tok[k]] immediately while logits are hot in L2/SLC
-                impl_->md->encode_selected_logprob_f32(
-                    e_raw,
-                    (__bridge void*)impl_->b_logits_f32, logits_off,
-                    (__bridge void*)impl_->b_tok_ids, uint64_t(k + 1u) * 4ull,
-                    (__bridge void*)impl_->b_draft_max_vals, uint64_t(k) * 4ull,
-                    (__bridge void*)impl_->b_draft_logprobs, uint64_t(k) * 4ull,
-                    1u, static_cast<uint32_t>(vocab)
-                );
+                if (any_need_logprobs) {
+                    Impl::enc_barrier(e_raw);
+                    impl_->md->encode_selected_logprob_f32(
+                        e_raw,
+                        (__bridge void*)impl_->b_logits_f32, logits_off,
+                        (__bridge void*)impl_->b_tok_ids, tok_out_off,
+                        (__bridge void*)impl_->b_draft_max_vals, lp_off,
+                        (__bridge void*)impl_->b_draft_logprobs, lp_off,
+                        C, static_cast<uint32_t>(vocab)
+                    );
+                }
+
+                if (k + 1u < max_k) {
+                    Impl::enc_barrier(e_raw);
+                }
             }
 
             [enc endEncoding];
@@ -1083,107 +1864,209 @@ MtpDraftResult Mtp3Drafter::draft_k_gpu(
             if ([cb status] != MTLCommandBufferStatusCompleted) {
                 NSError* err = [cb error];
                 std::string msg = err ? [[err localizedDescription] UTF8String] : "command buffer failed";
-                throw std::runtime_error("Mtp3Drafter draft_k (fused greedy) failed: " + msg);
+                throw std::runtime_error("Mtp3Drafter draft_k_batch (fused greedy) failed: " + msg);
             }
         }
 
-        sl.cur_seq_len = pos + K;
-        res.end_pos = pos + K;
-        res.draft_tokens.resize(K);
-        res.draft_logprobs.resize(K);
         const int32_t* out_ids = static_cast<const int32_t*>([impl_->b_tok_ids contents]);
-        const float* out_lp = static_cast<const float*>([impl_->b_draft_logprobs contents]);
-        for (uint32_t k = 0; k < K; ++k) {
-            res.draft_tokens[k] = out_ids[k + 1u];
-            res.draft_logprobs[k] = out_lp[k];
-        }
-        if (return_logits) {
-            res.draft_logits.resize(size_t(K) * vocab);
-            std::memcpy(res.draft_logits.data(), [impl_->b_logits_f32 contents], size_t(K) * vocab * 4u);
+        const float* out_lp = any_need_logprobs
+                                  ? static_cast<const float*>([impl_->b_draft_logprobs contents])
+                                  : nullptr;
+        const float* logits_base = any_want_logits
+                                       ? static_cast<const float*>([impl_->b_logits_f32 contents])
+                                       : nullptr;
+
+        for (uint32_t i = 0; i < C; ++i) {
+            const size_t idx = active_indices[i];
+            const auto& it = items[idx];
+            auto& sl = impl_->slots[it.slot_id];
+            auto& res = results[idx];
+
+            sl.cur_seq_len = it.pos + it.k;
+            res.end_pos = it.pos + it.k;
+            res.draft_tokens.resize(it.k);
+            res.draft_logprobs.resize(it.k);
+            const bool want_logits = it.return_logits && !it.return_dists;
+            if (want_logits) res.draft_logits.resize(size_t(it.k) * vocab);
+
+            for (uint32_t k = 0; k < it.k; ++k) {
+                res.draft_tokens[k] = out_ids[size_t(k + 1u) * C + i];
+                res.draft_logprobs[k] = any_need_logprobs ? out_lp[size_t(k) * C + i] : 0.0f;
+                if (want_logits && logits_base) {
+                    std::memcpy(res.draft_logits.data() + size_t(k) * vocab,
+                                logits_base + (size_t(k) * C + i) * vocab,
+                                vocab * 4u);
+                }
+            }
         }
     } else {
-        // Stochastic (or penalized greedy) path: sample each draft token from the exact filtered
-        // distribution so verify_speculative() achieves 100% lossless target distribution parity!
-        std::mt19937_64 local_rng(sampling->seed);
-        std::mt19937_64& active_rng = rng ? *rng : local_rng;
-        std::unordered_map<int32_t, int32_t> local_seen;
-        if (seen_counts) local_seen = *seen_counts;
+        // Stochastic / penalized / mixed batched path: ONE M=C command buffer per k-step (K CBs instead of C*K!)
+        impl_->ensure_scratch(C, C, C);
 
-        res.draft_tokens.reserve(K);
-        res.draft_logprobs.reserve(K);
-        if (return_logits) res.draft_logits.resize(size_t(K) * vocab);
+        auto* h_in_dst = static_cast<bf16_t*>([impl_->b_h_in contents]);
+        std::vector<int32_t> cur_toks(C);
+        std::vector<std::mt19937_64> local_rngs(C);
+        std::vector<bool> has_pen(C, false);
+        std::vector<std::unordered_map<int32_t, int32_t>> local_seens(C);
+        std::vector<bool> want_logits(C, false);
 
-        int32_t cur_tok = committed_token;
-        for (uint32_t k = 0; k < K; ++k) {
-            int32_t* tok_ids = static_cast<int32_t*>([impl_->b_tok_ids contents]);
-            tok_ids[0] = cur_tok;
-            int32_t* kvp = static_cast<int32_t*>([impl_->b_kv_pos contents]);
-            kvp[0] = static_cast<int32_t>(pos + k);
-            impl_->record_rope_positions(sl, pos + k, 1u, nullptr);
+        for (uint32_t i = 0; i < C; ++i) {
+            const size_t idx = active_indices[i];
+            const auto& it = items[idx];
+            auto& res = results[idx];
 
-            void* step_h_buf = (k == 0u) ? h_last_buf : (__bridge void*)impl_->b_h_streams;
-            const uint64_t step_h_off = (k == 0u) ? h_last_off : 0ull;
+            if (!it.h_last_buf) {
+                std::memcpy(h_in_dst + size_t(i) * 8192u, it.h_last_4stream, 8192u * sizeof(bf16_t));
+            }
+            cur_toks[i] = it.committed_token;
+            local_rngs[i].seed(it.sampling ? it.sampling->seed : 42ull);
+            has_pen[i] = (it.sampling != nullptr &&
+                          (it.sampling->presence_penalty != 0.0f || it.sampling->repetition_penalty != 1.0f));
+            if (has_pen[i] && it.seen_counts) {
+                local_seens[i] = *it.seen_counts;
+            }
+            want_logits[i] = it.return_logits && !it.return_dists;
+
+            res.draft_tokens.reserve(it.k);
+            res.draft_logprobs.reserve(it.k);
+            if (it.sampling && it.sampling->temperature > 0.0f) {
+                res.draft_dists.reserve(it.k);
+            }
+            if (want_logits[i]) {
+                res.draft_logits.resize(size_t(it.k) * vocab);
+            }
+        }
+
+        std::vector<Impl::BatchSlotStep> step_slots(C);
+
+        for (uint32_t k = 0; k < max_k; ++k) {
+            auto* tok_ids = static_cast<int32_t*>([impl_->b_tok_ids contents]);
+            auto* kvp = static_cast<int32_t*>([impl_->b_kv_pos contents]);
+
+            for (uint32_t i = 0; i < C; ++i) {
+                const auto& it = items[active_indices[i]];
+                auto& sl = impl_->slots[it.slot_id];
+                const bool act = (k < it.k);
+                tok_ids[i] = cur_toks[i];
+                kvp[i] = act ? static_cast<int32_t>(it.pos + k) : 0;
+                step_slots[i].slot = &sl;
+                step_slots[i].past_len = it.pos + k;
+                step_slots[i].active = act;
+                if (act) {
+                    impl_->record_rope_positions(sl, it.pos + k, 1u, nullptr);
+                }
+            }
+
+            void* step_h_buf = (k == 0u) ? (__bridge void*)impl_->b_h_in
+                                         : (__bridge void*)impl_->b_h_streams;
 
             @autoreleasepool {
                 id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)impl_->ctx->mtl_queue_raw();
                 id<MTLCommandBuffer> cb = [queue commandBuffer];
-                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
 
-                impl_->encode_mtp_forward(
-                    (__bridge void*)enc, sl,
-                    step_h_buf, step_h_off,
+                if (k == 0u && any_gpu_h) {
+                    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                    for (uint32_t i = 0; i < C; ++i) {
+                        const auto& it = items[active_indices[i]];
+                        if (it.h_last_buf != nullptr) {
+                            [blit copyFromBuffer:(__bridge id<MTLBuffer>)it.h_last_buf
+                                    sourceOffset:it.h_last_off
+                                        toBuffer:impl_->b_h_in
+                               destinationOffset:NSUInteger(i) * 8192u * sizeof(bf16_t)
+                                            size:8192u * sizeof(bf16_t)];
+                        }
+                    }
+                    [blit endEncoding];
+                }
+
+                id<MTLComputeCommandEncoder> enc =
+                    [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                void* e_raw = (__bridge void*)enc;
+
+                if (k == 0u && C_sync > 0u) {
+                    impl_->encode_mtp_forward_batch(
+                        e_raw, sync_step_slots,
+                        (__bridge void*)impl_->b_h_sync, 0,
+                        (__bridge void*)impl_->b_sync_tok_ids, 0,
+                        (__bridge void*)impl_->b_sync_kv_pos, 0,
+                        /*run_head=*/false,
+                        nullptr, 0
+                    );
+                    Impl::enc_barrier(e_raw);
+                }
+
+                impl_->encode_mtp_forward_batch(
+                    e_raw, step_slots,
+                    step_h_buf, 0,
                     (__bridge void*)impl_->b_tok_ids, 0,
                     (__bridge void*)impl_->b_kv_pos, 0,
-                    nullptr, 0,
-                    1u, pos + k,
                     /*run_head=*/true,
                     (__bridge void*)impl_->b_logits_f32, 0
                 );
-
                 [enc endEncoding];
                 [cb commit];
                 [cb waitUntilCompleted];
                 if ([cb status] != MTLCommandBufferStatusCompleted) {
                     NSError* err = [cb error];
                     std::string msg = err ? [[err localizedDescription] UTF8String] : "command buffer failed";
-                    throw std::runtime_error("Mtp3Drafter draft_k (stochastic) failed: " + msg);
+                    throw std::runtime_error("Mtp3Drafter draft_k_batch (stochastic) failed: " + msg);
                 }
             }
 
-            const float* row = static_cast<const float*>([impl_->b_logits_f32 contents]);
-            if (return_logits) {
-                std::memcpy(res.draft_logits.data() + size_t(k) * vocab, row, vocab * 4u);
-            }
+            const float* logits_base = static_cast<const float*>([impl_->b_logits_f32 contents]);
+            const SamplingParams default_greedy{};
 
-            int32_t sampled = 0;
-            float lp = 0.0f;
-            if (sampling->temperature <= 0.0f) {
-                sampled = detail::greedy_argmax_penalized(row, vocab, *sampling, &local_seen);
-                // Compute exact logprob of selected token
-                float max_v = row[0];
-                for (size_t v = 1; v < vocab; ++v) max_v = std::max(max_v, row[v]);
-                double z = 0.0;
-                for (size_t v = 0; v < vocab; ++v) z += std::exp(double(row[v] - max_v));
-                lp = static_cast<float>(double(row[sampled] - max_v) - std::log(std::max(z, 1e-30)));
-            } else {
-                auto q_dist = detail::build_filtered_distribution(row, vocab, *sampling, &local_seen);
-                sampled = q_dist.sample(active_rng);
-                const double p_s = q_dist.prob_of(sampled);
-                lp = static_cast<float>(std::log(std::max(p_s, 1e-30)));
-            }
+            for (uint32_t i = 0; i < C; ++i) {
+                const size_t idx = active_indices[i];
+                const auto& it = items[idx];
+                if (k >= it.k) continue;
 
-            res.draft_tokens.push_back(sampled);
-            res.draft_logprobs.push_back(lp);
-            ++local_seen[sampled];
-            cur_tok = sampled;
-            sl.cur_seq_len = pos + k + 1u;
+                auto& sl = impl_->slots[it.slot_id];
+                auto& res = results[idx];
+                const float* row = logits_base + size_t(i) * vocab;
+
+                if (want_logits[i]) {
+                    std::memcpy(res.draft_logits.data() + size_t(k) * vocab, row, vocab * 4u);
+                }
+
+                const std::unordered_map<int32_t, int32_t>* active_seen =
+                    has_pen[i] ? &local_seens[i] : nullptr;
+                int32_t sampled = 0;
+                float lp = 0.0f;
+
+                if (!it.sampling || it.sampling->temperature <= 0.0f) {
+                    const SamplingParams& sp = it.sampling ? *it.sampling : default_greedy;
+                    sampled = detail::greedy_argmax_penalized(row, vocab, sp, active_seen);
+                    lp = 0.0f;
+                } else {
+                    std::mt19937_64& active_rng = it.rng ? *it.rng : local_rngs[i];
+                    auto q_dist = detail::build_filtered_distribution(row, vocab, *it.sampling, active_seen);
+                    sampled = q_dist.sample(active_rng);
+                    const double p_s = q_dist.prob_of(sampled);
+                    lp = static_cast<float>(std::log(std::max(p_s, 1e-30)));
+                    res.draft_dists.push_back(std::move(q_dist));
+                }
+
+                res.draft_tokens.push_back(sampled);
+                res.draft_logprobs.push_back(lp);
+                if (has_pen[i]) ++local_seens[i][sampled];
+                cur_toks[i] = sampled;
+                sl.cur_seq_len = it.pos + k + 1u;
+            }
         }
-        res.end_pos = pos + K;
+
+        for (uint32_t i = 0; i < C; ++i) {
+            const size_t idx = active_indices[i];
+            results[idx].end_pos = items[idx].pos + items[idx].k;
+        }
     }
 
-    const auto t1 = std::chrono::steady_clock::now();
-    res.draft_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    return res;
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    for (uint32_t i = 0; i < C; ++i) {
+        results[active_indices[i]].draft_ms = elapsed_ms;
+    }
+    return results;
 }
 
 } // namespace hm
