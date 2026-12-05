@@ -24,12 +24,14 @@ static void print_usage(const char* argv0) {
                  "Usage: %s [options]\n"
                  "Options:\n"
                  "  --model <hmq_dir>       HMQ model directory (default: /Users/kacper/dev/models/Qwen4-35B-A3B-HeavyMetal-6b8b)\n"
+                 "  --metallib <path>       Path to heavymetal.metallib (default: auto-detect)\n"
                  "  --model-id <name>       OpenAI model ID advertised on /v1/models (default: qwen4-35b-a3b)\n"
                  "  --host <addr>           Bind address (default: 127.0.0.1)\n"
                  "  --port <port>           TCP port (default: 8080)\n"
                  "  --max-slots <C>         Max concurrent continuous-batching slots 1..8 (default: 8)\n"
                  "  --max-seq <N>           Max sequence length per slot (default: 32768; up to 1048576)\n"
                  "  --kv-pages <P>          Trellis-KV L1 pool pages (64 tok/page; default: 2048 = 128K tok)\n"
+                 "  --gdn-anchors <N>       Max L1 RAM GDN recurrent state anchors (~61 MiB each; default: 64)\n"
                  "  --mtp3 / --no-mtp3      Enable/disable native Qwen4 MTP3 (K=3) speculative decoding (default: ON)\n"
                  "  --fast-i8               Use ~85 TOPS INT8 dynamic prefill\n"
                  "  --cache-dir <dir>       L2 persistent NVMe prefix cache directory (default: ~/.cache/heavymetal/kv_l2)\n"
@@ -49,12 +51,14 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) ecfg.model_dir = argv[++i];
+        else if (a == "--metallib" && i + 1 < argc) ecfg.metallib_path = argv[++i];
         else if (a == "--model-id" && i + 1 < argc) ecfg.model_id = argv[++i];
         else if (a == "--host" && i + 1 < argc) hcfg.host = argv[++i];
         else if (a == "--port" && i + 1 < argc) hcfg.port = static_cast<uint16_t>(std::atoi(argv[++i]));
         else if (a == "--max-slots" && i + 1 < argc) ecfg.max_slots = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--max-seq" && i + 1 < argc) ecfg.max_seq_len = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--kv-pages" && i + 1 < argc) ecfg.kv_pool_pages = static_cast<uint32_t>(std::atoi(argv[++i]));
+        else if (a == "--gdn-anchors" && i + 1 < argc) ecfg.gdn_snapshot_budget = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--mtp3") ecfg.mtp3_enabled = true;
         else if (a == "--no-mtp3") ecfg.mtp3_enabled = false;
         else if (a == "--fast-i8") ecfg.fast_i8_prefill = true;
@@ -73,7 +77,7 @@ int main(int argc, char** argv) {
     try {
         std::fprintf(stderr, "[HeavyMetal] Initializing engine from %s ...\n", ecfg.model_dir.c_str());
         auto backend = std::make_shared<hm::HeavyMetalHttpBackend>(ecfg);
-        const auto& eng = backend->engine();
+        auto& eng = backend->engine();
         std::fprintf(stderr,
                      "[HeavyMetal] Ready! Model=%s (%s) | GPU=%s | Load=%.2f ms | Slots=%u | MaxSeq=%u | "
                      "TrellisKV=%u pages (%.2f GiB) | MTP3=%s | PrefixCache=%s\n",
@@ -83,7 +87,7 @@ int main(int argc, char** argv) {
                      eng.loader().last_load_ms(),
                      eng.config().max_slots,
                      eng.config().max_seq_len,
-                     eng.config().kv_pool_pages,
+                     eng.trellis_pool() ? eng.trellis_pool()->config().max_pages : eng.config().kv_pool_pages,
                      eng.prefix_cache()
                          ? (double(eng.prefix_cache()->config().max_l1_pages) *
                             double(eng.prefix_cache()->config().kv_page_bytes) / (1024.0 * 1024.0 * 1024.0))

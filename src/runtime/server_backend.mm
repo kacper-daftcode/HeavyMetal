@@ -8,6 +8,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <numeric>
@@ -88,9 +89,13 @@ inline id<MTLComputePipelineState> pso(const MetalContext& ctx, const char* name
     return (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw(name);
 }
 
-// Unified-memory KvPageStorageAdapter storing 11-layer Trellis-KV + 11-layer QSA idx_k_comp per 64-tok page.
+// Unified-memory KvPageStorageAdapter storing 10-layer Trellis-KV + 10-layer QSA idx_k_comp per 64-tok page.
 class BatchTrellisKvStorageAdapter final : public KvPageStorageAdapter {
 public:
+    struct FreeDeleter {
+        void operator()(uint8_t* p) const noexcept { std::free(p); }
+    };
+
     BatchTrellisKvStorageAdapter(TrellisKvPool* pool, uint32_t idx_blocks_per_page = 16, uint32_t idx_dim = 128)
         : pool_(pool),
           num_layers_(pool->config().num_layers),
@@ -99,17 +104,21 @@ public:
           idx_bytes_all_layers_(size_t(num_layers_) * idx_bytes_per_layer_),
           kv_bytes_all_layers_(pool->page_bytes()),
           total_page_bytes_(kv_bytes_all_layers_ + idx_bytes_all_layers_),
-          idx_k_pool_(size_t(max_pages_) * idx_bytes_all_layers_, 0u) {}
+          idx_k_pool_(static_cast<uint8_t*>(std::calloc(std::max<size_t>(size_t(max_pages_) * idx_bytes_all_layers_, 64), 1))) {
+        if (!idx_k_pool_) {
+            throw std::bad_alloc();
+        }
+    }
 
     size_t page_bytes() const noexcept { return total_page_bytes_; }
     size_t idx_bytes_per_layer() const noexcept { return idx_bytes_per_layer_; }
 
     uint8_t* idx_page_layer_ptr(uint32_t page_id, uint32_t layer) noexcept {
-        return idx_k_pool_.data() + size_t(page_id) * idx_bytes_all_layers_ + size_t(layer) * idx_bytes_per_layer_;
+        return idx_k_pool_.get() + size_t(page_id) * idx_bytes_all_layers_ + size_t(layer) * idx_bytes_per_layer_;
     }
 
     const uint8_t* idx_page_layer_ptr(uint32_t page_id, uint32_t layer) const noexcept {
-        return idx_k_pool_.data() + size_t(page_id) * idx_bytes_all_layers_ + size_t(layer) * idx_bytes_per_layer_;
+        return idx_k_pool_.get() + size_t(page_id) * idx_bytes_all_layers_ + size_t(layer) * idx_bytes_per_layer_;
     }
 
     void read_page_bytes(uint32_t page_id, void* dst, size_t byte_len) override {
@@ -123,7 +132,7 @@ public:
             std::memcpy(out + size_t(l) * lbytes, kv_base + pool_->page_byte_offset(l, page_id), lbytes);
         }
         std::memcpy(out + kv_bytes_all_layers_,
-                    idx_k_pool_.data() + size_t(page_id) * idx_bytes_all_layers_,
+                    idx_k_pool_.get() + size_t(page_id) * idx_bytes_all_layers_,
                     idx_bytes_all_layers_);
     }
 
@@ -137,7 +146,7 @@ public:
         for (uint32_t l = 0; l < num_layers_; ++l) {
             std::memcpy(kv_base + pool_->page_byte_offset(l, page_id), in + size_t(l) * lbytes, lbytes);
         }
-        std::memcpy(idx_k_pool_.data() + size_t(page_id) * idx_bytes_all_layers_,
+        std::memcpy(idx_k_pool_.get() + size_t(page_id) * idx_bytes_all_layers_,
                     in + kv_bytes_all_layers_,
                     idx_bytes_all_layers_);
     }
@@ -150,7 +159,7 @@ private:
     size_t idx_bytes_all_layers_ = 0;
     size_t kv_bytes_all_layers_ = 0;
     size_t total_page_bytes_ = 0;
-    std::vector<uint8_t> idx_k_pool_;
+    std::unique_ptr<uint8_t[], FreeDeleter> idx_k_pool_;
 };
 
 struct GdnWeights {
@@ -975,7 +984,7 @@ void HeavyMetalBatchEngine::init(const ServerEngineConfig& cfg) {
         (impl_->cfg.max_seq_len + kTrellisPageSize - 1u) / kTrellisPageSize, 256u);
     const uint32_t pool_pages = std::max(impl_->cfg.kv_pool_pages, min_pages);
     TrellisKvPoolConfig tcfg;
-    tcfg.num_layers = impl_->num_qsa_layers + static_cast<uint32_t>(std::max(mcfg.mtp_num_hidden_layers, 1));
+    tcfg.num_layers = impl_->num_qsa_layers; // 10 trunk QSA layers (Mtp3Drafter owns its own layer-0 KV)
     tcfg.max_pages = pool_pages;
     tcfg.num_kv_heads = static_cast<uint32_t>(mcfg.num_key_value_heads);
     tcfg.page_size = kTrellisPageSize;

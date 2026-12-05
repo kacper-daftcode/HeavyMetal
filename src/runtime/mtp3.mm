@@ -850,13 +850,11 @@ void Mtp3Drafter::reset(uint32_t slot_id) {
     impl_->check_slot(slot_id);
     auto& sl = impl_->slots[slot_id];
     sl.cur_seq_len = 0u;
-    std::memset([sl.k_cache contents], 0, [sl.k_cache length]);
-    std::memset([sl.v_cache contents], 0, [sl.v_cache length]);
-    std::memset([sl.idx_k_comp contents], 0, [sl.idx_k_comp length]);
+    // Only reset the tiny unfinished 4-token indexer tail; k_cache, v_cache, idx_k_comp,
+    // k_idx_raw_hist, and rope_pos_hist are strictly written before read for [0, cur_seq_len),
+    // keeping unused 1M-context virtual pages unfaulted in macOS physical RAM!
     std::memset([sl.idx_tail_k contents], 0, [sl.idx_tail_k length]);
     std::memset([sl.idx_tail_pos contents], 0, [sl.idx_tail_pos length]);
-    std::memset([sl.k_idx_raw_hist contents], 0, [sl.k_idx_raw_hist length]);
-    std::fill(sl.rope_pos_hist.begin(), sl.rope_pos_hist.end(), 0);
 }
 
 void Mtp3Drafter::rollback_to(uint32_t pos, uint32_t slot_id) {
