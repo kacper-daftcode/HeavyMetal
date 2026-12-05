@@ -23,13 +23,22 @@ struct MappedRegion {
     void* addr = nullptr;
     size_t size = 0;
     id<MTLBuffer> mtl_buf = nil;
+    // True once ownership of the mmap range is transferred to mtl_buf's deallocator block,
+    // ensuring ::munmap only runs after Metal finishes all in-flight GPU command buffers.
+    bool mmap_owned_by_mtl = false;
+
+    MappedRegion() = default;
+    MappedRegion(const MappedRegion&) = delete;
+    MappedRegion& operator=(const MappedRegion&) = delete;
 
     void release() {
+        const bool delegated = mmap_owned_by_mtl && (mtl_buf != nil);
         mtl_buf = nil;
-        if (addr && addr != MAP_FAILED) {
+        mmap_owned_by_mtl = false;
+        if (!delegated && addr && addr != MAP_FAILED) {
             ::munmap(addr, size);
-            addr = nullptr;
         }
+        addr = nullptr;
         if (fd >= 0) {
             ::close(fd);
             fd = -1;
@@ -87,12 +96,19 @@ void map_file_nocopy(
     out.addr = addr;
     out.size = file_size;
 
-    // Check against Metal maxBufferLength (on M5 Max 128 GB this is >= 64 GiB)
+    // Check against Metal maxBufferLength (on M5 Max 128 GB this is >= 64 GiB).
+    // Transfer mmap ownership to Metal's deallocator so ::munmap only executes once all
+    // in-flight GPU command buffers referencing mtl_buf have completed.
     if (create_gpu_buffer && file_size <= [device maxBufferLength]) {
         out.mtl_buf = [device newBufferWithBytesNoCopy:addr
                                                 length:file_size
                                                options:MTLResourceStorageModeShared
-                                           deallocator:nil];
+                                           deallocator:^(void* ptr, NSUInteger len) {
+                                               if (ptr && ptr != MAP_FAILED && len > 0) {
+                                                   ::munmap(ptr, static_cast<size_t>(len));
+                                               }
+                                           }];
+        out.mmap_owned_by_mtl = (out.mtl_buf != nil);
     }
     if (!out.mtl_buf && require_gpu_buffer) {
         out.release();

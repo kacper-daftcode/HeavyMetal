@@ -8,6 +8,8 @@
 
 namespace hm {
 
+using WeightView = LoadedTensor;
+
 // Shared-memory GPU scratch arena used across Engine 1/2/3 calls within a single forward pass.
 // All pointers are opaque bridged id<MTLBuffer> handles managed by the runtime.
 struct MoeScratchBuffers {
@@ -71,6 +73,33 @@ public:
         uint32_t nax_thresh = 8
     ) const;
 
+    // Engine 1+2: Concurrent-encoder-friendly fused Shared Expert + Routed MoE
+    // Overlaps shared_gate_up || router, swiglu || sort (|| act quant),
+    // shared_down || moe_gate_up (gemv || nax), and moe_down (gemv || nax) with minimal barriers!
+    void encode_moe_with_shared_concurrent(
+        void* mtl_encoder_raw,
+        void* x_buf, uint64_t x_off,
+        const WeightView& shared_gate_up,
+        const WeightView& shared_down,
+        void* sh_gu_buf, uint64_t sh_gu_off,
+        void* sh_mid_buf, uint64_t sh_mid_off,
+        void* sh_out_buf, uint64_t sh_out_off,
+        const WeightView& w_gate,
+        const WeightView& w_shared_gate,
+        const WeightView& w_experts_gu,
+        const WeightView& w_experts_dn,
+        void* y_buf, uint64_t y_off,
+        const MoeScratchBuffers& moe_sc,
+        const PrefillScratchBuffers* prefill_sc,
+        bool fast_i8_prefill,
+        uint32_t M,
+        uint32_t hidden = 2048,
+        uint32_t inter = 512,
+        uint32_t num_experts = 256,
+        uint32_t top_k = 8,
+        uint32_t nax_thresh = 8
+    ) const;
+
     // Engine 3: Exact BF16 micro-linear projection Y = X @ W^T (GEMV M<=4, NAX M>=5)
     void encode_bf16_linear(
         void* mtl_encoder_raw,
@@ -128,6 +157,35 @@ public:
         uint32_t hc_count = 4
     ) const;
 
+    // Engine 3: Fused 4-stream Hyper-Connection projections (eliminate intermediate DRAM & launches)
+    //   down_act[m, 0..lr-1] = bfloat(silu((h_norm @ W_di^T)[m, c] / hc_count))
+    //   inject_w[m, 0..hc-1] = 2.0 * sigmoid((h_norm @ W_di^T)[m, lr + s] / hc_count)  (if has_inject)
+    void encode_hc_down_inject_fused(
+        void* mtl_encoder_raw,
+        void* h_norm_buf, uint64_t hn_off,
+        const LoadedTensor& mix_down_inject,
+        void* down_act_buf, uint64_t da_off,
+        void* inject_w_buf, uint64_t iw_off,
+        uint32_t M,
+        bool has_inject,
+        uint32_t hidden = 2048,
+        uint32_t hc_count = 4,
+        uint32_t hc_lowrank = 256
+    ) const;
+
+    //   mixed_out[m, d] = bfloat(mean_s(sigmoid((down_act @ W_up^T)[m, s*H + d]) * h_norm[m, s*H + d]))
+    void encode_hc_up_mix_fused(
+        void* mtl_encoder_raw,
+        void* down_act_buf, uint64_t da_off,
+        const LoadedTensor& mix_up,
+        void* h_norm_buf, uint64_t hn_off,
+        void* mixed_out_buf, uint64_t out_off,
+        uint32_t M,
+        uint32_t hidden = 2048,
+        uint32_t hc_count = 4,
+        uint32_t hc_lowrank = 256
+    ) const;
+
     // Engine 3: SwiGLU split activation for Shared Expert ([M, 2*inter] -> [M, inter])
     void encode_swiglu_split(
         void* mtl_encoder_raw,
@@ -137,7 +195,9 @@ public:
         uint32_t inter = 512
     ) const;
 
-    // Engine 3: Full GDN core (conv1d+SiLU -> register-resident delta recurrence -> RMSNormGated)
+    // Engine 3: Full GDN core (conv1d+SiLU -> delta recurrence -> RMSNormGated)
+    // Automatically selects chunked WY-transform NAX prefill for M >= 32 and
+    // register-resident sequential recurrence for M < 32.
     void encode_gdn_core(
         void* mtl_encoder_raw,
         void* qkvz_buf, uint64_t qkvz_off,
@@ -155,8 +215,80 @@ public:
         float eps = 1e-6f
     ) const;
 
+    // Engine 3: Chunked WY-Transform GDN prefill delta recurrence (C=32, zero scratch, Metal 4.1 NAX)
+    // Direct entry point for single-sequence M >= 32 prefill (also used automatically by encode_gdn_core).
+    void encode_gdn_delta_wy_prefill(
+        void* mtl_encoder_raw,
+        void* qkv_conv_buf, uint64_t qkv_conv_off,
+        void* ab_buf, uint64_t ab_off,
+        const LoadedTensor& a_log,
+        const LoadedTensor& dt_bias,
+        void* s_state_buf, uint64_t s_state_off,
+        void* core_out_buf, uint64_t core_out_off,
+        uint32_t M,
+        float eps = 1e-6f,
+        uint32_t num_k_heads = 16u,
+        uint32_t num_v_heads = 32u,
+        uint32_t head_dim = 128u,
+        uint32_t conv_dim = 8192u,
+        uint32_t ab_stride = 64u
+    ) const;
+
 private:
+    struct PsoCache {
+        void* affine8_gemv_m1 = nullptr;
+        void* affine8_gemv_m4 = nullptr;
+        void* affine8_gemv_m8 = nullptr;
+        void* quantize_rows_sym_i8 = nullptr;
+        void* dequant_affine8_to_row_i8 = nullptr;
+        void* nax_i8_dynamic = nullptr;
+        void* dequant_affine8_g64_fast = nullptr;
+        void* nax_bf16_dynamic = nullptr;
+        void* quantize_act_i8_g64 = nullptr;
+
+        void* moe_router_logits = nullptr;
+        void* moe_topk8_dedup_sort = nullptr;
+        void* moe_gu_a6_gemv = nullptr;
+        void* moe_gu_a8_gemv = nullptr;
+        void* moe_gu_a6_nax_preq = nullptr;
+        void* moe_gu_a8_nax_preq = nullptr;
+        void* moe_gu_a6_nax_preq_m16 = nullptr;
+        void* moe_gu_a8_nax_preq_m16 = nullptr;
+        void* moe_dn_a6_gemv = nullptr;
+        void* moe_dn_a8_gemv = nullptr;
+        void* moe_dn_a6_nax = nullptr;
+        void* moe_dn_a8_nax = nullptr;
+        void* moe_dn_a6_nax_m16 = nullptr;
+        void* moe_dn_a8_nax_m16 = nullptr;
+        void* moe_gather_add_shared = nullptr;
+
+        void* bf16_gemv_m1 = nullptr;
+        void* bf16_gemv_m4 = nullptr;
+        void* bf16_nax_m16 = nullptr;
+        void* bf16_nax_m64 = nullptr;
+        void* rmsnorm_bf16 = nullptr;
+        void* hc_post_down_inject = nullptr;
+        void* hc_mix_streams = nullptr;
+        void* hc_inject_residual = nullptr;
+        void* hc_down_inject_fused_m1 = nullptr;
+        void* hc_down_inject_fused_m4 = nullptr;
+        void* hc_down_inject_fused_m8 = nullptr;
+        void* hc_down_inject_fused_nax_m16 = nullptr;
+        void* hc_down_inject_fused_nax_m64 = nullptr;
+        void* hc_up_mix_fused_m1 = nullptr;
+        void* hc_up_mix_fused_m4 = nullptr;
+        void* hc_up_mix_fused_m8 = nullptr;
+        void* hc_up_mix_fused_nax_m16 = nullptr;
+        void* hc_up_mix_fused_nax_m64 = nullptr;
+        void* swiglu_split_bf16 = nullptr;
+        void* gdn_conv1d_silu = nullptr;
+        void* gdn_delta_recurrent = nullptr;
+        void* gdn_delta_wy_prefill = nullptr;
+        void* gdn_rmsnorm_gated = nullptr;
+    };
+
     const MetalContext& ctx_;
+    PsoCache pso_{};
 };
 
 } // namespace hm

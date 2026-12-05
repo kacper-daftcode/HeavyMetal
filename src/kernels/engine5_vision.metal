@@ -104,9 +104,9 @@ inline void vit_layernorm_impl(
         }
 
         float sg_v = simd_sum(var_sum);
-        if (lane == 0u) sg_buf[sgid] = sg_v;
+        if (lane == 0u) sg_buf[4u + sgid] = sg_v;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv_std = rsqrt((sg_buf[0] + sg_buf[1] + sg_buf[2] + sg_buf[3]) / float(D) + a.eps);
+        float inv_std = rsqrt((sg_buf[4] + sg_buf[5] + sg_buf[6] + sg_buf[7]) / float(D) + a.eps);
 
         for (uint c = 0u, i = tid; c < count; ++c, i += 128u) {
             float norm = (regs[c] - mean) * inv_std;
@@ -127,9 +127,9 @@ inline void vit_layernorm_impl(
             var_sum = fma(diff, diff, var_sum);
         }
         float sg_v = simd_sum(var_sum);
-        if (lane == 0u) sg_buf[sgid] = sg_v;
+        if (lane == 0u) sg_buf[4u + sgid] = sg_v;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float inv_std = rsqrt((sg_buf[0] + sg_buf[1] + sg_buf[2] + sg_buf[3]) / float(D) + a.eps);
+        float inv_std = rsqrt((sg_buf[4] + sg_buf[5] + sg_buf[6] + sg_buf[7]) / float(D) + a.eps);
 
         for (uint i = tid; i < D; i += 128u) {
             float norm = (float(x_row[i]) - mean) * inv_std;
@@ -149,7 +149,7 @@ kernel void hm_vit_layernorm_bf16(
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float sg_buf[4];
+    threadgroup float sg_buf[8];
     vit_layernorm_impl<bfloat>(X, W, B, Y, a, sg_buf, tgid, tid, sgid, lane);
 }
 
@@ -165,7 +165,7 @@ kernel void hm_vit_layernorm_f32_to_bf16(
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float sg_buf[4];
+    threadgroup float sg_buf[8];
     vit_layernorm_impl<float>(X, W, B, Y, a, sg_buf, tgid, tid, sgid, lane);
 }
 
@@ -425,6 +425,21 @@ struct VitAttnArgs {
     uint _p2;
 };
 
+// Disjoint-lifetime TG-SRAM union: 16,384 B exact (down from 24,960 B -> 2x occupancy on M5 Max!)
+//   Phase 1 (QK^T + softmax read): S[32 * 128] float          (16,384 B)
+//   Phase 2 (PV + O rescale):      P[32 * 128] bfloat (8,192 B) + row_scale[32] float (128 B)
+//   Phase 3 (final normalize):     row_l[32] float            (128 B)
+struct VitAttnPVSmem {
+    bfloat P[32 * 128];
+    float row_scale[32];
+};
+
+union VitAttnSmem {
+    float S[32 * 128];
+    VitAttnPVSmem pv;
+    float row_l[32];
+};
+
 kernel void hm_vit_full_attn(
     device bfloat* Q [[buffer(0)]],
     device bfloat* K [[buffer(1)]],
@@ -437,6 +452,7 @@ kernel void hm_vit_full_attn(
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
+    (void)tid;
     constexpr int BQ = 32;
     constexpr int BK = 128;
     constexpr int HD = 72;
@@ -461,19 +477,18 @@ kernel void hm_vit_full_attn(
     tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tK(K_seg, dextents<int32_t, 2>(HD, seg_len));
     tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tV(V_seg, dextents<int32_t, 2>(HD, seg_len));
 
-    // 24.4 KiB TG SRAM + zero-spill BQ=32 register-resident O_acc
-    threadgroup float S_smem[BQ * BK];   // 16 KiB
-    threadgroup bfloat P_smem[BQ * BK];  // 8 KiB
-    threadgroup float row_m[BQ];         // 128 B
-    threadgroup float row_l[BQ];         // 128 B
-    threadgroup float row_scale[BQ];     // 128 B
+    // 16.0 KiB aliased TG-SRAM + register-resident row_m/row_l & O_acc
+    threadgroup VitAttnSmem smem;
+    threadgroup float* S_smem = smem.S;
+    threadgroup bfloat* P_smem = smem.pv.P;
 
-    if (tid < uint(BQ)) {
-        row_m[tid] = -INFINITY;
-        row_l[tid] = 0.0f;
-        row_scale[tid] = 0.0f;
+    float row_m_reg[8];
+    float row_l_reg[8];
+    #pragma unroll
+    for (int rr = 0; rr < 8; ++rr) {
+        row_m_reg[rr] = -INFINITY;
+        row_l_reg[rr] = 0.0f;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tS(S_smem, dextents<int32_t, 2>(BK, BQ));
     tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tP(P_smem, dextents<int32_t, 2>(BK, BQ));
@@ -502,8 +517,8 @@ kernel void hm_vit_full_attn(
         op_qk.run(mQ, mK, tS);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 2. Exact FP32 online softmax (log2 domain for single-cycle hardware exp2)
-        //    4 simdgroups, 8 rows / simdgroup, 4 cols / lane
+        // 2a. Exact FP32 online softmax (reads ONLY S_smem into registers, zero writes to smem!)
+        //     4 simdgroups, 8 rows / simdgroup, 4 cols / lane
         const int col0 = k0 + int(lane);
         const int col1 = col0 + 32;
         const int col2 = col0 + 64;
@@ -513,6 +528,8 @@ kernel void hm_vit_full_attn(
         const bool v2 = (col2 < seg_len);
         const bool v3 = (col3 < seg_len);
 
+        bfloat p_reg[8][4];
+        float alpha_reg[8];
         #pragma unroll
         for (int rr = 0; rr < 8; ++rr) {
             const int r = int(sgid) * 8 + rr;
@@ -523,7 +540,7 @@ kernel void hm_vit_full_attn(
             const float s3 = v3 ? (S_smem[base + int(lane) + 96] * scale_log2e) : -INFINITY;
 
             const float m_tile = simd_max(fmax(fmax(s0, s1), fmax(s2, s3)));
-            const float m_old = row_m[r];
+            const float m_old = row_m_reg[rr];
             const float m_new = fmax(m_old, m_tile);
             const float alpha = (m_old == -INFINITY) ? 0.0f : exp2(m_old - m_new);
 
@@ -533,15 +550,28 @@ kernel void hm_vit_full_attn(
             const float p3 = v3 ? exp2(s3 - m_new) : 0.0f;
             const float l_tile = simd_sum((p0 + p1) + (p2 + p3));
 
-            P_smem[base + int(lane)]      = bfloat(p0);
-            P_smem[base + int(lane) + 32] = bfloat(p1);
-            P_smem[base + int(lane) + 64] = bfloat(p2);
-            P_smem[base + int(lane) + 96] = bfloat(p3);
+            p_reg[rr][0] = bfloat(p0);
+            p_reg[rr][1] = bfloat(p1);
+            p_reg[rr][2] = bfloat(p2);
+            p_reg[rr][3] = bfloat(p3);
+            alpha_reg[rr] = alpha;
+            row_m_reg[rr] = m_new;
+            row_l_reg[rr] = fma(row_l_reg[rr], alpha, l_tile);
+        }
+        // All simdgroups have finished reading S_smem; safe to overwrite aliased P_smem + row_scale
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        // 2b. Materialize P_smem [0..8191 B] and row_scale [8192..8319 B]
+        #pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+            const int r = int(sgid) * 8 + rr;
+            const int base = r * BK;
+            P_smem[base + int(lane)]      = p_reg[rr][0];
+            P_smem[base + int(lane) + 32] = p_reg[rr][1];
+            P_smem[base + int(lane) + 64] = p_reg[rr][2];
+            P_smem[base + int(lane) + 96] = p_reg[rr][3];
             if (lane == 0u) {
-                row_scale[r] = alpha;
-                row_m[r] = m_new;
-                row_l[r] = fma(row_l[r], alpha, l_tile);
+                smem.pv.row_scale[r] = alpha_reg[rr];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -552,7 +582,7 @@ kernel void hm_vit_full_attn(
             for (uint16_t i = 0; i < O_acc.get_capacity(); ++i) {
                 if (O_acc.is_valid_element(i)) {
                     auto idx = O_acc.get_multidimensional_index(i);
-                    O_acc[i] *= row_scale[uint(idx[1])];
+                    O_acc[i] *= smem.pv.row_scale[uint(idx[1])];
                 }
             }
         }
@@ -562,7 +592,15 @@ kernel void hm_vit_full_attn(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // 4. Normalize by row_l and write directly transposed to Out[seg_start + q, head * 72 + d]
+    // 4. Publish final row_l into aliased TG-SRAM, normalize and write Out[seg_start + q, head * 72 + d]
+    if (lane == 0u) {
+        #pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+            smem.row_l[int(sgid) * 8 + rr] = row_l_reg[rr];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     const size_t hidden = size_t(a.num_heads) * size_t(HD);
     #pragma unroll
     for (uint16_t i = 0; i < O_acc.get_capacity(); ++i) {
@@ -572,7 +610,7 @@ kernel void hm_vit_full_attn(
             const int q_local = int(idx[1]);
             const int q_seg = q0 + q_local;
             if (q_seg < seg_len && d < HD) {
-                const float inv_l = 1.0f / row_l[q_local];
+                const float inv_l = 1.0f / smem.row_l[q_local];
                 const size_t out_idx = size_t(seg_start + uint(q_seg)) * hidden + size_t(head) * size_t(HD) + size_t(d);
                 Out[out_idx] = bfloat(O_acc[i] * inv_l);
             }

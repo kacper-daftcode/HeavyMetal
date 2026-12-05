@@ -71,7 +71,9 @@ kernel void hm_embed_tokens_to_hc4(
     const bool valid = (raw_id >= 0 && uint(raw_id) < a.vocab_size);
     const ulong tok = valid ? ulong(raw_id) : 0ul;
 
-    if ((a.hidden & 7u) == 0u) {
+    if ((a.hidden & 7u) == 0u &&
+        (uintptr_t(embed_table) & 15ul) == 0ul &&
+        (uintptr_t(h_streams) & 15ul) == 0ul) {
         const uint vec = gid.x;
         const uint n_vec = a.hidden >> 3u;
         if (vec >= n_vec) return;
@@ -112,7 +114,9 @@ kernel void hm_embed_tokens_bf16(
     const bool valid = (raw_id >= 0 && uint(raw_id) < a.vocab_size);
     const ulong tok = valid ? ulong(raw_id) : 0ul;
 
-    if ((a.hidden & 7u) == 0u) {
+    if ((a.hidden & 7u) == 0u &&
+        (uintptr_t(embed_table) & 15ul) == 0ul &&
+        (uintptr_t(out_embed) & 15ul) == 0ul) {
         const uint vec = gid.x;
         const uint n_vec = a.hidden >> 3u;
         if (vec >= n_vec) return;
@@ -172,15 +176,17 @@ kernel void hm_ple_ngram_gather(
 
         // _shift_right_ignore_eos: shift 0 is token_history[p]; for shift k >= 1,
         // if any prior token in [p-k .. p-1] equals eos_token_id, shifted[k] = eos_token_id.
-        long mixed = long(token_history[p]) * layer_multipliers[0];
+        // Multiply and XOR in unsigned 64-bit to avoid signed overflow UB before signed remainder.
+        ulong mixed_u = ulong(long(token_history[p])) * ulong(layer_multipliers[0]);
         bool hit_eos = false;
         for (uint pos = 1u; pos < ngram; ++pos) {
             const int prev_tok = token_history[p - pos];
             if (prev_tok == a.eos_token_id) hit_eos = true;
-            const long shifted = long(hit_eos ? a.eos_token_id : prev_tok);
-            mixed ^= (shifted * layer_multipliers[pos]);
+            const ulong shifted_u = ulong(long(hit_eos ? a.eos_token_id : prev_tok));
+            mixed_u ^= (shifted_u * ulong(layer_multipliers[pos]));
         }
 
+        const long mixed = as_type<long>(mixed_u);
         const long vs = ngram_heads_vocab_sizes[tid];
         long rem = mixed % vs;
         if (rem < 0l) rem += vs; // exact torch.remainder semantics
@@ -930,6 +936,9 @@ kernel void hm_qsa_indexer_score_topk_fused(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const uint cnt = atomic_load_explicit(&tg_cand_cnt, memory_order_relaxed);
+        // Ensure all threads observe the identical `cnt` before any thread enters
+        // either the merge branch or the next iteration's atomic_fetch_add.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (cnt > 256u) {
             hm_bitonic_merge_top512(tg_sc, tg_id, cnt, tid);
             if (tid == 0u) atomic_store_explicit(&tg_cand_cnt, 0u, memory_order_relaxed);
@@ -1082,6 +1091,9 @@ kernel void hm_qsa_indexer_topk512(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         const uint cnt = atomic_load_explicit(&tg_cand_cnt, memory_order_relaxed);
+        // Ensure all threads observe the identical `cnt` before any thread enters
+        // either the merge branch or the next iteration's atomic_fetch_add.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (cnt > 256u) {
             hm_bitonic_merge_top512(tg_sc, tg_id, cnt, tid);
             if (tid == 0u) atomic_store_explicit(&tg_cand_cnt, 0u, memory_order_relaxed);
@@ -1459,23 +1471,33 @@ kernel void hm_argmax_f32(
     float best_v = -INFINITY;
     uint  best_i = 0xFFFFFFFFu;
 
-    const uint vec_end = a.vocab_size >> 2u;
-    const device float4* row4 = (const device float4*)row;
-    for (uint vi = tid; vi < vec_end; vi += 512u) {
-        const float4 v4 = row4[vi];
-        const uint base = vi << 2u;
-        if (v4.x > best_v || (v4.x == best_v && base < best_i)) { best_v = v4.x; best_i = base; }
-        if (v4.y > best_v || (v4.y == best_v && (base + 1u) < best_i)) { best_v = v4.y; best_i = base + 1u; }
-        if (v4.z > best_v || (v4.z == best_v && (base + 2u) < best_i)) { best_v = v4.z; best_i = base + 2u; }
-        if (v4.w > best_v || (v4.w == best_v && (base + 3u) < best_i)) { best_v = v4.w; best_i = base + 3u; }
-    }
-    // Tail elements (if vocab_size not divisible by 4)
-    const uint tail_start = vec_end << 2u;
-    for (uint i = tail_start + tid; i < a.vocab_size; i += 512u) {
-        const float v = row[i];
-        if (v > best_v || (v == best_v && i < best_i)) {
-            best_v = v;
-            best_i = i;
+    if ((uintptr_t(row) & 15ul) == 0ul) {
+        const uint vec_end = a.vocab_size >> 2u;
+        const device float4* row4 = (const device float4*)row;
+        for (uint vi = tid; vi < vec_end; vi += 512u) {
+            const float4 v4 = row4[vi];
+            const uint base = vi << 2u;
+            if (v4.x > best_v || (v4.x == best_v && base < best_i)) { best_v = v4.x; best_i = base; }
+            if (v4.y > best_v || (v4.y == best_v && (base + 1u) < best_i)) { best_v = v4.y; best_i = base + 1u; }
+            if (v4.z > best_v || (v4.z == best_v && (base + 2u) < best_i)) { best_v = v4.z; best_i = base + 2u; }
+            if (v4.w > best_v || (v4.w == best_v && (base + 3u) < best_i)) { best_v = v4.w; best_i = base + 3u; }
+        }
+        // Tail elements (if vocab_size not divisible by 4)
+        const uint tail_start = vec_end << 2u;
+        for (uint i = tail_start + tid; i < a.vocab_size; i += 512u) {
+            const float v = row[i];
+            if (v > best_v || (v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+    } else {
+        for (uint i = tid; i < a.vocab_size; i += 512u) {
+            const float v = row[i];
+            if (v > best_v || (v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
         }
     }
 

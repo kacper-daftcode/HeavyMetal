@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -17,6 +18,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -70,13 +72,6 @@ struct VitAttnArgs {
     uint32_t _p2;
 };
 
-struct VitMergeArgs {
-    uint32_t num_merged;
-    uint32_t D;
-    uint32_t merge_unit;
-    uint32_t _pad;
-};
-
 struct UInt4 {
     uint32_t x, y, z, w;
 };
@@ -122,7 +117,13 @@ std::string hash_image_bytes_key(
     hash_preprocess_config(ctx, cfg);
     static constexpr char kKind[] = "bytes";
     CC_SHA256_Update(&ctx, kKind, sizeof(kKind));
-    CC_SHA256_Update(&ctx, bytes, static_cast<CC_LONG>(size));
+    // Hash in chunks <= 1 GiB to avoid 32-bit CC_LONG truncation on large buffers
+    size_t off = 0;
+    while (off < size) {
+        const size_t chunk = std::min<size_t>(size - off, 1ull << 30);
+        CC_SHA256_Update(&ctx, bytes + off, static_cast<CC_LONG>(chunk));
+        off += chunk;
+    }
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256_Final(digest, &ctx);
     return digest_to_hex(digest);
@@ -332,18 +333,17 @@ DecodedImage decode_image_bytes(const uint8_t* data, size_t size) {
             CGContextTranslateCTM(cg_ctx, 0, fh);
             CGContextScaleCTM(cg_ctx, 1, -1);
             break;
-        case 5: // Transpose
+        case 5: // Transpose: (x, y) -> (fw - y, fh - x)
             CGContextTranslateCTM(cg_ctx, fw, fh);
-            CGContextRotateCTM(cg_ctx, -M_PI_2);
+            CGContextRotateCTM(cg_ctx, M_PI_2);
             CGContextScaleCTM(cg_ctx, -1, 1);
             break;
         case 6: // Rotate 90 CW
             CGContextTranslateCTM(cg_ctx, 0, fh);
             CGContextRotateCTM(cg_ctx, -M_PI_2);
             break;
-        case 7: // Transverse
-            CGContextTranslateCTM(cg_ctx, 0, 0);
-            CGContextRotateCTM(cg_ctx, M_PI_2);
+        case 7: // Transverse: (x, y) -> (y, x)
+            CGContextRotateCTM(cg_ctx, -M_PI_2);
             CGContextScaleCTM(cg_ctx, -1, 1);
             break;
         case 8: // Rotate 90 CCW
@@ -867,8 +867,13 @@ struct ImageEmbeddingCache::Impl {
 
     void save_l2(const std::string& key, const VisionEncodingResult& val) const {
         if (cfg.disk_cache_dir.empty()) return;
+        static std::atomic<uint64_t> tmp_seq{0};
+        const uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
+        const size_t tid_hash = std::hash<std::thread::id>{}(std::this_thread::get_id());
         const auto p = disk_path(key);
-        const auto tmp = cfg.disk_cache_dir / (key + "." + std::to_string(::getpid()) + ".tmp");
+        const auto tmp = cfg.disk_cache_dir /
+            (key + "." + std::to_string(::getpid()) + "." + std::to_string(tid_hash) + "." +
+             std::to_string(seq) + ".tmp");
         std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
         if (!ofs) return;
         DiskCacheHeader hdr{};
@@ -1002,28 +1007,26 @@ struct VisionEncoder::Impl {
     id<MTLComputePipelineState> pso_pos_embed_f32 = nil;
     id<MTLComputePipelineState> pso_qkv_rope = nil;
     id<MTLComputePipelineState> pso_full_attn = nil;
-    id<MTLComputePipelineState> pso_spatial_merge = nil;
 
     // Reusable GPU scratch arena (grown lazily, serialized via gpu_mtx)
     std::mutex gpu_mtx;
     size_t cap_S = 0;
     size_t cap_segments = 0;
-    id<MTLBuffer> buf_patches = nil;     // [S, 1536] bf16
-    id<MTLBuffer> buf_h0 = nil;          // [S, 1152] float32 (FP32 residual stream!)
-    id<MTLBuffer> buf_h1 = nil;          // [S, 1152] float32 (FP32 residual stream!)
-    id<MTLBuffer> buf_norm = nil;        // [S, 1152] bf16 (also reused as attn_out)
-    id<MTLBuffer> buf_wide = nil;        // [S, max(3456, 4304)] bf16 (qkv & mlp_mid)
-    id<MTLBuffer> buf_q = nil;           // [16, S, 72] bf16
-    id<MTLBuffer> buf_k = nil;           // [16, S, 72] bf16
-    id<MTLBuffer> buf_v = nil;           // [16, S, 72] bf16
-    id<MTLBuffer> buf_merged = nil;      // [S/4, 4608] bf16
-    id<MTLBuffer> buf_merger_mid = nil;  // [S/4, 4608] bf16
-    id<MTLBuffer> buf_out = nil;         // [S/4, 2048] bf16
-    id<MTLBuffer> buf_interp_idx = nil;  // [S] uint4
-    id<MTLBuffer> buf_interp_w = nil;    // [S] float4
-    id<MTLBuffer> buf_cos = nil;         // [S, 72] float
-    id<MTLBuffer> buf_sin = nil;         // [S, 72] float
-    id<MTLBuffer> buf_cu_seqlens = nil;  // [num_segments + 1] uint32
+    id<MTLBuffer> buf_patches = nil;     // [S, 1536] bf16 (Shared: CPU upload)
+    id<MTLBuffer> buf_h0 = nil;          // [S, 1152] float32 (Private: GPU-only FP32 residual stream)
+    id<MTLBuffer> buf_h1 = nil;          // [S, 1152] float32 (Private: GPU-only FP32 residual stream)
+    id<MTLBuffer> buf_norm = nil;        // [S, 1152] bf16 (Private: GPU-only norm / attn_out / merger input)
+    id<MTLBuffer> buf_wide = nil;        // [S, max(3456, 4304)] bf16 (Private: GPU-only qkv & mlp_mid)
+    id<MTLBuffer> buf_q = nil;           // [16, S, 72] bf16 (Private: GPU-only)
+    id<MTLBuffer> buf_k = nil;           // [16, S, 72] bf16 (Private: GPU-only)
+    id<MTLBuffer> buf_v = nil;           // [16, S, 72] bf16 (Private: GPU-only)
+    id<MTLBuffer> buf_merger_mid = nil;  // [S/4, 4608] bf16 (Private: GPU-only)
+    id<MTLBuffer> buf_out = nil;         // [S/4, 2048] bf16 (Shared: CPU readback)
+    id<MTLBuffer> buf_interp_idx = nil;  // [S] uint4 (Shared: CPU upload)
+    id<MTLBuffer> buf_interp_w = nil;    // [S] float4 (Shared: CPU upload)
+    id<MTLBuffer> buf_cos = nil;         // [S, 72] float (Shared: CPU upload)
+    id<MTLBuffer> buf_sin = nil;         // [S, 72] float (Shared: CPU upload)
+    id<MTLBuffer> buf_cu_seqlens = nil;  // [num_segments + 1] uint32 (Shared: CPU upload)
 
     Impl(const MetalContext& c, const HmqModelLoader& loader, VisionEncoderConfig config)
         : ctx(c), cfg(std::move(config)), cache(cfg.cache) {
@@ -1096,7 +1099,6 @@ struct VisionEncoder::Impl {
         pso_pos_embed_f32 = get_pso(ctx, "hm_vit_add_pos_embed_f32");
         pso_qkv_rope = get_pso(ctx, "hm_vit_qkv_rope");
         pso_full_attn = get_pso(ctx, "hm_vit_full_attn");
-        pso_spatial_merge = get_pso(ctx, "hm_vit_spatial_merge");
     }
 
     void ensure_scratch(size_t S, size_t num_segments) {
@@ -1106,27 +1108,32 @@ struct VisionEncoder::Impl {
             const size_t new_M = (new_S + merge_unit - 1) / merge_unit;
             const size_t wide_dim = static_cast<size_t>(std::max(3 * hidden_size, intermediate_size));
             const size_t merged_dim = static_cast<size_t>(hidden_size) * merge_unit;
-            auto alloc = [&](size_t bytes) -> id<MTLBuffer> {
+            auto alloc_buf = [&](size_t bytes, MTLResourceOptions opts) -> id<MTLBuffer> {
                 id<MTLBuffer> b = [device newBufferWithLength:std::max<size_t>(bytes, 64)
-                                                      options:MTLResourceStorageModeShared];
+                                                      options:opts];
                 if (!b) throw std::runtime_error("VisionEncoder: MTLBuffer allocation failed");
                 return b;
             };
-            buf_patches = alloc(new_S * static_cast<size_t>(patch_dim) * sizeof(bf16_t));
-            buf_h0 = alloc(new_S * static_cast<size_t>(hidden_size) * sizeof(float));
-            buf_h1 = alloc(new_S * static_cast<size_t>(hidden_size) * sizeof(float));
-            buf_norm = alloc(new_S * static_cast<size_t>(hidden_size) * sizeof(bf16_t));
-            buf_wide = alloc(new_S * wide_dim * sizeof(bf16_t));
-            buf_q = alloc(new_S * static_cast<size_t>(hidden_size) * sizeof(bf16_t));
-            buf_k = alloc(new_S * static_cast<size_t>(hidden_size) * sizeof(bf16_t));
-            buf_v = alloc(new_S * static_cast<size_t>(hidden_size) * sizeof(bf16_t));
-            buf_merged = alloc(new_M * merged_dim * sizeof(bf16_t));
-            buf_merger_mid = alloc(new_M * merged_dim * sizeof(bf16_t));
-            buf_out = alloc(new_M * static_cast<size_t>(out_hidden_size) * sizeof(bf16_t));
-            buf_interp_idx = alloc(new_S * sizeof(UInt4));
-            buf_interp_w = alloc(new_S * sizeof(Float4));
-            buf_cos = alloc(new_S * static_cast<size_t>(head_dim) * sizeof(float));
-            buf_sin = alloc(new_S * static_cast<size_t>(head_dim) * sizeof(float));
+            auto alloc_shared = [&](size_t bytes) -> id<MTLBuffer> {
+                return alloc_buf(bytes, MTLResourceStorageModeShared);
+            };
+            auto alloc_private = [&](size_t bytes) -> id<MTLBuffer> {
+                return alloc_buf(bytes, MTLResourceStorageModePrivate);
+            };
+            buf_patches = alloc_shared(new_S * static_cast<size_t>(patch_dim) * sizeof(bf16_t));
+            buf_h0 = alloc_private(new_S * static_cast<size_t>(hidden_size) * sizeof(float));
+            buf_h1 = alloc_private(new_S * static_cast<size_t>(hidden_size) * sizeof(float));
+            buf_norm = alloc_private(new_S * static_cast<size_t>(hidden_size) * sizeof(bf16_t));
+            buf_wide = alloc_private(new_S * wide_dim * sizeof(bf16_t));
+            buf_q = alloc_private(new_S * static_cast<size_t>(hidden_size) * sizeof(bf16_t));
+            buf_k = alloc_private(new_S * static_cast<size_t>(hidden_size) * sizeof(bf16_t));
+            buf_v = alloc_private(new_S * static_cast<size_t>(hidden_size) * sizeof(bf16_t));
+            buf_merger_mid = alloc_private(new_M * merged_dim * sizeof(bf16_t));
+            buf_out = alloc_shared(new_M * static_cast<size_t>(out_hidden_size) * sizeof(bf16_t));
+            buf_interp_idx = alloc_shared(new_S * sizeof(UInt4));
+            buf_interp_w = alloc_shared(new_S * sizeof(Float4));
+            buf_cos = alloc_shared(new_S * static_cast<size_t>(head_dim) * sizeof(float));
+            buf_sin = alloc_shared(new_S * static_cast<size_t>(head_dim) * sizeof(float));
             cap_S = new_S;
         }
         if (num_segments + 1 > cap_segments) {
@@ -1400,22 +1407,13 @@ struct VisionEncoder::Impl {
                 std::swap(cur_h, alt_h);
             }
 
-            // (d) PatchMerger: LayerNorm (pre-merge, use_postshuffle_norm=False) -> SpatialMerge -> FC1 (GELU exact) -> FC2
+            // (d) PatchMerger: LayerNorm (pre-merge, use_postshuffle_norm=False) -> FC1 (GELU exact) -> FC2
+            //     Patches are already laid out in 2x2 merge-block order, so buf_norm [S, D] is
+            //     already byte-for-byte contiguous [S/4, 4*D] — pass directly to merger.fc1!
             encode_layernorm_f32(enc, cur_h, merger_norm_w, merger_norm_b, buf_norm, S, D);
 
-            {
-                VitMergeArgs ma{M_merged, D, static_cast<uint32_t>(merge_unit), 0u};
-                [enc setComputePipelineState:pso_spatial_merge];
-                [enc setBuffer:buf_norm offset:0 atIndex:0];
-                [enc setBuffer:buf_merged offset:0 atIndex:1];
-                [enc setBytes:&ma length:sizeof(ma) atIndex:2];
-                const uint32_t gx = ((merged_D & 7u) == 0u) ? (merged_D >> 3u) : merged_D;
-                [enc dispatchThreads:MTLSizeMake(gx, M_merged, 1)
-                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            }
-
             // Merger FC1: [S/4, 4608] @ [4608, 4608]^T + bias + exact GELU (act=2) -> buf_merger_mid
-            encode_linear(enc, buf_merged, merger_fc1_w, merger_fc1_b, nil, buf_merger_mid,
+            encode_linear(enc, buf_norm, merger_fc1_w, merger_fc1_b, nil, buf_merger_mid,
                           M_merged, merged_D, merged_D, 2u);
 
             // Merger FC2: [S/4, 4608] @ [2048, 4608]^T + bias -> buf_out [S/4, 2048]

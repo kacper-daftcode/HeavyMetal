@@ -703,13 +703,16 @@ kernel void hm_trellis_kv_dedup_small(
         uint slot = hm_tkv_hash32(blk) & 4095u;
         for (uint probe = 0u; probe < 4096u; ++probe) {
             uint cur = atomic_load_explicit(&ht[slot], memory_order_relaxed);
-            if (cur == 0xFFFFFFFFu) {
+            bool inserted = false;
+            while (cur == 0xFFFFFFFFu) {
                 if (atomic_compare_exchange_weak_explicit(
                         &ht[slot], &cur, key_hi | bit,
                         memory_order_relaxed, memory_order_relaxed)) {
+                    inserted = true;
                     break;
                 }
             }
+            if (inserted) break;
             if ((cur & 0xFFFFFF00u) == key_hi) {
                 atomic_fetch_or_explicit(&ht[slot], bit, memory_order_relaxed);
                 break;
@@ -744,7 +747,7 @@ kernel void hm_trellis_kv_dedup_small(
     for (uint i = 0u; i < local_cnt; ++i) {
         uint v = local_vals[i];
         unique_blocks[out_pos + i] = v >> 8u;
-        unique_masks[out_pos + i] = v & 0xFu;
+        unique_masks[out_pos + i] = v & 0xFFu;
     }
 
     if (tid == 0u) {
@@ -794,7 +797,7 @@ kernel void hm_trellis_kv_dedup_dev_insert(
 
     for (uint probe = 0u; probe < a.ht_capacity; ++probe) {
         uint cur = atomic_load_explicit(&ht_keys[slot], memory_order_relaxed);
-        if (cur == 0xFFFFFFFFu) {
+        while (cur == 0xFFFFFFFFu) {
             if (atomic_compare_exchange_weak_explicit(
                     &ht_keys[slot], &cur, blk,
                     memory_order_relaxed, memory_order_relaxed)) {

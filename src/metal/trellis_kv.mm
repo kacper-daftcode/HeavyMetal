@@ -394,6 +394,9 @@ struct TrellisKvPool::Impl {
 
             partial_o_buf = [dev newBufferWithLength:slots * kTrellisHeadDim * sizeof(uint16_t)
                                              options:MTLResourceStorageModePrivate];
+            if (!partial_o_buf) {
+                throw std::runtime_error("Failed to allocate Trellis-KV FP16 Split-K partial_o scratch MTLBuffer");
+            }
             partial_ml_buf = [dev newBufferWithLength:slots * 2u * sizeof(float)
                                               options:MTLResourceStorageModePrivate];
             ht_keys_buf = [dev newBufferWithLength:kDevHtCapacity * sizeof(uint32_t)
@@ -584,6 +587,10 @@ void TrellisKvPool::encode_attention(
     id<MTLBuffer> bOut = (__bridge id<MTLBuffer>)out_buf;
 
     for (uint32_t m_off = 0u; m_off < p.M; m_off += max_chunk) {
+        if (m_off > 0u) {
+            // Concurrent-safe barrier: consecutive chunks reuse unique_* and partial_* scratch buffers.
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
         const uint32_t chunk_M = std::min(max_chunk, p.M - m_off);
 
         // Choose M_TILE (1, 2, or 4) and 3-Path Block Deduplication:
@@ -623,6 +630,8 @@ void TrellisKvPool::encode_attention(
             [enc setBytes:&da length:sizeof(da) atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(num_tiles, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            // Concurrent-safe barrier: attn reads unique_blocks/masks/count written by dedup_small.
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         } else {
             // Path 3: 32768-slot device lock-free hash dedup (global cross-tile dedup)
             mode = 3u;
@@ -636,6 +645,7 @@ void TrellisKvPool::encode_attention(
             [enc setBytes:&da length:sizeof(da) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(kDevHtCapacity / 256u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             const uint32_t total_refs = chunk_M * p.num_topk_blocks;
             [enc setComputePipelineState:impl_->pso_dedup_dev_insert];
@@ -645,6 +655,7 @@ void TrellisKvPool::encode_attention(
             [enc setBytes:&da length:sizeof(da) atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake((total_refs + 255u) / 256u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             [enc setComputePipelineState:impl_->pso_dedup_dev_compact];
             [enc setBuffer:impl_->ht_keys_buf offset:0 atIndex:0];
@@ -655,6 +666,7 @@ void TrellisKvPool::encode_attention(
             [enc setBytes:&da length:sizeof(da) atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(kDevHtCapacity / 256u, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
 
         const uint32_t base_tgs = num_tiles * h_kv;
@@ -721,6 +733,9 @@ void TrellisKvPool::encode_attention(
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         if (num_splits > 1u) {
+            // Concurrent-safe barrier: reduce reads partial_o_buf & partial_ml_buf written by attn.
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
             [enc setComputePipelineState:impl_->pso_reduce];
             [enc setBuffer:impl_->partial_o_buf offset:0 atIndex:0];
             [enc setBuffer:impl_->partial_ml_buf offset:0 atIndex:1];

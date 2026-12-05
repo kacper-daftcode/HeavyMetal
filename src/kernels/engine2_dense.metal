@@ -52,12 +52,13 @@ kernel void hm_quantize_act_i8_g64(
     const size_t idx = size_t(m) * size_t(a.K) + size_t(g) * 64u + tid;
     const float v = float(X[idx]);
 
-    threadgroup float sg_val[2];
+    threadgroup float sg_max_val[2];
+    threadgroup float sg_sum_val[2];
     float sg_max = simd_max(fabs(v));
-    if (lane == 0u) sg_val[sgid] = sg_max;
+    if (lane == 0u) sg_max_val[sgid] = sg_max;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const float amax = fmax(sg_val[0], sg_val[1]);
+    const float amax = fmax(sg_max_val[0], sg_max_val[1]);
     const float sa = amax * (1.0f / 127.0f);
     const float inv_sa = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
 
@@ -65,22 +66,71 @@ kernel void hm_quantize_act_i8_g64(
     X_i8[idx] = int8_t(q);
 
     float sg_sum = simd_sum(float(q));
-    if (lane == 0u) sg_val[sgid] = sg_sum;
+    if (lane == 0u) sg_sum_val[sgid] = sg_sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid == 0u) {
         const size_t g_idx = size_t(m) * size_t(n_grp) + g;
         S_a[g_idx] = sa;
-        Sum_a[g_idx] = sg_val[0] + sg_val[1];
+        Sum_a[g_idx] = sg_sum_val[0] + sg_sum_val[1];
     }
 }
 
 // ----------------------------------------------------------------------------
-// 1. Coalesced uint4 Register GEMV for M in {1, 2, 3, 4}
-//    4 simdgroups / TG (128 threads), 1 simdgroup per output row -> 4 rows / TG.
+// 1. Coalesced uint4 Register GEMV for M in {1..8}
+//    4 simdgroups / TG (128 threads):
+//      - M=1    : NR=1 row  per simdgroup (4 rows / TG) -> max occupancy (X[0] is L1-resident!)
+//      - M=2..4 : NR=2 rows per simdgroup (8 rows / TG) -> 2x DRAM/L2 MLP & 2x less X L1/L2 traffic
+//      - M=5..8 : NR=1 row  per simdgroup (4 rows / TG) -> avoids acc[8][2] register spill!
 //    32 lanes * 16 weights/lane = 512 weights (8 groups) per outer iteration.
+//    All M in {1, 4, 8} share identical per-weight FMA dequant & s0/s1 dot order (0-ULP bit-exact!).
 // ----------------------------------------------------------------------------
-template <uint M_MAX, bool CHECK_M>
+inline void affine8_unpack_16(
+    const uint4 raw,
+    const float sc,
+    const float bi,
+    thread float wv[16]
+) {
+    const uchar4 u0 = as_type<uchar4>(raw.x);
+    const uchar4 u1 = as_type<uchar4>(raw.y);
+    const uchar4 u2 = as_type<uchar4>(raw.z);
+    const uchar4 u3 = as_type<uchar4>(raw.w);
+    wv[0]  = fma(float(u0.x), sc, bi); wv[1]  = fma(float(u0.y), sc, bi);
+    wv[2]  = fma(float(u0.z), sc, bi); wv[3]  = fma(float(u0.w), sc, bi);
+    wv[4]  = fma(float(u1.x), sc, bi); wv[5]  = fma(float(u1.y), sc, bi);
+    wv[6]  = fma(float(u1.z), sc, bi); wv[7]  = fma(float(u1.w), sc, bi);
+    wv[8]  = fma(float(u2.x), sc, bi); wv[9]  = fma(float(u2.y), sc, bi);
+    wv[10] = fma(float(u2.z), sc, bi); wv[11] = fma(float(u2.w), sc, bi);
+    wv[12] = fma(float(u3.x), sc, bi); wv[13] = fma(float(u3.y), sc, bi);
+    wv[14] = fma(float(u3.z), sc, bi); wv[15] = fma(float(u3.w), sc, bi);
+}
+
+inline float affine8_dot_bf16_16(
+    const uint4 x_lo,
+    const uint4 x_hi,
+    thread const float wv[16]
+) {
+    const bfloat2 b0 = as_type<bfloat2>(x_lo.x);
+    const bfloat2 b1 = as_type<bfloat2>(x_lo.y);
+    const bfloat2 b2 = as_type<bfloat2>(x_lo.z);
+    const bfloat2 b3 = as_type<bfloat2>(x_lo.w);
+    const bfloat2 b4 = as_type<bfloat2>(x_hi.x);
+    const bfloat2 b5 = as_type<bfloat2>(x_hi.y);
+    const bfloat2 b6 = as_type<bfloat2>(x_hi.z);
+    const bfloat2 b7 = as_type<bfloat2>(x_hi.w);
+
+    float s0 = fma(float(b0.x), wv[0],  fma(float(b0.y), wv[1],  0.0f));
+    float s1 = fma(float(b1.x), wv[2],  fma(float(b1.y), wv[3],  0.0f));
+    s0 = fma(float(b2.x), wv[4],  fma(float(b2.y), wv[5],  s0));
+    s1 = fma(float(b3.x), wv[6],  fma(float(b3.y), wv[7],  s1));
+    s0 = fma(float(b4.x), wv[8],  fma(float(b4.y), wv[9],  s0));
+    s1 = fma(float(b5.x), wv[10], fma(float(b5.y), wv[11], s1));
+    s0 = fma(float(b6.x), wv[12], fma(float(b6.y), wv[13], s0));
+    s1 = fma(float(b7.x), wv[14], fma(float(b7.y), wv[15], s1));
+    return s0 + s1;
+}
+
+template <uint M_MAX, bool CHECK_M, uint NR>
 inline void affine8_gemv_impl(
     const device bfloat* X,
     const device uint4* W_q4,
@@ -92,12 +142,104 @@ inline void affine8_gemv_impl(
     uint sgid,
     uint lane
 ) {
+    const uint K = a.K;
+    const uint n_grp = K >> 6u;
+    const size_t stride_u4 = size_t(K >> 4u);
+
+    if constexpr (NR == 2u) {
+        const uint row0 = tgid * 8u + sgid * 2u;
+        if (row0 >= a.N) return;
+        const uint row1 = row0 + 1u;
+        const bool row1_valid = (row1 < a.N);
+
+        const device uint4* w_row0 = W_q4 + size_t(row0) * stride_u4;
+        const device HmScaleBias* sb_row0 = W_sb + size_t(row0) * size_t(n_grp);
+        const device uint4* w_row1 = w_row0 + stride_u4;
+        const device HmScaleBias* sb_row1 = sb_row0 + size_t(n_grp);
+
+        float acc0[M_MAX];
+        float acc1[M_MAX];
+        #pragma unroll
+        for (uint m = 0u; m < M_MAX; ++m) {
+            acc0[m] = 0.0f;
+            acc1[m] = 0.0f;
+        }
+
+        for (uint kbase = 0u; kbase < K; kbase += 512u) {
+            const uint k0 = kbase + lane * 16u;
+            if (k0 < K) {
+                const uint g = k0 >> 6u;
+                const uint w_idx = k0 >> 4u;
+
+                // Issue BOTH row weight loads + scale/bias + X loads together for 2x DRAM/L2 MLP!
+                const uint4 raw0 = w_row0[w_idx];
+                const uint4 raw1 = row1_valid ? w_row1[w_idx] : uint4(0u);
+                const HmScaleBias hsb0 = sb_row0[g];
+                const HmScaleBias hsb1 = row1_valid ? sb_row1[g] : HmScaleBias{ushort(0u), ushort(0u)};
+
+                uint4 x_lo[M_MAX];
+                uint4 x_hi[M_MAX];
+                #pragma unroll
+                for (uint m = 0u; m < M_MAX; ++m) {
+                    if (!CHECK_M || m < a.M) {
+                        const device bfloat* xm = X + size_t(m) * size_t(K) + k0;
+                        x_lo[m] = *(const device uint4*)(xm);
+                        x_hi[m] = *(const device uint4*)(xm + 8u);
+                    } else {
+                        x_lo[m] = uint4(0u);
+                        x_hi[m] = uint4(0u);
+                    }
+                }
+
+                float wv[16];
+                const float2 sb0 = hm_unpack_sb(hsb0);
+                affine8_unpack_16(raw0, sb0.x, sb0.y, wv);
+                #pragma unroll
+                for (uint m = 0u; m < M_MAX; ++m) {
+                    if (!CHECK_M || m < a.M) {
+                        acc0[m] += affine8_dot_bf16_16(x_lo[m], x_hi[m], wv);
+                    }
+                }
+
+                if (row1_valid) {
+                    const float2 sb1 = hm_unpack_sb(hsb1);
+                    affine8_unpack_16(raw1, sb1.x, sb1.y, wv);
+                    #pragma unroll
+                    for (uint m = 0u; m < M_MAX; ++m) {
+                        if (!CHECK_M || m < a.M) {
+                            acc1[m] += affine8_dot_bf16_16(x_lo[m], x_hi[m], wv);
+                        }
+                    }
+                }
+            }
+        }
+
+        #pragma unroll
+        for (uint m = 0u; m < M_MAX; ++m) {
+            if (!CHECK_M || m < a.M) {
+                float sum0 = simd_sum(acc0[m]);
+                if (lane == 0u) {
+                    const size_t out_idx0 = size_t(m) * size_t(a.N) + size_t(row0);
+                    if (a.out_is_f32 != 0u) Y_f32[out_idx0] = sum0;
+                    else Y_bf16[out_idx0] = bfloat(sum0);
+                }
+                if (row1_valid) {
+                    float sum1 = simd_sum(acc1[m]);
+                    if (lane == 0u) {
+                        const size_t out_idx1 = size_t(m) * size_t(a.N) + size_t(row1);
+                        if (a.out_is_f32 != 0u) Y_f32[out_idx1] = sum1;
+                        else Y_bf16[out_idx1] = bfloat(sum1);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     const uint row = tgid * 4u + sgid;
     if (row >= a.N) return;
 
-    const uint K = a.K;
-    const uint n_grp = K >> 6u;
-    const device uint4* w_row4 = W_q4 + size_t(row) * size_t(K >> 4u);
+    const device uint4* w_row4 = W_q4 + size_t(row) * stride_u4;
     const device HmScaleBias* sb_row = W_sb + size_t(row) * size_t(n_grp);
 
     float acc[M_MAX];
@@ -108,25 +250,12 @@ inline void affine8_gemv_impl(
         const uint k0 = kbase + lane * 16u;
         if (k0 < K) {
             const uint g = k0 >> 6u;
-            const float2 sb = hm_unpack_sb(sb_row[g]);
-            const float sc = sb.x;
-            const float bi = sb.y;
-
             const uint4 raw = w_row4[k0 >> 4u];
-            const uchar4 u0 = as_type<uchar4>(raw.x);
-            const uchar4 u1 = as_type<uchar4>(raw.y);
-            const uchar4 u2 = as_type<uchar4>(raw.z);
-            const uchar4 u3 = as_type<uchar4>(raw.w);
+            const HmScaleBias hsb = sb_row[g];
+            const float2 sb = hm_unpack_sb(hsb);
 
             float wv[16];
-            wv[0]  = fma(float(u0.x), sc, bi); wv[1]  = fma(float(u0.y), sc, bi);
-            wv[2]  = fma(float(u0.z), sc, bi); wv[3]  = fma(float(u0.w), sc, bi);
-            wv[4]  = fma(float(u1.x), sc, bi); wv[5]  = fma(float(u1.y), sc, bi);
-            wv[6]  = fma(float(u1.z), sc, bi); wv[7]  = fma(float(u1.w), sc, bi);
-            wv[8]  = fma(float(u2.x), sc, bi); wv[9]  = fma(float(u2.y), sc, bi);
-            wv[10] = fma(float(u2.z), sc, bi); wv[11] = fma(float(u2.w), sc, bi);
-            wv[12] = fma(float(u3.x), sc, bi); wv[13] = fma(float(u3.y), sc, bi);
-            wv[14] = fma(float(u3.z), sc, bi); wv[15] = fma(float(u3.w), sc, bi);
+            affine8_unpack_16(raw, sb.x, sb.y, wv);
 
             #pragma unroll
             for (uint m = 0u; m < M_MAX; ++m) {
@@ -134,24 +263,7 @@ inline void affine8_gemv_impl(
                     const device bfloat* xm = X + size_t(m) * size_t(K) + k0;
                     const uint4 x_lo = *(const device uint4*)(xm);
                     const uint4 x_hi = *(const device uint4*)(xm + 8u);
-                    const bfloat2 b0 = as_type<bfloat2>(x_lo.x);
-                    const bfloat2 b1 = as_type<bfloat2>(x_lo.y);
-                    const bfloat2 b2 = as_type<bfloat2>(x_lo.z);
-                    const bfloat2 b3 = as_type<bfloat2>(x_lo.w);
-                    const bfloat2 b4 = as_type<bfloat2>(x_hi.x);
-                    const bfloat2 b5 = as_type<bfloat2>(x_hi.y);
-                    const bfloat2 b6 = as_type<bfloat2>(x_hi.z);
-                    const bfloat2 b7 = as_type<bfloat2>(x_hi.w);
-
-                    float s0 = fma(float(b0.x), wv[0],  fma(float(b0.y), wv[1],  0.0f));
-                    float s1 = fma(float(b1.x), wv[2],  fma(float(b1.y), wv[3],  0.0f));
-                    s0 = fma(float(b2.x), wv[4],  fma(float(b2.y), wv[5],  s0));
-                    s1 = fma(float(b3.x), wv[6],  fma(float(b3.y), wv[7],  s1));
-                    s0 = fma(float(b4.x), wv[8],  fma(float(b4.y), wv[9],  s0));
-                    s1 = fma(float(b5.x), wv[10], fma(float(b5.y), wv[11], s1));
-                    s0 = fma(float(b6.x), wv[12], fma(float(b6.y), wv[13], s0));
-                    s1 = fma(float(b7.x), wv[14], fma(float(b7.y), wv[15], s1));
-                    acc[m] += s0 + s1;
+                    acc[m] += affine8_dot_bf16_16(x_lo, x_hi, wv);
                 }
             }
         }
@@ -181,7 +293,7 @@ kernel void hm_affine8_gemv_m1(
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    affine8_gemv_impl<1u, false>(X, W_q4, W_sb, Y_bf16, Y_f32, a, tgid, sgid, lane);
+    affine8_gemv_impl<1u, false, 1u>(X, W_q4, W_sb, Y_bf16, Y_f32, a, tgid, sgid, lane);
 }
 
 kernel void hm_affine8_gemv_m4(
@@ -195,7 +307,7 @@ kernel void hm_affine8_gemv_m4(
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    affine8_gemv_impl<4u, true>(X, W_q4, W_sb, Y_bf16, Y_f32, a, tgid, sgid, lane);
+    affine8_gemv_impl<4u, true, 2u>(X, W_q4, W_sb, Y_bf16, Y_f32, a, tgid, sgid, lane);
 }
 
 kernel void hm_affine8_gemv_m8(
@@ -209,7 +321,7 @@ kernel void hm_affine8_gemv_m8(
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    affine8_gemv_impl<8u, true>(X, W_q4, W_sb, Y_bf16, Y_f32, a, tgid, sgid, lane);
+    affine8_gemv_impl<8u, true, 1u>(X, W_q4, W_sb, Y_bf16, Y_f32, a, tgid, sgid, lane);
 }
 
 // ----------------------------------------------------------------------------
@@ -291,7 +403,7 @@ inline void affine8_nax_bf16_impl(
                 auto idx = acc.get_multidimensional_index(i);
                 const float2 sb = sb_tile[idx[0]];
                 const float sx = sum_x[idx[1]];
-                acc[i] = fma(tmp[i], sb.x, fma(sx, sb.y, acc[i]));
+                acc[i] += fma(tmp[i], sb.x, sx * sb.y);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -525,8 +637,22 @@ kernel void hm_quantize_rows_sym_i8(
     device int8_t* dst = X_i8 + size_t(row) * size_t(a.K);
 
     float amax = 0.0f;
-    for (uint k = tid; k < a.K; k += 128u) {
-        amax = fmax(amax, fabs(float(xr[k])));
+    if ((a.K & 7u) == 0u) {
+        const uint n_vec = a.K >> 3u;
+        const device uint4* xr4 = (const device uint4*)xr;
+        for (uint i = tid; i < n_vec; i += 128u) {
+            const uint4 v = xr4[i];
+            const bfloat2 b0 = as_type<bfloat2>(v.x), b1 = as_type<bfloat2>(v.y);
+            const bfloat2 b2 = as_type<bfloat2>(v.z), b3 = as_type<bfloat2>(v.w);
+            amax = fmax(amax, fmax(fmax(fabs(float(b0.x)), fabs(float(b0.y))),
+                                   fmax(fabs(float(b1.x)), fabs(float(b1.y)))));
+            amax = fmax(amax, fmax(fmax(fabs(float(b2.x)), fabs(float(b2.y))),
+                                   fmax(fabs(float(b3.x)), fabs(float(b3.y)))));
+        }
+    } else {
+        for (uint k = tid; k < a.K; k += 128u) {
+            amax = fmax(amax, fabs(float(xr[k])));
+        }
     }
     threadgroup float sg_max[4];
     float sm = simd_max(amax);
@@ -537,8 +663,30 @@ kernel void hm_quantize_rows_sym_i8(
     const float inv_sc = (rmax > 0.0f) ? (127.0f / rmax) : 0.0f;
     if (tid == 0u) S_out[row] = sc;
 
-    for (uint k = tid; k < a.K; k += 128u) {
-        dst[k] = int8_t(clamp(int32_t(rint(float(xr[k]) * inv_sc)), -127, 127));
+    if ((a.K & 7u) == 0u) {
+        const uint n_vec = a.K >> 3u;
+        const device uint4* xr4 = (const device uint4*)xr;
+        device uint2* dst2 = (device uint2*)dst;
+        for (uint i = tid; i < n_vec; i += 128u) {
+            const uint4 v = xr4[i];
+            const bfloat2 b0 = as_type<bfloat2>(v.x), b1 = as_type<bfloat2>(v.y);
+            const bfloat2 b2 = as_type<bfloat2>(v.z), b3 = as_type<bfloat2>(v.w);
+            const char4 c0 = char4(
+                int8_t(clamp(int32_t(rint(float(b0.x) * inv_sc)), -127, 127)),
+                int8_t(clamp(int32_t(rint(float(b0.y) * inv_sc)), -127, 127)),
+                int8_t(clamp(int32_t(rint(float(b1.x) * inv_sc)), -127, 127)),
+                int8_t(clamp(int32_t(rint(float(b1.y) * inv_sc)), -127, 127)));
+            const char4 c1 = char4(
+                int8_t(clamp(int32_t(rint(float(b2.x) * inv_sc)), -127, 127)),
+                int8_t(clamp(int32_t(rint(float(b2.y) * inv_sc)), -127, 127)),
+                int8_t(clamp(int32_t(rint(float(b3.x) * inv_sc)), -127, 127)),
+                int8_t(clamp(int32_t(rint(float(b3.y) * inv_sc)), -127, 127)));
+            dst2[i] = uint2(as_type<uint>(c0), as_type<uint>(c1));
+        }
+    } else {
+        for (uint k = tid; k < a.K; k += 128u) {
+            dst[k] = int8_t(clamp(int32_t(rint(float(xr[k]) * inv_sc)), -127, 127));
+        }
     }
 }
 
@@ -577,10 +725,10 @@ kernel void hm_dequant_affine8_to_row_i8(
     const float inv_sw = (rmax > 0.0f) ? (127.0f / rmax) : 0.0f;
     if (tid == 0u) S_w[row] = sw;
 
-    // Pass 2: single coalesced uint4 pass over weights -> int8
+    // Pass 2: single coalesced uint4 pass over weights -> int8 (coalesced 128-bit uint4 stores)
     const uint n_u4 = a.K >> 4u;
     const device uint4* w4 = W_q4 + size_t(row) * size_t(n_u4);
-    device char4* dst4 = (device char4*)(W_i8 + size_t(row) * size_t(a.K));
+    device uint4* dst_u4 = (device uint4*)(W_i8 + size_t(row) * size_t(a.K));
     for (uint v = tid; v < n_u4; v += 128u) {
         const uint g = v >> 2u;
         const float2 sb = hm_unpack_sb(sb_row[g]);
@@ -589,26 +737,27 @@ kernel void hm_dequant_affine8_to_row_i8(
         const uint4 raw = w4[v];
         const uchar4 u0 = as_type<uchar4>(raw.x), u1 = as_type<uchar4>(raw.y);
         const uchar4 u2 = as_type<uchar4>(raw.z), u3 = as_type<uchar4>(raw.w);
-        dst4[v * 4u + 0u] = char4(
+        const char4 c0 = char4(
             int8_t(clamp(int32_t(rint(fma(float(u0.x), sc_eff, bi_eff))), -127, 127)),
             int8_t(clamp(int32_t(rint(fma(float(u0.y), sc_eff, bi_eff))), -127, 127)),
             int8_t(clamp(int32_t(rint(fma(float(u0.z), sc_eff, bi_eff))), -127, 127)),
             int8_t(clamp(int32_t(rint(fma(float(u0.w), sc_eff, bi_eff))), -127, 127)));
-        dst4[v * 4u + 1u] = char4(
+        const char4 c1 = char4(
             int8_t(clamp(int32_t(rint(fma(float(u1.x), sc_eff, bi_eff))), -127, 127)),
             int8_t(clamp(int32_t(rint(fma(float(u1.y), sc_eff, bi_eff))), -127, 127)),
             int8_t(clamp(int32_t(rint(fma(float(u1.z), sc_eff, bi_eff))), -127, 127)),
             int8_t(clamp(int32_t(rint(fma(float(u1.w), sc_eff, bi_eff))), -127, 127)));
-        dst4[v * 4u + 2u] = char4(
+        const char4 c2 = char4(
             int8_t(clamp(int32_t(rint(fma(float(u2.x), sc_eff, bi_eff))), -127, 127)),
             int8_t(clamp(int32_t(rint(fma(float(u2.y), sc_eff, bi_eff))), -127, 127)),
             int8_t(clamp(int32_t(rint(fma(float(u2.z), sc_eff, bi_eff))), -127, 127)),
             int8_t(clamp(int32_t(rint(fma(float(u2.w), sc_eff, bi_eff))), -127, 127)));
-        dst4[v * 4u + 3u] = char4(
+        const char4 c3 = char4(
             int8_t(clamp(int32_t(rint(fma(float(u3.x), sc_eff, bi_eff))), -127, 127)),
             int8_t(clamp(int32_t(rint(fma(float(u3.y), sc_eff, bi_eff))), -127, 127)),
             int8_t(clamp(int32_t(rint(fma(float(u3.z), sc_eff, bi_eff))), -127, 127)),
             int8_t(clamp(int32_t(rint(fma(float(u3.w), sc_eff, bi_eff))), -127, 127)));
+        dst_u4[v] = uint4(as_type<uint>(c0), as_type<uint>(c1), as_type<uint>(c2), as_type<uint>(c3));
     }
 }
 

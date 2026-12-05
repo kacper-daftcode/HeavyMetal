@@ -3,6 +3,7 @@
 
 #include "hm/kernels.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace hm {
@@ -10,23 +11,80 @@ namespace {
 
 struct DenseArgs { uint32_t M, N, K, out_is_f32; };
 struct MoeRouterArgs { uint32_t M, hidden, num_experts, has_shared_gate; };
-struct MoeSortArgs { uint32_t M, num_experts, top_k, nax_thresh, hidden, inter, _p0, _p1; };
+struct MoeSortArgs { uint32_t M, num_experts, top_k, nax_thresh, hidden, inter, nax_bm, _p1; };
 struct MoeExpertArgs { uint32_t hidden, inter, num_experts, nax_thresh; };
 struct MoeGatherArgs { uint32_t M, hidden, top_k, add_shared; };
 struct RmsNormArgs { uint32_t M, total_dim, group_size; float eps; uint32_t add_one; };
 struct Bf16GemmArgs { uint32_t M, N, K, out_is_f32; };
 struct HcArgs { uint32_t M, hidden, hc_count, hc_lowrank; };
+struct HcDownInjectArgs { uint32_t M, N, K, hc_count, hc_lowrank, has_inject, _p0, _p1; };
+struct HcUpMixArgs { uint32_t M, hidden, K, hc_count; };
 struct GdnConvArgs { uint32_t M, conv_dim, src_stride, kernel_sz; };
 struct GdnStepArgs { uint32_t M, num_k_heads, num_v_heads, head_dim, conv_dim, ab_stride; float eps; uint32_t _pad; };
 struct GdnNormGateArgs { uint32_t M, num_v_heads, head_dim, z_stride, z_offset; float eps; uint32_t use_silu, _pad; };
 
-inline id<MTLComputePipelineState> pso(const MetalContext& ctx, const char* name) {
-    return (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw(name);
+static_assert(sizeof(DenseArgs) == 16);
+static_assert(sizeof(MoeSortArgs) == 32);
+static_assert(sizeof(HcDownInjectArgs) == 32);
+static_assert(sizeof(HcUpMixArgs) == 16);
+
+inline id<MTLComputePipelineState> as_pso(void* raw) noexcept {
+    return (__bridge id<MTLComputePipelineState>)raw;
 }
 
 } // namespace
 
-KernelDispatcher::KernelDispatcher(const MetalContext& ctx) : ctx_(ctx) {}
+KernelDispatcher::KernelDispatcher(const MetalContext& ctx) : ctx_(ctx) {
+    pso_.affine8_gemv_m1            = ctx_.mtl_pipeline_raw("hm_affine8_gemv_m1");
+    pso_.affine8_gemv_m4            = ctx_.mtl_pipeline_raw("hm_affine8_gemv_m4");
+    pso_.affine8_gemv_m8            = ctx_.mtl_pipeline_raw("hm_affine8_gemv_m8");
+    pso_.quantize_rows_sym_i8       = ctx_.mtl_pipeline_raw("hm_quantize_rows_sym_i8");
+    pso_.dequant_affine8_to_row_i8  = ctx_.mtl_pipeline_raw("hm_dequant_affine8_to_row_i8");
+    pso_.nax_i8_dynamic             = ctx_.mtl_pipeline_raw("hm_nax_i8_dynamic");
+    pso_.dequant_affine8_g64_fast   = ctx_.mtl_pipeline_raw("hm_dequant_affine8_g64_fast");
+    pso_.nax_bf16_dynamic           = ctx_.mtl_pipeline_raw("hm_nax_bf16_dynamic");
+    pso_.quantize_act_i8_g64        = ctx_.mtl_pipeline_raw("hm_quantize_act_i8_g64");
+
+    pso_.moe_router_logits          = ctx_.mtl_pipeline_raw("hm_moe_router_logits");
+    pso_.moe_topk8_dedup_sort       = ctx_.mtl_pipeline_raw("hm_moe_topk8_dedup_sort");
+    pso_.moe_gu_a6_gemv             = ctx_.mtl_pipeline_raw("hm_moe_gate_up_silu_affine6_gemv");
+    pso_.moe_gu_a8_gemv             = ctx_.mtl_pipeline_raw("hm_moe_gate_up_silu_affine8_gemv");
+    pso_.moe_gu_a6_nax_preq         = ctx_.mtl_pipeline_raw("hm_moe_gate_up_silu_affine6_nax_i8_preq");
+    pso_.moe_gu_a8_nax_preq         = ctx_.mtl_pipeline_raw("hm_moe_gate_up_silu_affine8_nax_i8_preq");
+    pso_.moe_gu_a6_nax_preq_m16     = ctx_.mtl_pipeline_raw("hm_moe_gate_up_silu_affine6_nax_i8_preq_m16");
+    pso_.moe_gu_a8_nax_preq_m16     = ctx_.mtl_pipeline_raw("hm_moe_gate_up_silu_affine8_nax_i8_preq_m16");
+    pso_.moe_dn_a6_gemv             = ctx_.mtl_pipeline_raw("hm_moe_down_affine6_gemv");
+    pso_.moe_dn_a8_gemv             = ctx_.mtl_pipeline_raw("hm_moe_down_affine8_gemv");
+    pso_.moe_dn_a6_nax              = ctx_.mtl_pipeline_raw("hm_moe_down_affine6_nax_i8");
+    pso_.moe_dn_a8_nax              = ctx_.mtl_pipeline_raw("hm_moe_down_affine8_nax_i8");
+    pso_.moe_dn_a6_nax_m16          = ctx_.mtl_pipeline_raw("hm_moe_down_affine6_nax_i8_m16");
+    pso_.moe_dn_a8_nax_m16          = ctx_.mtl_pipeline_raw("hm_moe_down_affine8_nax_i8_m16");
+    pso_.moe_gather_add_shared      = ctx_.mtl_pipeline_raw("hm_moe_gather_add_shared");
+
+    pso_.bf16_gemv_m1               = ctx_.mtl_pipeline_raw("hm_bf16_gemv_m1");
+    pso_.bf16_gemv_m4               = ctx_.mtl_pipeline_raw("hm_bf16_gemv_m4");
+    pso_.bf16_nax_m16               = ctx_.mtl_pipeline_raw("hm_bf16_nax_m16");
+    pso_.bf16_nax_m64               = ctx_.mtl_pipeline_raw("hm_bf16_nax_m64");
+    pso_.rmsnorm_bf16               = ctx_.mtl_pipeline_raw("hm_rmsnorm_bf16");
+    pso_.hc_post_down_inject        = ctx_.mtl_pipeline_raw("hm_hc_post_down_inject");
+    pso_.hc_mix_streams             = ctx_.mtl_pipeline_raw("hm_hc_mix_streams");
+    pso_.hc_inject_residual         = ctx_.mtl_pipeline_raw("hm_hc_inject_residual");
+    pso_.hc_down_inject_fused_m1    = ctx_.mtl_pipeline_raw("hm_hc_down_inject_fused_m1");
+    pso_.hc_down_inject_fused_m4    = ctx_.mtl_pipeline_raw("hm_hc_down_inject_fused_m4");
+    pso_.hc_down_inject_fused_m8    = ctx_.mtl_pipeline_raw("hm_hc_down_inject_fused_m8");
+    pso_.hc_down_inject_fused_nax_m16 = ctx_.mtl_pipeline_raw("hm_hc_down_inject_fused_nax_m16");
+    pso_.hc_down_inject_fused_nax_m64 = ctx_.mtl_pipeline_raw("hm_hc_down_inject_fused_nax_m64");
+    pso_.hc_up_mix_fused_m1         = ctx_.mtl_pipeline_raw("hm_hc_up_mix_fused_m1");
+    pso_.hc_up_mix_fused_m4         = ctx_.mtl_pipeline_raw("hm_hc_up_mix_fused_m4");
+    pso_.hc_up_mix_fused_m8         = ctx_.mtl_pipeline_raw("hm_hc_up_mix_fused_m8");
+    pso_.hc_up_mix_fused_nax_m16    = ctx_.mtl_pipeline_raw("hm_hc_up_mix_fused_nax_m16");
+    pso_.hc_up_mix_fused_nax_m64    = ctx_.mtl_pipeline_raw("hm_hc_up_mix_fused_nax_m64");
+    pso_.swiglu_split_bf16          = ctx_.mtl_pipeline_raw("hm_swiglu_split_bf16");
+    pso_.gdn_conv1d_silu            = ctx_.mtl_pipeline_raw("hm_gdn_conv1d_silu");
+    pso_.gdn_delta_recurrent        = ctx_.mtl_pipeline_raw("hm_gdn_delta_recurrent");
+    pso_.gdn_delta_wy_prefill       = ctx_.mtl_pipeline_raw("hm_gdn_delta_wy_prefill");
+    pso_.gdn_rmsnorm_gated          = ctx_.mtl_pipeline_raw("hm_gdn_rmsnorm_gated");
+}
 
 void KernelDispatcher::encode_affine8_linear(
     void* mtl_encoder_raw,
@@ -39,6 +97,7 @@ void KernelDispatcher::encode_affine8_linear(
     const PrefillScratchBuffers* scratch,
     bool fast_i8_prefill
 ) const {
+    if (M == 0u) return;
     if (weight.entry->dtype != DType::AFFINE8_G64 || weight.entry->shape.size() != 2) {
         throw std::runtime_error("encode_affine8_linear requires 2D AFFINE8_G64 tensor: " + weight.entry->name);
     }
@@ -55,24 +114,27 @@ void KernelDispatcher::encode_affine8_linear(
     DenseArgs args{M, N, K, out_is_f32 ? 1u : 0u};
 
     if (M <= 8u) {
-        const char* kname = (M == 1u) ? "hm_affine8_gemv_m1"
-                          : (M <= 4u) ? "hm_affine8_gemv_m4"
-                                      : "hm_affine8_gemv_m8";
-        [enc setComputePipelineState:pso(ctx_, kname)];
+        void* p = (M == 1u) ? pso_.affine8_gemv_m1
+                : (M <= 4u) ? pso_.affine8_gemv_m4
+                            : pso_.affine8_gemv_m8;
+        const uint32_t tg_x = (M >= 2u && M <= 4u) ? ((N + 7u) / 8u) : ((N + 3u) / 4u);
+        [enc setComputePipelineState:as_pso(p)];
         [enc setBuffer:bX offset:x_off atIndex:0];
         [enc setBuffer:bW offset:weight.data_offset atIndex:1];
         [enc setBuffer:bW offset:weight.sb_offset atIndex:2];
         [enc setBuffer:bYbf offset:yb_off atIndex:3];
         [enc setBuffer:bYf offset:yf_off atIndex:4];
         [enc setBytes:&args length:sizeof(args) atIndex:5];
-        [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(tg_x, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         return;
     }
 
-    if (!scratch) {
-        // Large-N matrix without dequant scratch (e.g. lm_head [248320, 2048] at M > 8):
-        // slice in 8-token coalesced GEMV waves (540 GB/s, 12x faster than 32-barrier NAX loop!)
-        [enc setComputePipelineState:pso(ctx_, "hm_affine8_gemv_m8")];
+    if (!scratch || M < 16u) {
+        // Large-N matrix without dequant scratch (e.g. lm_head [248320, 2048] at M > 8),
+        // or M in [9, 15] where two 8-token coalesced GEMV waves avoid dequant scratch overhead (~540 GB/s).
+        [enc setComputePipelineState:as_pso(pso_.affine8_gemv_m8)];
+        [enc setBuffer:bW offset:weight.data_offset atIndex:1];
+        [enc setBuffer:bW offset:weight.sb_offset atIndex:2];
         for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
             const uint32_t mc = std::min<uint32_t>(8u, M - m0);
             DenseArgs sargs{mc, N, K, out_is_f32 ? 1u : 0u};
@@ -80,28 +142,6 @@ void KernelDispatcher::encode_affine8_linear(
             const uint64_t syb_off = y_bf16_buf ? (yb_off + uint64_t(m0) * uint64_t(N) * 2ull) : 0ull;
             const uint64_t syf_off = y_f32_buf ? (yf_off + uint64_t(m0) * uint64_t(N) * 4ull) : 0ull;
             [enc setBuffer:bX offset:sx_off atIndex:0];
-            [enc setBuffer:bW offset:weight.data_offset atIndex:1];
-            [enc setBuffer:bW offset:weight.sb_offset atIndex:2];
-            [enc setBuffer:bYbf offset:syb_off atIndex:3];
-            [enc setBuffer:bYf offset:syf_off atIndex:4];
-            [enc setBytes:&sargs length:sizeof(sargs) atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        }
-        return;
-    }
-
-    if (M < 16u) {
-        // M in [9, 15]: two 8-token GEMV waves avoid dequant scratch overhead while staying at 540 GB/s
-        [enc setComputePipelineState:pso(ctx_, "hm_affine8_gemv_m8")];
-        for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
-            const uint32_t mc = std::min<uint32_t>(8u, M - m0);
-            DenseArgs sargs{mc, N, K, out_is_f32 ? 1u : 0u};
-            const uint64_t sx_off = x_off + uint64_t(m0) * uint64_t(K) * 2ull;
-            const uint64_t syb_off = y_bf16_buf ? (yb_off + uint64_t(m0) * uint64_t(N) * 2ull) : 0ull;
-            const uint64_t syf_off = y_f32_buf ? (yf_off + uint64_t(m0) * uint64_t(N) * 4ull) : 0ull;
-            [enc setBuffer:bX offset:sx_off atIndex:0];
-            [enc setBuffer:bW offset:weight.data_offset atIndex:1];
-            [enc setBuffer:bW offset:weight.sb_offset atIndex:2];
             [enc setBuffer:bYbf offset:syb_off atIndex:3];
             [enc setBuffer:bYf offset:syf_off atIndex:4];
             [enc setBytes:&sargs length:sizeof(sargs) atIndex:5];
@@ -116,14 +156,14 @@ void KernelDispatcher::encode_affine8_linear(
         id<MTLBuffer> bSa = (__bridge id<MTLBuffer>)scratch->s_a;
         id<MTLBuffer> bSw = (__bridge id<MTLBuffer>)scratch->s_w;
 
-        [enc setComputePipelineState:pso(ctx_, "hm_quantize_rows_sym_i8")];
+        [enc setComputePipelineState:as_pso(pso_.quantize_rows_sym_i8)];
         [enc setBuffer:bX offset:x_off atIndex:0];
         [enc setBuffer:bXi8 offset:0 atIndex:1];
         [enc setBuffer:bSa offset:0 atIndex:2];
         [enc setBytes:&args length:sizeof(args) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        [enc setComputePipelineState:pso(ctx_, "hm_dequant_affine8_to_row_i8")];
+        [enc setComputePipelineState:as_pso(pso_.dequant_affine8_to_row_i8)];
         [enc setBuffer:bW offset:weight.data_offset atIndex:0];
         [enc setBuffer:bW offset:weight.sb_offset atIndex:1];
         [enc setBuffer:bWi8 offset:0 atIndex:2];
@@ -131,7 +171,9 @@ void KernelDispatcher::encode_affine8_linear(
         [enc setBytes:&args length:sizeof(args) atIndex:4];
         [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-        [enc setComputePipelineState:pso(ctx_, "hm_nax_i8_dynamic")];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        [enc setComputePipelineState:as_pso(pso_.nax_i8_dynamic)];
         [enc setBuffer:bXi8 offset:0 atIndex:0];
         [enc setBuffer:bWi8 offset:0 atIndex:1];
         [enc setBuffer:bSa offset:0 atIndex:2];
@@ -144,18 +186,21 @@ void KernelDispatcher::encode_affine8_linear(
         return;
     }
 
-    // Lossless full-K dynamic_extent BF16 NAX (~58+ TFLOPS)
+    // Lossless full-K dynamic_extent BF16 NAX (~58+ TFLOPS) with coalesced 4-thread/group dequant
     id<MTLBuffer> bWbf = (__bridge id<MTLBuffer>)scratch->w_bf16;
     const uint32_t ng = N * (K / 64u);
-    [enc setComputePipelineState:pso(ctx_, "hm_dequant_affine8_g64")];
+    const NSUInteger deq_threads = ((static_cast<NSUInteger>(ng) * 4u + 255u) / 256u) * 256u;
+    [enc setComputePipelineState:as_pso(pso_.dequant_affine8_g64_fast)];
     [enc setBuffer:bW offset:weight.data_offset atIndex:0];
     [enc setBuffer:bW offset:weight.sb_offset atIndex:1];
     [enc setBuffer:bWbf offset:0 atIndex:2];
     [enc setBytes:&ng length:sizeof(ng) atIndex:3];
-    [enc dispatchThreads:MTLSizeMake(((ng + 255u) / 256u) * 256u, 1, 1)
+    [enc dispatchThreads:MTLSizeMake(deq_threads, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    [enc setComputePipelineState:pso(ctx_, "hm_nax_bf16_dynamic")];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    [enc setComputePipelineState:as_pso(pso_.nax_bf16_dynamic)];
     [enc setBuffer:bX offset:x_off atIndex:0];
     [enc setBuffer:bWbf offset:0 atIndex:1];
     [enc setBuffer:bYbf offset:yb_off atIndex:2];
@@ -181,8 +226,11 @@ void KernelDispatcher::encode_moe_block(
     uint32_t num_experts,
     uint32_t nax_thresh
 ) const {
+    if (M == 0u) return;
     const bool is_6b = (w_gate_up.entry->dtype == DType::AFFINE6_G64);
     const bool has_shared = (shared_out_buf != nullptr);
+    const bool use_nax = (M >= nax_thresh);
+    const bool use_nax_m16 = use_nax && (M <= 16u);
 
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
     id<MTLBuffer> bX = (__bridge id<MTLBuffer>)x_buf;
@@ -207,7 +255,7 @@ void KernelDispatcher::encode_moe_block(
 
     // 1. Multi-TG router logits + shared_expert_gate
     MoeRouterArgs ra{M, hidden, num_experts, has_shared ? 1u : 0u};
-    [enc setComputePipelineState:pso(ctx_, "hm_moe_router_logits")];
+    [enc setComputePipelineState:as_pso(pso_.moe_router_logits)];
     [enc setBuffer:bX offset:x_off atIndex:0];
     [enc setBuffer:bWgate offset:w_gate.data_offset atIndex:1];
     [enc setBuffer:bWsg offset:w_shared_gate.data_offset atIndex:2];
@@ -217,9 +265,12 @@ void KernelDispatcher::encode_moe_block(
     [enc dispatchThreadgroups:MTLSizeMake((num_experts + 15u) / 16u, M, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
     // 2. Fused softmax + top-8 + dedup counting sort + indirect dispatch args
-    MoeSortArgs sa{M, num_experts, 8u, nax_thresh, hidden, inter, 0u, 0u};
-    [enc setComputePipelineState:pso(ctx_, "hm_moe_topk8_dedup_sort")];
+    //    (runs concurrently with 2b quantize_act_i8_g64 — disjoint output buffers!)
+    MoeSortArgs sa{M, num_experts, 8u, nax_thresh, hidden, inter, use_nax_m16 ? 16u : 64u, 0u};
+    [enc setComputePipelineState:as_pso(pso_.moe_topk8_dedup_sort)];
     [enc setBuffer:bLogits offset:0 atIndex:0];
     [enc setBuffer:bTopkIds offset:0 atIndex:1];
     [enc setBuffer:bTopkW offset:0 atIndex:2];
@@ -232,9 +283,29 @@ void KernelDispatcher::encode_moe_block(
     [enc setBytes:&sa length:sizeof(sa) atIndex:9];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    // 3. Fused gate+up+SiLU (GEMV + NAX via zero-idle indirect dispatch)
+    // 2b. When NAX path can execute (M >= nax_thresh), pre-quantize X ONCE into sc.slot_out
+    //     (unused during Stage 3; holds [M*8, hidden] bf16 = 16*M*hidden B vs ~1.125*M*hidden B needed).
+    uint64_t x_sa_off = 0, x_suma_off = 0;
+    if (use_nax) {
+        const uint64_t x_i8_bytes = uint64_t(M) * uint64_t(hidden);
+        const uint64_t sa_bytes = uint64_t(M) * uint64_t(hidden >> 6u) * 4ull;
+        x_sa_off = (x_i8_bytes + 15ull) & ~15ull;
+        x_suma_off = x_sa_off + ((sa_bytes + 15ull) & ~15ull);
+        DenseArgs qa{M, 0u, hidden, 0u};
+        [enc setComputePipelineState:as_pso(pso_.quantize_act_i8_g64)];
+        [enc setBuffer:bX offset:x_off atIndex:0];
+        [enc setBuffer:bSlotOut offset:0 atIndex:1];
+        [enc setBuffer:bSlotOut offset:x_sa_off atIndex:2];
+        [enc setBuffer:bSlotOut offset:x_suma_off atIndex:3];
+        [enc setBytes:&qa length:sizeof(qa) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(hidden >> 6u, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    // 3. Fused gate+up+SiLU (GEMV || pre-quantized NAX via zero-idle indirect dispatch; disjoint experts)
     MoeExpertArgs ea{hidden, inter, num_experts, nax_thresh};
-    [enc setComputePipelineState:pso(ctx_, is_6b ? "hm_moe_gate_up_silu_affine6_gemv" : "hm_moe_gate_up_silu_affine8_gemv")];
+    [enc setComputePipelineState:as_pso(is_6b ? pso_.moe_gu_a6_gemv : pso_.moe_gu_a8_gemv)];
     [enc setBuffer:bX offset:x_off atIndex:0];
     [enc setBuffer:bW offset:w_gate_up.data_offset atIndex:1];
     [enc setBuffer:bW offset:w_gate_up.sb_offset atIndex:2];
@@ -246,15 +317,24 @@ void KernelDispatcher::encode_moe_block(
     [enc dispatchThreadgroupsWithIndirectBuffer:bIndirect indirectBufferOffset:0
                           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-    if (M >= nax_thresh) {
-        [enc setComputePipelineState:pso(ctx_, is_6b ? "hm_moe_gate_up_silu_affine6_nax_i8" : "hm_moe_gate_up_silu_affine8_nax_i8")];
+    if (use_nax) {
+        void* p_gu_nax = use_nax_m16
+            ? (is_6b ? pso_.moe_gu_a6_nax_preq_m16 : pso_.moe_gu_a8_nax_preq_m16)
+            : (is_6b ? pso_.moe_gu_a6_nax_preq     : pso_.moe_gu_a8_nax_preq);
+        [enc setComputePipelineState:as_pso(p_gu_nax)];
+        [enc setBuffer:bSlotOut offset:0 atIndex:0];
         [enc setBuffer:bActNax offset:0 atIndex:5];
+        [enc setBuffer:bSlotOut offset:x_sa_off atIndex:7];
+        [enc setBuffer:bSlotOut offset:x_suma_off atIndex:8];
+        [enc setBytes:&ea length:sizeof(ea) atIndex:9];
         [enc dispatchThreadgroupsWithIndirectBuffer:bIndirect indirectBufferOffset:6 * 4
                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
-    // 4. Expert down_proj * routing_weight
-    [enc setComputePipelineState:pso(ctx_, is_6b ? "hm_moe_down_affine6_gemv" : "hm_moe_down_affine8_gemv")];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    // 4. Expert down_proj * routing_weight (GEMV || NAX; disjoint active experts & slots)
+    [enc setComputePipelineState:as_pso(is_6b ? pso_.moe_dn_a6_gemv : pso_.moe_dn_a8_gemv)];
     [enc setBuffer:bMid offset:0 atIndex:0];
     [enc setBuffer:bWdn offset:w_down.data_offset atIndex:1];
     [enc setBuffer:bWdn offset:w_down.sb_offset atIndex:2];
@@ -267,23 +347,226 @@ void KernelDispatcher::encode_moe_block(
     [enc dispatchThreadgroupsWithIndirectBuffer:bIndirect indirectBufferOffset:3 * 4
                           threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-    if (M >= nax_thresh) {
-        [enc setComputePipelineState:pso(ctx_, is_6b ? "hm_moe_down_affine6_nax_i8" : "hm_moe_down_affine8_nax_i8")];
+    if (use_nax) {
+        void* p_dn_nax = use_nax_m16
+            ? (is_6b ? pso_.moe_dn_a6_nax_m16 : pso_.moe_dn_a8_nax_m16)
+            : (is_6b ? pso_.moe_dn_a6_nax     : pso_.moe_dn_a8_nax);
+        [enc setComputePipelineState:as_pso(p_dn_nax)];
         [enc setBuffer:bActNax offset:0 atIndex:6];
         [enc dispatchThreadgroupsWithIndirectBuffer:bIndirect indirectBufferOffset:9 * 4
                               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
-    // 5. Deterministic gather + shared expert add
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    // 5. Vectorized uint4 deterministic gather (8 BF16/thread) + shared expert add
     MoeGatherArgs ga{M, hidden, 8u, has_shared ? 1u : 0u};
     id<MTLBuffer> bShOut = (__bridge id<MTLBuffer>)(has_shared ? shared_out_buf : y_out_buf);
-    [enc setComputePipelineState:pso(ctx_, "hm_moe_gather_add_shared")];
+    const uint32_t gather_vecs = (hidden + 7u) >> 3u;
+    const uint32_t gather_tg = std::min<uint32_t>(64u, std::max<uint32_t>(1u, gather_vecs));
+    [enc setComputePipelineState:as_pso(pso_.moe_gather_add_shared)];
     [enc setBuffer:bSlotOut offset:0 atIndex:0];
     [enc setBuffer:bShOut offset:(has_shared ? shared_out_off : 0) atIndex:1];
     [enc setBuffer:bSgOut offset:0 atIndex:2];
     [enc setBuffer:bY offset:y_out_off atIndex:3];
     [enc setBytes:&ga length:sizeof(ga) atIndex:4];
-    [enc dispatchThreads:MTLSizeMake(hidden, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [enc dispatchThreads:MTLSizeMake(gather_vecs, M, 1) threadsPerThreadgroup:MTLSizeMake(gather_tg, 1, 1)];
+}
+
+void KernelDispatcher::encode_moe_with_shared_concurrent(
+    void* mtl_encoder_raw,
+    void* x_buf, uint64_t x_off,
+    const WeightView& shared_gate_up,
+    const WeightView& shared_down,
+    void* sh_gu_buf, uint64_t sh_gu_off,
+    void* sh_mid_buf, uint64_t sh_mid_off,
+    void* sh_out_buf, uint64_t sh_out_off,
+    const WeightView& w_gate,
+    const WeightView& w_shared_gate,
+    const WeightView& w_experts_gu,
+    const WeightView& w_experts_dn,
+    void* y_buf, uint64_t y_off,
+    const MoeScratchBuffers& moe_sc,
+    const PrefillScratchBuffers* prefill_sc,
+    bool fast_i8_prefill,
+    uint32_t M,
+    uint32_t hidden,
+    uint32_t inter,
+    uint32_t num_experts,
+    uint32_t top_k,
+    uint32_t nax_thresh
+) const {
+    if (M == 0u) return;
+    const bool is_6b = (w_experts_gu.entry->dtype == DType::AFFINE6_G64);
+    const bool has_shared = (sh_out_buf != nullptr && shared_gate_up.entry != nullptr && shared_down.entry != nullptr);
+    const bool use_nax = (M >= nax_thresh);
+    const bool use_nax_m16 = use_nax && (M <= 16u);
+
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
+    id<MTLBuffer> bX = (__bridge id<MTLBuffer>)x_buf;
+    id<MTLBuffer> bW = (__bridge id<MTLBuffer>)w_experts_gu.mtl_buffer_raw;
+    id<MTLBuffer> bWgate = (__bridge id<MTLBuffer>)w_gate.mtl_buffer_raw;
+    id<MTLBuffer> bWsg = (__bridge id<MTLBuffer>)(w_shared_gate.mtl_buffer_raw ? w_shared_gate.mtl_buffer_raw : w_gate.mtl_buffer_raw);
+    id<MTLBuffer> bWdn = (__bridge id<MTLBuffer>)w_experts_dn.mtl_buffer_raw;
+
+    id<MTLBuffer> bLogits = (__bridge id<MTLBuffer>)moe_sc.router_logits;
+    id<MTLBuffer> bTopkIds = (__bridge id<MTLBuffer>)moe_sc.topk_ids;
+    id<MTLBuffer> bTopkW = (__bridge id<MTLBuffer>)moe_sc.topk_weights;
+    id<MTLBuffer> bSgOut = (__bridge id<MTLBuffer>)moe_sc.shared_gate_out;
+    id<MTLBuffer> bOffsets = (__bridge id<MTLBuffer>)moe_sc.expert_offsets;
+    id<MTLBuffer> bSortedSlot = (__bridge id<MTLBuffer>)moe_sc.sorted_tok_slot;
+    id<MTLBuffer> bSortedW = (__bridge id<MTLBuffer>)moe_sc.sorted_weights;
+    id<MTLBuffer> bActGemv = (__bridge id<MTLBuffer>)moe_sc.active_gemv_ids;
+    id<MTLBuffer> bActNax = (__bridge id<MTLBuffer>)moe_sc.active_nax_ids;
+    id<MTLBuffer> bIndirect = (__bridge id<MTLBuffer>)moe_sc.indirect_args;
+    id<MTLBuffer> bMid = (__bridge id<MTLBuffer>)moe_sc.mid_out;
+    id<MTLBuffer> bSlotOut = (__bridge id<MTLBuffer>)moe_sc.slot_out;
+    id<MTLBuffer> bY = (__bridge id<MTLBuffer>)y_buf;
+
+    auto encode_shared_linear = [&](void* in_buf, uint64_t in_off,
+                                    const WeightView& w,
+                                    void* out_buf, uint64_t out_off) {
+        if (w.entry->dtype == DType::BF16) {
+            encode_bf16_linear(mtl_encoder_raw, in_buf, in_off, w,
+                               out_buf, out_off, nullptr, 0, M, false);
+        } else {
+            encode_affine8_linear(mtl_encoder_raw, in_buf, in_off, w,
+                                  out_buf, out_off, nullptr, 0, M, false,
+                                  prefill_sc, fast_i8_prefill);
+        }
+    };
+
+    // Wave 1 (concurrent): hm_moe_router_logits || shared_gate_up
+    // Router never touches prefill_sc or sh_gu_buf; shared_gate_up never touches moe_sc.
+    MoeRouterArgs ra{M, hidden, num_experts, has_shared ? 1u : 0u};
+    [enc setComputePipelineState:as_pso(pso_.moe_router_logits)];
+    [enc setBuffer:bX offset:x_off atIndex:0];
+    [enc setBuffer:bWgate offset:w_gate.data_offset atIndex:1];
+    [enc setBuffer:bWsg offset:(w_shared_gate.mtl_buffer_raw ? w_shared_gate.data_offset : 0) atIndex:2];
+    [enc setBuffer:bLogits offset:0 atIndex:3];
+    [enc setBuffer:bSgOut offset:0 atIndex:4];
+    [enc setBytes:&ra length:sizeof(ra) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake((num_experts + 15u) / 16u, M, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    if (has_shared) {
+        encode_shared_linear(x_buf, x_off, shared_gate_up, sh_gu_buf, sh_gu_off);
+    }
+
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    // Wave 2 (concurrent): encode_swiglu_split || hm_moe_topk8_dedup_sort (|| hm_quantize_act_i8_g64 into moe_sc.slot_out)
+    // All 3 write completely disjoint buffers (sh_mid, moe_sc.offsets/indirect, moe_sc.slot_out) and never touch prefill_sc!
+    if (has_shared) {
+        encode_swiglu_split(mtl_encoder_raw, sh_gu_buf, sh_gu_off, sh_mid_buf, sh_mid_off, M, inter);
+    }
+
+    MoeSortArgs sa{M, num_experts, top_k, nax_thresh, hidden, inter, use_nax_m16 ? 16u : 64u, 0u};
+    [enc setComputePipelineState:as_pso(pso_.moe_topk8_dedup_sort)];
+    [enc setBuffer:bLogits offset:0 atIndex:0];
+    [enc setBuffer:bTopkIds offset:0 atIndex:1];
+    [enc setBuffer:bTopkW offset:0 atIndex:2];
+    [enc setBuffer:bOffsets offset:0 atIndex:3];
+    [enc setBuffer:bSortedSlot offset:0 atIndex:4];
+    [enc setBuffer:bSortedW offset:0 atIndex:5];
+    [enc setBuffer:bActGemv offset:0 atIndex:6];
+    [enc setBuffer:bActNax offset:0 atIndex:7];
+    [enc setBuffer:bIndirect offset:0 atIndex:8];
+    [enc setBytes:&sa length:sizeof(sa) atIndex:9];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    uint64_t x_sa_off = 0, x_suma_off = 0;
+    if (use_nax) {
+        const uint64_t x_i8_bytes = uint64_t(M) * uint64_t(hidden);
+        const uint64_t sa_bytes = uint64_t(M) * uint64_t(hidden >> 6u) * 4ull;
+        x_sa_off = (x_i8_bytes + 15ull) & ~15ull;
+        x_suma_off = x_sa_off + ((sa_bytes + 15ull) & ~15ull);
+        DenseArgs qa{M, 0u, hidden, 0u};
+        [enc setComputePipelineState:as_pso(pso_.quantize_act_i8_g64)];
+        [enc setBuffer:bX offset:x_off atIndex:0];
+        [enc setBuffer:bSlotOut offset:0 atIndex:1];
+        [enc setBuffer:bSlotOut offset:x_sa_off atIndex:2];
+        [enc setBuffer:bSlotOut offset:x_suma_off atIndex:3];
+        [enc setBytes:&qa length:sizeof(qa) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(hidden >> 6u, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    // Wave 3 (concurrent): shared_down || moe_gate_up_gemv (|| moe_gate_up_nax)
+    // shared_down reads sh_mid -> writes sh_out (and optionally prefill_sc if M>=16);
+    // moe_gate_up reads x / moe_sc.slot_out -> writes moe_sc.mid_out (disjoint experts, never touches prefill_sc!).
+    if (has_shared) {
+        encode_shared_linear(sh_mid_buf, sh_mid_off, shared_down, sh_out_buf, sh_out_off);
+    }
+
+    MoeExpertArgs ea{hidden, inter, num_experts, nax_thresh};
+    [enc setComputePipelineState:as_pso(is_6b ? pso_.moe_gu_a6_gemv : pso_.moe_gu_a8_gemv)];
+    [enc setBuffer:bX offset:x_off atIndex:0];
+    [enc setBuffer:bW offset:w_experts_gu.data_offset atIndex:1];
+    [enc setBuffer:bW offset:w_experts_gu.sb_offset atIndex:2];
+    [enc setBuffer:bOffsets offset:0 atIndex:3];
+    [enc setBuffer:bSortedSlot offset:0 atIndex:4];
+    [enc setBuffer:bActGemv offset:0 atIndex:5];
+    [enc setBuffer:bMid offset:0 atIndex:6];
+    [enc setBytes:&ea length:sizeof(ea) atIndex:7];
+    [enc dispatchThreadgroupsWithIndirectBuffer:bIndirect indirectBufferOffset:0
+                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    if (use_nax) {
+        void* p_gu_nax = use_nax_m16
+            ? (is_6b ? pso_.moe_gu_a6_nax_preq_m16 : pso_.moe_gu_a8_nax_preq_m16)
+            : (is_6b ? pso_.moe_gu_a6_nax_preq     : pso_.moe_gu_a8_nax_preq);
+        [enc setComputePipelineState:as_pso(p_gu_nax)];
+        [enc setBuffer:bSlotOut offset:0 atIndex:0];
+        [enc setBuffer:bActNax offset:0 atIndex:5];
+        [enc setBuffer:bSlotOut offset:x_sa_off atIndex:7];
+        [enc setBuffer:bSlotOut offset:x_suma_off atIndex:8];
+        [enc setBytes:&ea length:sizeof(ea) atIndex:9];
+        [enc dispatchThreadgroupsWithIndirectBuffer:bIndirect indirectBufferOffset:6 * 4
+                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    // Wave 4 (concurrent): moe_down_gemv (|| moe_down_nax) — disjoint active experts & output slots
+    [enc setComputePipelineState:as_pso(is_6b ? pso_.moe_dn_a6_gemv : pso_.moe_dn_a8_gemv)];
+    [enc setBuffer:bMid offset:0 atIndex:0];
+    [enc setBuffer:bWdn offset:w_experts_dn.data_offset atIndex:1];
+    [enc setBuffer:bWdn offset:w_experts_dn.sb_offset atIndex:2];
+    [enc setBuffer:bOffsets offset:0 atIndex:3];
+    [enc setBuffer:bSortedSlot offset:0 atIndex:4];
+    [enc setBuffer:bSortedW offset:0 atIndex:5];
+    [enc setBuffer:bActGemv offset:0 atIndex:6];
+    [enc setBuffer:bSlotOut offset:0 atIndex:7];
+    [enc setBytes:&ea length:sizeof(ea) atIndex:8];
+    [enc dispatchThreadgroupsWithIndirectBuffer:bIndirect indirectBufferOffset:3 * 4
+                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+    if (use_nax) {
+        void* p_dn_nax = use_nax_m16
+            ? (is_6b ? pso_.moe_dn_a6_nax_m16 : pso_.moe_dn_a8_nax_m16)
+            : (is_6b ? pso_.moe_dn_a6_nax     : pso_.moe_dn_a8_nax);
+        [enc setComputePipelineState:as_pso(p_dn_nax)];
+        [enc setBuffer:bActNax offset:0 atIndex:6];
+        [enc dispatchThreadgroupsWithIndirectBuffer:bIndirect indirectBufferOffset:9 * 4
+                              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    // Wave 5: Vectorized uint4 deterministic gather + shared_gate * shared_out -> y
+    MoeGatherArgs ga{M, hidden, top_k, has_shared ? 1u : 0u};
+    id<MTLBuffer> bShOut = (__bridge id<MTLBuffer>)(has_shared ? sh_out_buf : y_buf);
+    const uint32_t gather_vecs = (hidden + 7u) >> 3u;
+    const uint32_t gather_tg = std::min<uint32_t>(64u, std::max<uint32_t>(1u, gather_vecs));
+    [enc setComputePipelineState:as_pso(pso_.moe_gather_add_shared)];
+    [enc setBuffer:bSlotOut offset:0 atIndex:0];
+    [enc setBuffer:bShOut offset:(has_shared ? sh_out_off : 0) atIndex:1];
+    [enc setBuffer:bSgOut offset:0 atIndex:2];
+    [enc setBuffer:bY offset:y_off atIndex:3];
+    [enc setBytes:&ga length:sizeof(ga) atIndex:4];
+    [enc dispatchThreads:MTLSizeMake(gather_vecs, M, 1) threadsPerThreadgroup:MTLSizeMake(gather_tg, 1, 1)];
 }
 
 void KernelDispatcher::encode_bf16_linear(
@@ -295,6 +578,7 @@ void KernelDispatcher::encode_bf16_linear(
     uint32_t M,
     bool out_is_f32
 ) const {
+    if (M == 0u) return;
     const uint32_t N = static_cast<uint32_t>(weight.entry->shape[0]);
     const uint32_t K = static_cast<uint32_t>(weight.entry->shape[1]);
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
@@ -305,7 +589,7 @@ void KernelDispatcher::encode_bf16_linear(
     Bf16GemmArgs args{M, N, K, out_is_f32 ? 1u : 0u};
 
     if (M <= 4u) {
-        [enc setComputePipelineState:pso(ctx_, (M == 1u) ? "hm_bf16_gemv_m1" : "hm_bf16_gemv_m4")];
+        [enc setComputePipelineState:as_pso((M == 1u) ? pso_.bf16_gemv_m1 : pso_.bf16_gemv_m4)];
         [enc setBuffer:bX offset:x_off atIndex:0];
         [enc setBuffer:bW offset:weight.data_offset atIndex:1];
         [enc setBuffer:bYbf offset:(y_bf16_buf ? y_bf16_off : 0) atIndex:2];
@@ -315,7 +599,7 @@ void KernelDispatcher::encode_bf16_linear(
     } else {
         const bool m16 = (M <= 32u);
         const uint32_t bm = m16 ? 16u : 64u;
-        [enc setComputePipelineState:pso(ctx_, m16 ? "hm_bf16_nax_m16" : "hm_bf16_nax_m64")];
+        [enc setComputePipelineState:as_pso(m16 ? pso_.bf16_nax_m16 : pso_.bf16_nax_m64)];
         [enc setBuffer:bX offset:x_off atIndex:0];
         [enc setBuffer:bW offset:weight.data_offset atIndex:1];
         [enc setBuffer:bYbf offset:(y_bf16_buf ? y_bf16_off : 0) atIndex:2];
@@ -337,9 +621,10 @@ void KernelDispatcher::encode_rmsnorm(
     float eps,
     bool add_one
 ) const {
+    if (M == 0u || total_dim == 0u || group_size == 0u) return;
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
     RmsNormArgs args{M, total_dim, group_size, eps, add_one ? 1u : 0u};
-    [enc setComputePipelineState:pso(ctx_, "hm_rmsnorm_bf16")];
+    [enc setComputePipelineState:as_pso(pso_.rmsnorm_bf16)];
     [enc setBuffer:(__bridge id<MTLBuffer>)x_buf offset:x_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)norm_w.mtl_buffer_raw offset:norm_w.data_offset atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)y_buf offset:y_off atIndex:2];
@@ -359,10 +644,11 @@ void KernelDispatcher::encode_hc_post_down_inject(
     uint32_t hc_count,
     uint32_t hc_lowrank
 ) const {
+    if (M == 0u || hc_count == 0u) return;
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
     HcArgs hca{M, hidden, hc_count, hc_lowrank};
     uint32_t hi = has_inject ? 1u : 0u;
-    [enc setComputePipelineState:pso(ctx_, "hm_hc_post_down_inject")];
+    [enc setComputePipelineState:as_pso(pso_.hc_post_down_inject)];
     [enc setBuffer:(__bridge id<MTLBuffer>)down_inject_buf offset:di_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)down_act_buf offset:da_off atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)(inject_w_buf ? inject_w_buf : down_act_buf)
@@ -382,9 +668,10 @@ void KernelDispatcher::encode_hc_mix_streams(
     uint32_t hidden,
     uint32_t hc_count
 ) const {
+    if (M == 0u || hidden == 0u || hc_count == 0u) return;
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
     HcArgs hca{M, hidden, hc_count, 256u};
-    [enc setComputePipelineState:pso(ctx_, "hm_hc_mix_streams")];
+    [enc setComputePipelineState:as_pso(pso_.hc_mix_streams)];
     [enc setBuffer:(__bridge id<MTLBuffer>)up_logits_buf offset:up_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)h_norm_buf offset:hn_off atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)mixed_out_buf offset:out_off atIndex:2];
@@ -401,14 +688,118 @@ void KernelDispatcher::encode_hc_inject_residual(
     uint32_t hidden,
     uint32_t hc_count
 ) const {
+    if (M == 0u || hidden == 0u || hc_count == 0u) return;
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
     HcArgs hca{M, hidden, hc_count, 256u};
-    [enc setComputePipelineState:pso(ctx_, "hm_hc_inject_residual")];
+    [enc setComputePipelineState:as_pso(pso_.hc_inject_residual)];
     [enc setBuffer:(__bridge id<MTLBuffer>)h_streams_buf offset:h_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)block_out_buf offset:blk_off atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)inject_w_buf offset:iw_off atIndex:2];
     [enc setBytes:&hca length:sizeof(hca) atIndex:3];
     [enc dispatchThreads:MTLSizeMake(hidden, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+}
+
+void KernelDispatcher::encode_hc_down_inject_fused(
+    void* mtl_encoder_raw,
+    void* h_norm_buf, uint64_t hn_off,
+    const LoadedTensor& mix_down_inject,
+    void* down_act_buf, uint64_t da_off,
+    void* inject_w_buf, uint64_t iw_off,
+    uint32_t M,
+    bool has_inject,
+    uint32_t /*hidden*/,
+    uint32_t hc_count,
+    uint32_t hc_lowrank
+) const {
+    if (M == 0u || hc_count == 0u) return;
+    if (mix_down_inject.entry->dtype != DType::BF16 || mix_down_inject.entry->shape.size() != 2) {
+        throw std::runtime_error("encode_hc_down_inject_fused requires 2D BF16 tensor: " + mix_down_inject.entry->name);
+    }
+    const uint32_t N = static_cast<uint32_t>(mix_down_inject.entry->shape[0]);
+    const uint32_t K = static_cast<uint32_t>(mix_down_inject.entry->shape[1]);
+
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
+    id<MTLBuffer> bX = (__bridge id<MTLBuffer>)h_norm_buf;
+    id<MTLBuffer> bW = (__bridge id<MTLBuffer>)mix_down_inject.mtl_buffer_raw;
+    id<MTLBuffer> bDa = (__bridge id<MTLBuffer>)down_act_buf;
+    id<MTLBuffer> bIw = (__bridge id<MTLBuffer>)(inject_w_buf ? inject_w_buf : down_act_buf);
+    const uint64_t iw_bind_off = inject_w_buf ? iw_off : 0ull;
+
+    HcDownInjectArgs args{M, N, K, hc_count, hc_lowrank, has_inject ? 1u : 0u, 0u, 0u};
+
+    if (M <= 8u) {
+        void* p = (M == 1u) ? pso_.hc_down_inject_fused_m1
+                : (M <= 4u) ? pso_.hc_down_inject_fused_m4
+                            : pso_.hc_down_inject_fused_m8;
+        [enc setComputePipelineState:as_pso(p)];
+        [enc setBuffer:bX offset:hn_off atIndex:0];
+        [enc setBuffer:bW offset:mix_down_inject.data_offset atIndex:1];
+        [enc setBuffer:bDa offset:da_off atIndex:2];
+        [enc setBuffer:bIw offset:iw_bind_off atIndex:3];
+        [enc setBytes:&args length:sizeof(args) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else {
+        const bool m16 = (M <= 32u);
+        const uint32_t bm = m16 ? 16u : 64u;
+        [enc setComputePipelineState:as_pso(m16 ? pso_.hc_down_inject_fused_nax_m16 : pso_.hc_down_inject_fused_nax_m64)];
+        [enc setBuffer:bX offset:hn_off atIndex:0];
+        [enc setBuffer:bW offset:mix_down_inject.data_offset atIndex:1];
+        [enc setBuffer:bDa offset:da_off atIndex:2];
+        [enc setBuffer:bIw offset:iw_bind_off atIndex:3];
+        [enc setBytes:&args length:sizeof(args) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + bm - 1u) / bm, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+}
+
+void KernelDispatcher::encode_hc_up_mix_fused(
+    void* mtl_encoder_raw,
+    void* down_act_buf, uint64_t da_off,
+    const LoadedTensor& mix_up,
+    void* h_norm_buf, uint64_t hn_off,
+    void* mixed_out_buf, uint64_t out_off,
+    uint32_t M,
+    uint32_t hidden,
+    uint32_t hc_count,
+    uint32_t /*hc_lowrank*/
+) const {
+    if (M == 0u || hidden == 0u || hc_count == 0u) return;
+    if (mix_up.entry->dtype != DType::BF16 || mix_up.entry->shape.size() != 2) {
+        throw std::runtime_error("encode_hc_up_mix_fused requires 2D BF16 tensor: " + mix_up.entry->name);
+    }
+    const uint32_t K = static_cast<uint32_t>(mix_up.entry->shape[1]);
+
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
+    id<MTLBuffer> bDa = (__bridge id<MTLBuffer>)down_act_buf;
+    id<MTLBuffer> bW = (__bridge id<MTLBuffer>)mix_up.mtl_buffer_raw;
+    id<MTLBuffer> bHn = (__bridge id<MTLBuffer>)h_norm_buf;
+    id<MTLBuffer> bOut = (__bridge id<MTLBuffer>)mixed_out_buf;
+
+    HcUpMixArgs args{M, hidden, K, hc_count};
+
+    if (M <= 8u) {
+        void* p = (M == 1u) ? pso_.hc_up_mix_fused_m1
+                : (M <= 4u) ? pso_.hc_up_mix_fused_m4
+                            : pso_.hc_up_mix_fused_m8;
+        [enc setComputePipelineState:as_pso(p)];
+        [enc setBuffer:bDa offset:da_off atIndex:0];
+        [enc setBuffer:bW offset:mix_up.data_offset atIndex:1];
+        [enc setBuffer:bHn offset:hn_off atIndex:2];
+        [enc setBuffer:bOut offset:out_off atIndex:3];
+        [enc setBytes:&args length:sizeof(args) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((hidden + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    } else {
+        const bool m16 = (M <= 32u);
+        const uint32_t bm = m16 ? 16u : 64u;
+        [enc setComputePipelineState:as_pso(m16 ? pso_.hc_up_mix_fused_nax_m16 : pso_.hc_up_mix_fused_nax_m64)];
+        [enc setBuffer:bDa offset:da_off atIndex:0];
+        [enc setBuffer:bW offset:mix_up.data_offset atIndex:1];
+        [enc setBuffer:bHn offset:hn_off atIndex:2];
+        [enc setBuffer:bOut offset:out_off atIndex:3];
+        [enc setBytes:&args length:sizeof(args) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake((hidden + 63u) / 64u, (M + bm - 1u) / bm, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
 }
 
 void KernelDispatcher::encode_swiglu_split(
@@ -418,10 +809,11 @@ void KernelDispatcher::encode_swiglu_split(
     uint32_t M,
     uint32_t inter
 ) const {
+    if (M == 0u || inter == 0u) return;
     struct SwigluArgs { uint32_t M, inter, _p0, _p1; };
     SwigluArgs args{M, inter, 0u, 0u};
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
-    [enc setComputePipelineState:pso(ctx_, "hm_swiglu_split_bf16")];
+    [enc setComputePipelineState:as_pso(pso_.swiglu_split_bf16)];
     [enc setBuffer:(__bridge id<MTLBuffer>)gate_up_buf offset:gate_up_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)out_buf offset:out_off atIndex:1];
     [enc setBytes:&args length:sizeof(args) atIndex:2];
@@ -444,11 +836,12 @@ void KernelDispatcher::encode_gdn_core(
     uint32_t M,
     float eps
 ) const {
+    if (M == 0u) return;
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
     constexpr uint32_t CONV_DIM = 8192u, QKVZ_DIM = 12288u, NK = 16u, NV = 32u, HD = 128u;
 
     GdnConvArgs ca{M, CONV_DIM, QKVZ_DIM, 4u};
-    [enc setComputePipelineState:pso(ctx_, "hm_gdn_conv1d_silu")];
+    [enc setComputePipelineState:as_pso(pso_.gdn_conv1d_silu)];
     [enc setBuffer:(__bridge id<MTLBuffer>)qkvz_buf offset:qkvz_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)conv_w.mtl_buffer_raw offset:conv_w.data_offset atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)conv_state_buf offset:conv_state_off atIndex:2];
@@ -456,8 +849,10 @@ void KernelDispatcher::encode_gdn_core(
     [enc setBytes:&ca length:sizeof(ca) atIndex:4];
     [enc dispatchThreads:MTLSizeMake(CONV_DIM, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
     GdnStepArgs sa{M, NK, NV, HD, CONV_DIM, 64u, eps, 0u};
-    [enc setComputePipelineState:pso(ctx_, "hm_gdn_delta_recurrent")];
+    [enc setComputePipelineState:as_pso(pso_.gdn_delta_recurrent)];
     [enc setBuffer:(__bridge id<MTLBuffer>)qkv_conv_scratch offset:qkv_conv_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)ab_buf offset:ab_off atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)a_log.mtl_buffer_raw offset:a_log.data_offset atIndex:2];
@@ -467,14 +862,46 @@ void KernelDispatcher::encode_gdn_core(
     [enc setBytes:&sa length:sizeof(sa) atIndex:6];
     [enc dispatchThreadgroups:MTLSizeMake(4, NV, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
     GdnNormGateArgs nga{M, NV, HD, QKVZ_DIM, CONV_DIM, eps, 0u, 0u};
-    [enc setComputePipelineState:pso(ctx_, "hm_gdn_rmsnorm_gated")];
+    [enc setComputePipelineState:as_pso(pso_.gdn_rmsnorm_gated)];
     [enc setBuffer:(__bridge id<MTLBuffer>)core_out_scratch offset:core_out_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)qkvz_buf offset:qkvz_off atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)norm_w.mtl_buffer_raw offset:norm_w.data_offset atIndex:2];
     [enc setBuffer:(__bridge id<MTLBuffer>)y_out_buf offset:y_out_off atIndex:3];
     [enc setBytes:&nga length:sizeof(nga) atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake(NV, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
+void KernelDispatcher::encode_gdn_delta_wy_prefill(
+    void* mtl_encoder_raw,
+    void* qkv_conv_buf, uint64_t qkv_conv_off,
+    void* ab_buf, uint64_t ab_off,
+    const LoadedTensor& a_log,
+    const LoadedTensor& dt_bias,
+    void* s_state_buf, uint64_t s_state_off,
+    void* core_out_buf, uint64_t core_out_off,
+    uint32_t M,
+    float eps,
+    uint32_t num_k_heads,
+    uint32_t num_v_heads,
+    uint32_t head_dim,
+    uint32_t conv_dim,
+    uint32_t ab_stride
+) const {
+    if (M == 0u) return;
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
+    GdnStepArgs sa{M, num_k_heads, num_v_heads, head_dim, conv_dim, ab_stride, eps, 0u};
+    [enc setComputePipelineState:as_pso(pso_.gdn_delta_wy_prefill)];
+    [enc setBuffer:(__bridge id<MTLBuffer>)qkv_conv_buf offset:qkv_conv_off atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)ab_buf offset:ab_off atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)a_log.mtl_buffer_raw offset:a_log.data_offset atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)dt_bias.mtl_buffer_raw offset:dt_bias.data_offset atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)s_state_buf offset:s_state_off atIndex:4];
+    [enc setBuffer:(__bridge id<MTLBuffer>)core_out_buf offset:core_out_off atIndex:5];
+    [enc setBytes:&sa length:sizeof(sa) atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(4, num_v_heads, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 }
 
 } // namespace hm

@@ -88,7 +88,7 @@ struct QsaIdxScoreArgs {
     uint32_t index_head_dim;
     uint32_t compress_ratio;
     uint32_t group_budget;
-    uint32_t _pad;
+    uint32_t append_tail;
 };
 static_assert(sizeof(QsaIdxScoreArgs) == 32);
 
@@ -114,8 +114,8 @@ struct ArgmaxArgs {
 };
 static_assert(sizeof(ArgmaxArgs) == 16);
 
-inline id<MTLComputePipelineState> pso(const MetalContext& ctx, const char* name) {
-    return (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw(name);
+inline id<MTLComputePipelineState> bridge_pso(void* raw) {
+    return (__bridge id<MTLComputePipelineState>)raw;
 }
 
 inline void fill_rope_inv_freq(float out[32], uint32_t rotary_dim, double rope_theta) {
@@ -135,7 +135,22 @@ inline void fill_rope_inv_freq(float out[32], uint32_t rotary_dim, double rope_t
 
 } // namespace
 
-QsaPleDispatcher::QsaPleDispatcher(const MetalContext& ctx) : ctx_(ctx) {}
+QsaPleDispatcher::QsaPleDispatcher(const MetalContext& ctx)
+    : ctx_(ctx),
+      pso_embed_hc4_(ctx_.mtl_pipeline_raw("hm_embed_tokens_to_hc4")),
+      pso_embed_bf16_(ctx_.mtl_pipeline_raw("hm_embed_tokens_bf16")),
+      pso_ple_ngram_gather_(ctx_.mtl_pipeline_raw("hm_ple_ngram_gather")),
+      pso_ple_gate_bf16_(ctx_.mtl_pipeline_raw("hm_ple_gate_bf16")),
+      pso_ple_dilated_conv1d_add_(ctx_.mtl_pipeline_raw("hm_ple_dilated_conv1d_add")),
+      pso_qsa_prep_qkv_rope_(ctx_.mtl_pipeline_raw("hm_qsa_prep_qkv_rope")),
+      pso_qsa_indexer_compress_(ctx_.mtl_pipeline_raw("hm_qsa_indexer_compress")),
+      pso_qsa_indexer_score_(ctx_.mtl_pipeline_raw("hm_qsa_indexer_score")),
+      pso_qsa_indexer_topk512_(ctx_.mtl_pipeline_raw("hm_qsa_indexer_topk512")),
+      pso_qsa_indexer_score_topk_fused_(ctx_.mtl_pipeline_raw("hm_qsa_indexer_score_topk_fused")),
+      pso_qsa_attn_bf16_gated_(ctx_.mtl_pipeline_raw("hm_qsa_attn_bf16_gated")),
+      pso_qsa_attn_bf16_splitk_(ctx_.mtl_pipeline_raw("hm_qsa_attn_bf16_splitk")),
+      pso_qsa_attn_splitk_reduce_gated_(ctx_.mtl_pipeline_raw("hm_qsa_attn_splitk_reduce_gated")),
+      pso_argmax_f32_(ctx_.mtl_pipeline_raw("hm_argmax_f32")) {}
 
 void QsaPleDispatcher::encode_embed_tokens_to_hc4(
     void* mtl_encoder_raw,
@@ -147,12 +162,12 @@ void QsaPleDispatcher::encode_embed_tokens_to_hc4(
     uint32_t hc_count,
     uint32_t vocab_size
 ) const {
-    if (M == 0u) return;
+    if (M == 0u || hidden == 0u) return;
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
     EmbedArgs args{M, hidden, hc_count, vocab_size};
     const uint32_t n_vec = (hidden + 7u) / 8u;
 
-    [enc setComputePipelineState:pso(ctx_, "hm_embed_tokens_to_hc4")];
+    [enc setComputePipelineState:bridge_pso(pso_embed_hc4_)];
     [enc setBuffer:(__bridge id<MTLBuffer>)token_ids_buf offset:token_ids_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)embed_tokens.mtl_buffer_raw offset:embed_tokens.data_offset atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)h_streams_buf offset:h_streams_off atIndex:2];
@@ -169,12 +184,12 @@ void QsaPleDispatcher::encode_embed_tokens_bf16(
     uint32_t hidden,
     uint32_t vocab_size
 ) const {
-    if (M == 0u) return;
+    if (M == 0u || hidden == 0u) return;
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
     EmbedArgs args{M, hidden, 1u, vocab_size};
     const uint32_t n_vec = (hidden + 7u) / 8u;
 
-    [enc setComputePipelineState:pso(ctx_, "hm_embed_tokens_bf16")];
+    [enc setComputePipelineState:bridge_pso(pso_embed_bf16_)];
     [enc setBuffer:(__bridge id<MTLBuffer>)token_ids_buf offset:token_ids_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)embed_tokens.mtl_buffer_raw offset:embed_tokens.data_offset atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)out_buf offset:out_off atIndex:2];
@@ -200,10 +215,14 @@ void QsaPleDispatcher::encode_ple_ngram_gather(
     if (ngram_size < 2u || (ngram_size - 1u) * heads_per_ngram > 64u) {
         throw std::invalid_argument("Unsupported PLE ngram_size / heads_per_ngram configuration");
     }
+    if (!ple_table.mtl_buffer_raw) {
+        throw std::invalid_argument(
+            "encode_ple_ngram_gather: ple_table.mtl_buffer_raw is null (ple.bin is not GPU-mapped)");
+    }
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
     PleGatherArgs args{M, eos_token_id, ngram_size, heads_per_ngram, head_dim, ngram_size - 1u};
 
-    [enc setComputePipelineState:pso(ctx_, "hm_ple_ngram_gather")];
+    [enc setComputePipelineState:bridge_pso(pso_ple_ngram_gather_)];
     [enc setBuffer:(__bridge id<MTLBuffer>)token_history_buf offset:token_history_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)layer_multipliers.mtl_buffer_raw offset:layer_multipliers.data_offset atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)ngram_heads_vocab_sizes.mtl_buffer_raw offset:ngram_heads_vocab_sizes.data_offset atIndex:2];
@@ -236,7 +255,7 @@ void QsaPleDispatcher::encode_ple_gate_and_dilated_conv(
 
     // 1. PLE norm_key, norm_query, signed-sqrt gate, sigmoid*value, norm_conv
     PleGateArgs ga{M, hidden, hc_count, kv_stride, eps, 0u};
-    [enc setComputePipelineState:pso(ctx_, "hm_ple_gate_bf16")];
+    [enc setComputePipelineState:bridge_pso(pso_ple_gate_bf16_)];
     [enc setBuffer:(__bridge id<MTLBuffer>)kv_proj_out_buf offset:kv_proj_out_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)h_streams_buf offset:h_streams_off atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)norm_key.mtl_buffer_raw offset:norm_key.data_offset atIndex:2];
@@ -247,9 +266,12 @@ void QsaPleDispatcher::encode_ple_gate_and_dilated_conv(
     [enc setBytes:&ga length:sizeof(ga) atIndex:7];
     [enc dispatchThreadgroups:MTLSizeMake(hc_count, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+    // Concurrent-safe barrier: dilated conv reads gated_val & gated_val_norm written above.
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
     // 2. Causal dilated depthwise conv1d (k=4, d=3, state_len=9) + SiLU + residual add to h_streams
     PleConvArgs ca{M, channels, 4u, 3u};
-    [enc setComputePipelineState:pso(ctx_, "hm_ple_dilated_conv1d_add")];
+    [enc setComputePipelineState:bridge_pso(pso_ple_dilated_conv1d_add_)];
     [enc setBuffer:(__bridge id<MTLBuffer>)sc.gated_val offset:sc.gated_val_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)sc.gated_val_norm offset:sc.gated_val_norm_off atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)conv_w.mtl_buffer_raw offset:conv_w.data_offset atIndex:2];
@@ -301,7 +323,7 @@ void QsaPleDispatcher::encode_qsa_prep_qkv_rope(
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
     const uint32_t total_items = num_q_heads + num_kv_heads + index_n_heads + 1u; // 23
 
-    [enc setComputePipelineState:pso(ctx_, "hm_qsa_prep_qkv_rope")];
+    [enc setComputePipelineState:bridge_pso(pso_qsa_prep_qkv_rope_)];
     [enc setBuffer:(__bridge id<MTLBuffer>)qkv_idx_buf offset:qkv_idx_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)q_norm.mtl_buffer_raw offset:q_norm.data_offset atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)k_norm.mtl_buffer_raw offset:k_norm.data_offset atIndex:2];
@@ -369,7 +391,7 @@ void QsaPleDispatcher::encode_qsa_indexer_compress_and_score(
     cargs.eps = eps;
     fill_rope_inv_freq(cargs.inv_freq, rope_cfg.rotary_dim, rope_cfg.rope_theta);
 
-    [enc setComputePipelineState:pso(ctx_, "hm_qsa_indexer_compress")];
+    [enc setComputePipelineState:bridge_pso(pso_qsa_indexer_compress_)];
     [enc setBuffer:(__bridge id<MTLBuffer>)sc.k_idx_raw_buf offset:sc.k_idx_raw_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)k_idx_norm.mtl_buffer_raw offset:k_idx_norm.data_offset atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)(rope_pos_3d_buf ? rope_pos_3d_buf : sc.k_idx_raw_buf)
@@ -381,6 +403,9 @@ void QsaPleDispatcher::encode_qsa_indexer_compress_and_score(
     [enc dispatchThreadgroups:MTLSizeMake(std::max(1u, new_blocks), 1, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+    // Concurrent-safe barrier: indexer scoring reads cache.idx_k_comp written by compress.
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
     // 2. Score causal blocks & select top-K (512) blocks (+ optional unfinished tail block slot K)
     QsaIdxScoreArgs sargs{
         M, past_len, total_blocks, index_n_heads, index_head_dim, compress_ratio,
@@ -391,7 +416,7 @@ void QsaPleDispatcher::encode_qsa_indexer_compress_and_score(
                               (force_two_pass_indexer || (M <= 8u && total_blocks > 2048u));
 
     if (use_two_pass) {
-        [enc setComputePipelineState:pso(ctx_, "hm_qsa_indexer_score")];
+        [enc setComputePipelineState:bridge_pso(pso_qsa_indexer_score_)];
         [enc setBuffer:(__bridge id<MTLBuffer>)sc.q_idx_buf offset:sc.q_idx_off atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)cache.idx_k_comp offset:cache.idx_k_comp_off atIndex:1];
         [enc setBuffer:(__bridge id<MTLBuffer>)sc.idx_scores offset:sc.idx_scores_off atIndex:2];
@@ -399,13 +424,16 @@ void QsaPleDispatcher::encode_qsa_indexer_compress_and_score(
         [enc dispatchThreadgroups:MTLSizeMake((total_blocks + 31u) / 32u, M, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        [enc setComputePipelineState:pso(ctx_, "hm_qsa_indexer_topk512")];
+        // Concurrent-safe barrier: topk512 reads sc.idx_scores written by score pass.
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        [enc setComputePipelineState:bridge_pso(pso_qsa_indexer_topk512_)];
         [enc setBuffer:(__bridge id<MTLBuffer>)sc.idx_scores offset:sc.idx_scores_off atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)sc.topk_blocks offset:sc.topk_blocks_off atIndex:1];
         [enc setBytes:&sargs length:sizeof(sargs) atIndex:2];
         [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     } else {
-        [enc setComputePipelineState:pso(ctx_, "hm_qsa_indexer_score_topk_fused")];
+        [enc setComputePipelineState:bridge_pso(pso_qsa_indexer_score_topk_fused_)];
         [enc setBuffer:(__bridge id<MTLBuffer>)sc.q_idx_buf offset:sc.q_idx_off atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)cache.idx_k_comp offset:cache.idx_k_comp_off atIndex:1];
         [enc setBuffer:(__bridge id<MTLBuffer>)sc.topk_blocks offset:sc.topk_blocks_off atIndex:2];
@@ -456,7 +484,7 @@ void QsaPleDispatcher::encode_qsa_attn_bf16_gated(
     };
 
     if (num_splits <= 1u) {
-        [enc setComputePipelineState:pso(ctx_, "hm_qsa_attn_bf16_gated")];
+        [enc setComputePipelineState:bridge_pso(pso_qsa_attn_bf16_gated_)];
         [enc setBuffer:(__bridge id<MTLBuffer>)sc.q_buf offset:sc.q_off atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)sc.gate_buf offset:sc.gate_off atIndex:1];
         [enc setBuffer:(__bridge id<MTLBuffer>)cache.k_cache offset:cache.k_cache_off atIndex:2];
@@ -467,7 +495,7 @@ void QsaPleDispatcher::encode_qsa_attn_bf16_gated(
         [enc setBytes:&args length:sizeof(args) atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(num_kv_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     } else {
-        [enc setComputePipelineState:pso(ctx_, "hm_qsa_attn_bf16_splitk")];
+        [enc setComputePipelineState:bridge_pso(pso_qsa_attn_bf16_splitk_)];
         [enc setBuffer:(__bridge id<MTLBuffer>)sc.q_buf offset:sc.q_off atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)cache.k_cache offset:cache.k_cache_off atIndex:1];
         [enc setBuffer:(__bridge id<MTLBuffer>)cache.v_cache offset:cache.v_cache_off atIndex:2];
@@ -479,7 +507,10 @@ void QsaPleDispatcher::encode_qsa_attn_bf16_gated(
         [enc dispatchThreadgroups:MTLSizeMake(num_splits, num_kv_heads, M)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        [enc setComputePipelineState:pso(ctx_, "hm_qsa_attn_splitk_reduce_gated")];
+        // Concurrent-safe barrier: splitk reduce reads splitk_o & splitk_ml written by splitk pass.
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+        [enc setComputePipelineState:bridge_pso(pso_qsa_attn_splitk_reduce_gated_)];
         [enc setBuffer:(__bridge id<MTLBuffer>)sc.splitk_o offset:sc.splitk_o_off atIndex:0];
         [enc setBuffer:(__bridge id<MTLBuffer>)sc.splitk_ml offset:sc.splitk_ml_off atIndex:1];
         [enc setBuffer:(__bridge id<MTLBuffer>)sc.gate_buf offset:sc.gate_off atIndex:2];
@@ -501,7 +532,7 @@ void QsaPleDispatcher::encode_argmax_f32(
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
     ArgmaxArgs args{M, vocab_size, (out_vals_buf != nullptr) ? 1u : 0u, 0u};
 
-    [enc setComputePipelineState:pso(ctx_, "hm_argmax_f32")];
+    [enc setComputePipelineState:bridge_pso(pso_argmax_f32_)];
     [enc setBuffer:(__bridge id<MTLBuffer>)logits_f32_buf offset:logits_f32_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)out_ids_buf offset:out_ids_off atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)(out_vals_buf ? out_vals_buf : out_ids_buf)

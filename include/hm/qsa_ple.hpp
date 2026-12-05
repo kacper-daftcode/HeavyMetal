@@ -198,6 +198,22 @@ public:
 
 private:
     const MetalContext& ctx_;
+
+    // Eagerly cached MTLComputePipelineState handles (opaque void*, owned by ctx_)
+    void* pso_embed_hc4_ = nullptr;
+    void* pso_embed_bf16_ = nullptr;
+    void* pso_ple_ngram_gather_ = nullptr;
+    void* pso_ple_gate_bf16_ = nullptr;
+    void* pso_ple_dilated_conv1d_add_ = nullptr;
+    void* pso_qsa_prep_qkv_rope_ = nullptr;
+    void* pso_qsa_indexer_compress_ = nullptr;
+    void* pso_qsa_indexer_score_ = nullptr;
+    void* pso_qsa_indexer_topk512_ = nullptr;
+    void* pso_qsa_indexer_score_topk_fused_ = nullptr;
+    void* pso_qsa_attn_bf16_gated_ = nullptr;
+    void* pso_qsa_attn_bf16_splitk_ = nullptr;
+    void* pso_qsa_attn_splitk_reduce_gated_ = nullptr;
+    void* pso_argmax_f32_ = nullptr;
 };
 
 } // namespace hm
