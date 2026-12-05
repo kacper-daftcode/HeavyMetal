@@ -28,6 +28,9 @@ find_program(XCRUN_EXECUTABLE xcrun REQUIRED)
 # Compile all .metal shaders with -std=metal4.1 into a single heavymetal.metallib
 set(HM_METAL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/dequant_verify.metal
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/engine1_moe.metal
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/engine2_dense.metal
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/engine3_micro_gdn.metal
 )
 set(HM_METAL_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/common.metal
@@ -67,6 +70,7 @@ add_library(hm_core STATIC
     src/core/model_spec.cpp
     src/core/safetensors.cpp
     src/convert/converter.cpp
+    src/tokenizer/tokenizer.cpp
 )
 target_include_directories(hm_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -78,6 +82,7 @@ target_link_libraries(hm_core PUBLIC Threads::Threads)
 add_library(hm_metal STATIC
     src/metal/metal_context.mm
     src/metal/loader.mm
+    src/metal/kernels.mm
 )
 target_include_directories(hm_metal PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -108,8 +113,17 @@ if(HM_ENABLE_TESTS)
     target_link_libraries(test_quant PRIVATE hm_core)
     add_test(NAME test_quant COMMAND test_quant)
 
+    add_executable(test_tokenizer tests/test_tokenizer.cpp)
+    target_link_libraries(test_tokenizer PRIVATE hm_core)
+    add_test(NAME test_tokenizer COMMAND test_tokenizer)
+
     add_executable(test_metal_dequant tests/test_metal_dequant.mm)
     target_compile_options(test_metal_dequant PRIVATE -fobjc-arc)
     target_link_libraries(test_metal_dequant PRIVATE hm_metal)
     add_test(NAME test_metal_dequant COMMAND test_metal_dequant)
+
+    add_executable(test_m1_kernels tests/test_m1_kernels.mm)
+    target_compile_options(test_m1_kernels PRIVATE -fobjc-arc)
+    target_link_libraries(test_m1_kernels PRIVATE hm_metal)
+    add_test(NAME test_m1_kernels COMMAND test_m1_kernels)
 endif()

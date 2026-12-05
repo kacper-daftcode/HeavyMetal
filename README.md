@@ -4,6 +4,8 @@ Natywny silnik wnioskowania C++20 / Objective-C++20 + **Metal 4.1** zaprojektowa
 
 ## Architektura docelowa (fuzja pomiarów M5 Max + raportów RTX 5090 / 4× M5 Ultra)
 
+Pełna specyfikacja architektury, zmierzone liczby z krzemu i bramki jakościowej `v2`, schemat 5 silników Metal 4.1 oraz roadmapa M0–M6: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+
 - **Format wag (`HMQ v1`):** `Affine 6b/8b g=64` (domyślny: `KL = 0.01811`, `-7.3%` vs oficjalny FP8 W8A16, `~2×` niższy KL w `tools`) + tryb `--mode 8b` (`KL = 0.01621 = 1.06×` floor).
   - Routed MoE (`40L + MTP`): `Affine 6b g=64` w układzie `lo4+hi2` (`3 × uint4 = 48 B` / 64 wagi, zero rozłamów między słowami).
   - Dense trunk (`GDN`, `QSA`, `Shared`, `Indexer`, `PLE proj`, `MTP fc`) + `lm_head`: `Affine 8b g=64` (`4 × uint4 = 64 B` / 64 wagi) ze sklejonymi grupami Shared-X przy konwersji.
