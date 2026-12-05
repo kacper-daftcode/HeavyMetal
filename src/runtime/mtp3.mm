@@ -108,6 +108,15 @@ struct MtpHcWeights {
     LoadedTensor hc_norm;
     LoadedTensor mix_down_inject; // [260, 8192] or [256, 8192] for final mixer
     LoadedTensor mix_up;          // [8192, 256]
+
+    // On-the-fly Private Affine8 (g=64) quantized weights for fast M<=8 drafting
+    id<MTLBuffer> mix_down_inject_q = nil;
+    id<MTLBuffer> mix_down_inject_sb = nil;
+    QuantizedAffine8Matrix mix_down_inject_a8{};
+
+    id<MTLBuffer> mix_up_q = nil;
+    id<MTLBuffer> mix_up_sb = nil;
+    QuantizedAffine8Matrix mix_up_a8{};
 };
 
 struct MtpSlotCache {
@@ -158,15 +167,17 @@ void MtpBatchDispatcher::encode_mtp_broadcast_add_hc4(
 ) const {
     if (M == 0u || hidden == 0u || hc_count == 0u) return;
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
-    MtpBroadcastAddArgs args{M, hidden, hc_count, 0u};
+    const bool vec8_ok = ((hidden & 7u) == 0u) && (((e_off | hs_off | x_mtp_off) & 15ull) == 0ull);
+    const uint32_t grid_x = (hidden + 7u) >> 3u;
+    MtpBroadcastAddArgs args{M, hidden, hc_count, vec8_ok ? 0u : 1u};
 
     [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_mtp_broadcast_add_hc4_];
     [enc setBuffer:(__bridge id<MTLBuffer>)e_buf offset:e_off atIndex:0];
     [enc setBuffer:(__bridge id<MTLBuffer>)hs_buf offset:hs_off atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)x_mtp_buf offset:x_mtp_off atIndex:2];
     [enc setBytes:&args length:sizeof(args) atIndex:3];
-    [enc dispatchThreads:MTLSizeMake(hidden, M, 1)
-        threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(hidden, 128u), 1, 1)];
+    [enc dispatchThreads:MTLSizeMake(grid_x, M, 1)
+        threadsPerThreadgroup:MTLSizeMake(std::min<uint32_t>(grid_x, 128u), 1, 1)];
 }
 
 void MtpBatchDispatcher::encode_gdn_conv1d_silu_batched(
@@ -402,6 +413,10 @@ struct Mtp3Drafter::Impl {
     // Shared trunk weights
     LoadedTensor embed_tokens;
     LoadedTensor lm_head;
+    // On-the-fly Private Affine4 (g=64) draft lm_head (0 target KL loss, ~2x less DRAM!)
+    id<MTLBuffer> b_lm_head_q4 = nil;
+    id<MTLBuffer> b_lm_head_sb4 = nil;
+    QuantizedAffine4Matrix lm_head_a4{};
 
     // MTP pre-FC & projection weights
     LoadedTensor pre_fc_norm_embedding; // [2048] bf16 (group_size=2048, 1+w)
@@ -628,19 +643,35 @@ struct Mtp3Drafter::Impl {
         const MtpHcWeights& hc,
         bool has_inject,
         uint32_t M,
-        float eps
+        float eps,
+        bool skip_rmsnorm = false
     ) const {
-        kd->encode_rmsnorm(e_raw, (__bridge void*)b_h_streams, 0, hc.hc_norm,
-                           (__bridge void*)b_h_norm, 0, M, 8192, 2048, eps, true);
+        if (!skip_rmsnorm) {
+            kd->encode_rmsnorm(e_raw, (__bridge void*)b_h_streams, 0, hc.hc_norm,
+                               (__bridge void*)b_h_norm, 0, M, 8192, 2048, eps, true);
+            enc_barrier(e_raw);
+        }
+        if (M <= 8u && hc.mix_down_inject_a8.w_q_buf != nullptr) {
+            kd->encode_hc_down_inject_fused_a8(e_raw, (__bridge void*)b_h_norm, 0, hc.mix_down_inject_a8,
+                                               (__bridge void*)b_hc_down_act, 0,
+                                               has_inject ? (__bridge void*)b_hc_inj_w : nullptr, 0,
+                                               M, has_inject, 2048, 4, 256);
+        } else {
+            kd->encode_hc_down_inject_fused(e_raw, (__bridge void*)b_h_norm, 0, hc.mix_down_inject,
+                                            (__bridge void*)b_hc_down_act, 0,
+                                            has_inject ? (__bridge void*)b_hc_inj_w : nullptr, 0,
+                                            M, has_inject);
+        }
         enc_barrier(e_raw);
-        kd->encode_hc_down_inject_fused(e_raw, (__bridge void*)b_h_norm, 0, hc.mix_down_inject,
-                                        (__bridge void*)b_hc_down_act, 0,
-                                        has_inject ? (__bridge void*)b_hc_inj_w : nullptr, 0,
-                                        M, has_inject);
-        enc_barrier(e_raw);
-        kd->encode_hc_up_mix_fused(e_raw, (__bridge void*)b_hc_down_act, 0, hc.mix_up,
-                                   (__bridge void*)b_h_norm, 0,
-                                   (__bridge void*)b_x_mid, 0, M);
+        if (M <= 8u && hc.mix_up_a8.w_q_buf != nullptr) {
+            kd->encode_hc_up_mix_fused_a8(e_raw, (__bridge void*)b_hc_down_act, 0, hc.mix_up_a8,
+                                          (__bridge void*)b_h_norm, 0,
+                                          (__bridge void*)b_x_mid, 0, M, 2048, 4, 256);
+        } else {
+            kd->encode_hc_up_mix_fused(e_raw, (__bridge void*)b_hc_down_act, 0, hc.mix_up,
+                                       (__bridge void*)b_h_norm, 0,
+                                       (__bridge void*)b_x_mid, 0, M);
+        }
     }
 
     void encode_mlp_moe(
@@ -772,32 +803,43 @@ struct Mtp3Drafter::Impl {
         encode_linear_auto(e_raw, (__bridge void*)b_attn_out, 0, o_proj,
                            (__bridge void*)b_blk_out, 0, nullptr, 0, M, false, &pf_sc);
         enc_barrier(e_raw);
-        kd->encode_hc_inject_residual(e_raw, (__bridge void*)b_h_streams, 0,
-                                      (__bridge void*)b_blk_out, 0,
-                                      (__bridge void*)b_hc_inj_w, 0, M);
+        kd->encode_hc_inject_and_rmsnorm(e_raw, (__bridge void*)b_h_streams, 0,
+                                         (__bridge void*)b_blk_out, 0,
+                                         (__bridge void*)b_hc_inj_w, 0,
+                                         mlp_hc.hc_norm, (__bridge void*)b_h_norm, 0,
+                                         M, eps, 2048, 4);
         enc_barrier(e_raw);
 
-        encode_hc_pre(e_raw, mlp_hc, true, M, eps);
+        encode_hc_pre(e_raw, mlp_hc, true, M, eps, /*skip_rmsnorm=*/true);
         enc_barrier(e_raw);
         encode_mlp_moe(e_raw, moe_sc, pf_sc, M);
         enc_barrier(e_raw);
-        kd->encode_hc_inject_residual(e_raw, (__bridge void*)b_h_streams, 0,
-                                      (__bridge void*)b_blk_out, 0,
-                                      (__bridge void*)b_hc_inj_w, 0, M);
+        kd->encode_hc_inject_and_rmsnorm(e_raw, (__bridge void*)b_h_streams, 0,
+                                         (__bridge void*)b_blk_out, 0,
+                                         (__bridge void*)b_hc_inj_w, 0,
+                                         final_mixer.hc_norm, (__bridge void*)b_h_norm, 0,
+                                         M, eps, 2048, 4);
         enc_barrier(e_raw);
-        // NOTE: b_h_streams now holds y_mtp [M, 8192]!
+        // NOTE: b_h_streams now holds y_mtp [M, 8192] and b_h_norm holds final_mixer.hc_norm(y_mtp)!
 
         // Step 7: mtp.hyper_connection_mixer(y_mtp) -> out [M, 2048] -> lm_head(out) -> logits [M, vocab]
-        encode_hc_pre(e_raw, final_mixer, false, M, eps);
+        encode_hc_pre(e_raw, final_mixer, false, M, eps, /*skip_rmsnorm=*/true);
         enc_barrier(e_raw);
         // Note: do NOT pass pf_sc to lm_head (248320*2048 would exceed b_pf_w_bf16); M<=32 uses GEMV/NAX directly.
+        // Adaptive draft lm_head: use 4-bit AFFINE4_G64 for M<=2 (bandwidth-bound), exact 8-bit for M>=3!
         // Disjoint m0 chunks run concurrently!
+        const bool use_a4_head = (lm_head_a4.w_q4_buf != nullptr && M <= 2u);
         for (uint32_t m0 = 0; m0 < M; m0 += 32u) {
             const uint32_t mc = std::min<uint32_t>(32u, M - m0);
             const uint64_t x_off = uint64_t(m0) * 2048ull * 2ull;
             const uint64_t y_off = logits_f32_off + uint64_t(m0) * uint64_t(model_cfg.vocab_size) * 4ull;
-            encode_linear_auto(e_raw, (__bridge void*)b_x_mid, x_off, lm_head,
-                               nullptr, 0, logits_f32_buf, y_off, mc, true, nullptr);
+            if (use_a4_head) {
+                kd->encode_affine4_linear(e_raw, (__bridge void*)b_x_mid, x_off, lm_head_a4,
+                                          nullptr, 0, logits_f32_buf, y_off, mc, true);
+            } else {
+                encode_linear_auto(e_raw, (__bridge void*)b_x_mid, x_off, lm_head,
+                                   nullptr, 0, logits_f32_buf, y_off, mc, true, nullptr);
+            }
         }
     }
 
@@ -959,29 +1001,40 @@ struct Mtp3Drafter::Impl {
         encode_linear_auto(e_raw, (__bridge void*)b_attn_out, 0, o_proj,
                            (__bridge void*)b_blk_out, 0, nullptr, 0, C, false, &pf_sc);
         enc_barrier(e_raw);
-        kd->encode_hc_inject_residual(e_raw, (__bridge void*)b_h_streams, 0,
-                                      (__bridge void*)b_blk_out, 0,
-                                      (__bridge void*)b_hc_inj_w, 0, C);
+        kd->encode_hc_inject_and_rmsnorm(e_raw, (__bridge void*)b_h_streams, 0,
+                                         (__bridge void*)b_blk_out, 0,
+                                         (__bridge void*)b_hc_inj_w, 0,
+                                         mlp_hc.hc_norm, (__bridge void*)b_h_norm, 0,
+                                         C, eps, 2048, 4);
         enc_barrier(e_raw);
 
-        encode_hc_pre(e_raw, mlp_hc, true, C, eps);
+        encode_hc_pre(e_raw, mlp_hc, true, C, eps, /*skip_rmsnorm=*/true);
         enc_barrier(e_raw);
         encode_mlp_moe(e_raw, moe_sc, pf_sc, C);
         enc_barrier(e_raw);
-        kd->encode_hc_inject_residual(e_raw, (__bridge void*)b_h_streams, 0,
-                                      (__bridge void*)b_blk_out, 0,
-                                      (__bridge void*)b_hc_inj_w, 0, C);
+        kd->encode_hc_inject_and_rmsnorm(e_raw, (__bridge void*)b_h_streams, 0,
+                                         (__bridge void*)b_blk_out, 0,
+                                         (__bridge void*)b_hc_inj_w, 0,
+                                         final_mixer.hc_norm, (__bridge void*)b_h_norm, 0,
+                                         C, eps, 2048, 4);
         enc_barrier(e_raw);
 
         // Step 7: Unified final mixer + lm_head (weights read ONCE for all C slots; disjoint m0 chunks overlap!)
-        encode_hc_pre(e_raw, final_mixer, false, C, eps);
+        // Adaptive draft lm_head: use 4-bit AFFINE4_G64 for C<=2 (bandwidth-bound), exact 8-bit for C>=3!
+        encode_hc_pre(e_raw, final_mixer, false, C, eps, /*skip_rmsnorm=*/true);
         enc_barrier(e_raw);
+        const bool use_a4_head = (lm_head_a4.w_q4_buf != nullptr && C <= 2u);
         for (uint32_t m0 = 0; m0 < C; m0 += 32u) {
             const uint32_t mc = std::min<uint32_t>(32u, C - m0);
             const uint64_t x_off = uint64_t(m0) * 2048ull * 2ull;
             const uint64_t y_off = logits_f32_off + uint64_t(m0) * uint64_t(model_cfg.vocab_size) * 4ull;
-            encode_linear_auto(e_raw, (__bridge void*)b_x_mid, x_off, lm_head,
-                               nullptr, 0, logits_f32_buf, y_off, mc, true, nullptr);
+            if (use_a4_head) {
+                kd->encode_affine4_linear(e_raw, (__bridge void*)b_x_mid, x_off, lm_head_a4,
+                                          nullptr, 0, logits_f32_buf, y_off, mc, true);
+            } else {
+                encode_linear_auto(e_raw, (__bridge void*)b_x_mid, x_off, lm_head,
+                                   nullptr, 0, logits_f32_buf, y_off, mc, true, nullptr);
+            }
         }
     }
 
@@ -1427,6 +1480,131 @@ void Mtp3Drafter::init(const MetalContext& ctx, const HmqModelLoader& loader, Mt
 
     // Allocate per-slot QSA KV caches
     id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
+
+    // On-the-fly startup weight quantization in ONE single MTLDispatchTypeConcurrent CB:
+    //   - Optional 4-bit draft lm_head (AFFINE8_G64 -> Private Affine4 g=64, 0 target KL loss!)
+    //   - Optional 8-bit HC weights (6 BF16 matrices -> Private Affine8 g=64, ~25 MB -> ~13 MB!)
+    impl_->b_lm_head_q4 = nil;
+    impl_->b_lm_head_sb4 = nil;
+    impl_->lm_head_a4 = {};
+    bool do_lm_head_q4 = false;
+    if (impl_->cfg.use_affine4_draft_head &&
+        impl_->lm_head.entry != nullptr &&
+        impl_->lm_head.entry->dtype == DType::AFFINE8_G64 &&
+        impl_->lm_head.entry->shape.size() == 2) {
+        const uint32_t N = static_cast<uint32_t>(impl_->lm_head.entry->shape[0]);
+        const uint32_t K = static_cast<uint32_t>(impl_->lm_head.entry->shape[1]);
+        if (N > 0u && K > 0u && (K % 64u) == 0u) {
+            impl_->b_lm_head_q4 = alloc_private(dev, size_t(N) * (size_t(K) / 2u));
+            impl_->b_lm_head_sb4 = alloc_private(dev, size_t(N) * (size_t(K) / 64u) * 4u);
+            impl_->lm_head_a4.w_q4_buf = (__bridge void*)impl_->b_lm_head_q4;
+            impl_->lm_head_a4.w_sb_buf = (__bridge void*)impl_->b_lm_head_sb4;
+            impl_->lm_head_a4.w_q4_off = 0ull;
+            impl_->lm_head_a4.w_sb_off = 0ull;
+            impl_->lm_head_a4.N = N;
+            impl_->lm_head_a4.K = K;
+            do_lm_head_q4 = true;
+        }
+    }
+
+    auto prep_hc_a8 = [&](const LoadedTensor& src,
+                          __strong id<MTLBuffer>& q_buf,
+                          __strong id<MTLBuffer>& sb_buf,
+                          QuantizedAffine8Matrix& dst_a8) -> bool {
+        q_buf = nil;
+        sb_buf = nil;
+        dst_a8 = {};
+        if (!impl_->cfg.quantize_hc_affine8 ||
+            src.entry == nullptr ||
+            src.entry->dtype != DType::BF16 ||
+            src.entry->shape.size() != 2) {
+            return false;
+        }
+        const uint32_t N = static_cast<uint32_t>(src.entry->shape[0]);
+        const uint32_t K = static_cast<uint32_t>(src.entry->shape[1]);
+        if (N == 0u || K == 0u || (K % 64u) != 0u) return false;
+        q_buf = alloc_private(dev, size_t(N) * size_t(K));
+        sb_buf = alloc_private(dev, size_t(N) * (size_t(K) / 64u) * 4u);
+        dst_a8.w_q_buf = (__bridge void*)q_buf;
+        dst_a8.w_sb_buf = (__bridge void*)sb_buf;
+        dst_a8.w_q_off = 0ull;
+        dst_a8.w_sb_off = 0ull;
+        dst_a8.N = N;
+        dst_a8.K = K;
+        return true;
+    };
+
+    const bool q_attn_di = prep_hc_a8(impl_->attn_hc.mix_down_inject,
+                                      impl_->attn_hc.mix_down_inject_q,
+                                      impl_->attn_hc.mix_down_inject_sb,
+                                      impl_->attn_hc.mix_down_inject_a8);
+    const bool q_attn_up = prep_hc_a8(impl_->attn_hc.mix_up,
+                                      impl_->attn_hc.mix_up_q,
+                                      impl_->attn_hc.mix_up_sb,
+                                      impl_->attn_hc.mix_up_a8);
+    const bool q_mlp_di  = prep_hc_a8(impl_->mlp_hc.mix_down_inject,
+                                      impl_->mlp_hc.mix_down_inject_q,
+                                      impl_->mlp_hc.mix_down_inject_sb,
+                                      impl_->mlp_hc.mix_down_inject_a8);
+    const bool q_mlp_up  = prep_hc_a8(impl_->mlp_hc.mix_up,
+                                      impl_->mlp_hc.mix_up_q,
+                                      impl_->mlp_hc.mix_up_sb,
+                                      impl_->mlp_hc.mix_up_a8);
+    const bool q_fin_di  = prep_hc_a8(impl_->final_mixer.mix_down_inject,
+                                      impl_->final_mixer.mix_down_inject_q,
+                                      impl_->final_mixer.mix_down_inject_sb,
+                                      impl_->final_mixer.mix_down_inject_a8);
+    const bool q_fin_up  = prep_hc_a8(impl_->final_mixer.mix_up,
+                                      impl_->final_mixer.mix_up_q,
+                                      impl_->final_mixer.mix_up_sb,
+                                      impl_->final_mixer.mix_up_a8);
+
+    if (do_lm_head_q4 || q_attn_di || q_attn_up || q_mlp_di || q_mlp_up || q_fin_di || q_fin_up) {
+        @autoreleasepool {
+            id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx.mtl_queue_raw();
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc =
+                [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            void* e_raw = (__bridge void*)enc;
+
+            if (do_lm_head_q4) {
+                impl_->kd->encode_requant_affine8_to_affine4(e_raw, impl_->lm_head, impl_->lm_head_a4);
+            }
+            if (q_attn_di) {
+                impl_->kd->encode_quantize_bf16_to_affine8(
+                    e_raw, impl_->attn_hc.mix_down_inject, impl_->attn_hc.mix_down_inject_a8);
+            }
+            if (q_attn_up) {
+                impl_->kd->encode_quantize_bf16_to_affine8(
+                    e_raw, impl_->attn_hc.mix_up, impl_->attn_hc.mix_up_a8);
+            }
+            if (q_mlp_di) {
+                impl_->kd->encode_quantize_bf16_to_affine8(
+                    e_raw, impl_->mlp_hc.mix_down_inject, impl_->mlp_hc.mix_down_inject_a8);
+            }
+            if (q_mlp_up) {
+                impl_->kd->encode_quantize_bf16_to_affine8(
+                    e_raw, impl_->mlp_hc.mix_up, impl_->mlp_hc.mix_up_a8);
+            }
+            if (q_fin_di) {
+                impl_->kd->encode_quantize_bf16_to_affine8(
+                    e_raw, impl_->final_mixer.mix_down_inject, impl_->final_mixer.mix_down_inject_a8);
+            }
+            if (q_fin_up) {
+                impl_->kd->encode_quantize_bf16_to_affine8(
+                    e_raw, impl_->final_mixer.mix_up, impl_->final_mixer.mix_up_a8);
+            }
+
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                NSError* err = [cb error];
+                std::string msg = err ? [[err localizedDescription] UTF8String] : "command buffer failed";
+                throw std::runtime_error("Mtp3Drafter startup weight quantization failed: " + msg);
+            }
+        }
+    }
     const uint32_t max_seq = impl_->cfg.max_seq_len;
     const uint32_t max_blocks = (max_seq + 3u) / 4u;
 

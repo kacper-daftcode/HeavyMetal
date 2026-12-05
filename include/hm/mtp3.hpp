@@ -750,6 +750,8 @@ struct Mtp3Config {
     uint32_t max_draft_k = 3;     // Qwen4 MTP3 default K = 3
     uint32_t prefill_chunk = 512;
     bool fast_i8_prefill = false;
+    bool use_affine4_draft_head = true;  // On-the-fly 4-bit draft lm_head for M<=2 (0 target KL loss!)
+    bool quantize_hc_affine8 = false;    // Optional 8-bit HC weights inside MTP3 drafter (off by default: 0 KL!)
 };
 
 struct MtpBatchDraftItem {
@@ -861,7 +863,7 @@ public:
 
     // Batched K-step MTP3 drafting across C concurrent slots with unified M=C GPU passes:
     //   - Greedy without penalties: encodes ALL K steps into ONE Metal command buffer
-    //     (reading 540 MB lm_head and MTP dense/MoE weights ONCE per k-step across all C slots!).
+    //     (reading lm_head and MTP dense/MoE weights ONCE per k-step across all C slots!).
     //   - Stochastic or mixed: encodes ONE M=C command buffer per k-step (K CBs instead of C*K).
     std::vector<MtpDraftResult> draft_k_batch(std::span<const MtpBatchDraftItem> items);
 

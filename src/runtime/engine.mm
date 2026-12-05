@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <new>
@@ -160,6 +161,8 @@ struct HcWeights {
     LoadedTensor hc_norm;
     LoadedTensor mix_down_inject; // [260, 8192] or [256, 8192] for final mixer
     LoadedTensor mix_up;          // [8192, 256]
+    QuantizedAffine8Matrix mix_down_inject_a8{};
+    QuantizedAffine8Matrix mix_up_a8{};
 };
 
 struct LayerWeights {
@@ -233,6 +236,7 @@ struct Qwen4Engine::Impl {
 
     LoadedTensor embed_tokens;
     LoadedTensor lm_head;
+    id<MTLBuffer> b_hc_a8_pool = nil; // Single contiguous Private pool for all 81 HC AFFINE8_G64 W_q + W_sb
     HcWeights final_mixer;
     PleWeights ple;
     std::vector<LayerWeights> layers;
@@ -519,25 +523,110 @@ struct Qwen4Engine::Impl {
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
     }
 
+    void build_hc_affine8_pool() {
+        struct QuantItem {
+            const LoadedTensor* src;
+            QuantizedAffine8Matrix* dst;
+        };
+        std::vector<QuantItem> items;
+        items.reserve(layers.size() * 4u + 2u);
+        uint64_t total_bytes = 0;
+
+        auto plan_tensor = [&](const LoadedTensor& src, QuantizedAffine8Matrix& dst) {
+            dst = QuantizedAffine8Matrix{};
+            if (!src.entry || src.entry->dtype != DType::BF16 || src.entry->shape.size() != 2) return;
+            const uint32_t N = static_cast<uint32_t>(src.entry->shape[0]);
+            const uint32_t K = static_cast<uint32_t>(src.entry->shape[1]);
+            if (N == 0u || K == 0u || (K % kGroupSize) != 0u) return;
+            const uint64_t q_bytes = uint64_t(N) * uint64_t(K);
+            const uint64_t sb_bytes = uint64_t(N) * uint64_t(K / kGroupSize) * sizeof(AffineScaleBias);
+            dst.w_q_off = total_bytes;
+            total_bytes = static_cast<uint64_t>(align_up(static_cast<size_t>(total_bytes + q_bytes), kTensorAlign));
+            dst.w_sb_off = total_bytes;
+            total_bytes = static_cast<uint64_t>(align_up(static_cast<size_t>(total_bytes + sb_bytes), kTensorAlign));
+            dst.N = N;
+            dst.K = K;
+            items.push_back(QuantItem{&src, &dst});
+        };
+
+        for (auto& lw : layers) {
+            plan_tensor(lw.attn_hc.mix_down_inject, lw.attn_hc.mix_down_inject_a8);
+            plan_tensor(lw.attn_hc.mix_up, lw.attn_hc.mix_up_a8);
+            plan_tensor(lw.mlp_hc.mix_down_inject, lw.mlp_hc.mix_down_inject_a8);
+            plan_tensor(lw.mlp_hc.mix_up, lw.mlp_hc.mix_up_a8);
+        }
+        plan_tensor(final_mixer.mix_down_inject, final_mixer.mix_down_inject_a8);
+        plan_tensor(final_mixer.mix_up, final_mixer.mix_up_a8);
+
+        if (items.empty() || total_bytes == 0u) {
+            b_hc_a8_pool = nil;
+            return;
+        }
+
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->mtl_device_raw();
+        b_hc_a8_pool = alloc_private(dev, static_cast<size_t>(total_bytes));
+        void* pool_raw = (__bridge void*)b_hc_a8_pool;
+        for (const auto& it : items) {
+            it.dst->w_q_buf = pool_raw;
+            it.dst->w_sb_buf = pool_raw;
+        }
+
+        @autoreleasepool {
+            id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx->mtl_queue_raw();
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            // All 162 quantization dispatches write disjoint 128B-aligned slices of b_hc_a8_pool -> 0 barriers!
+            id<MTLComputeCommandEncoder> enc =
+                [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            void* e_raw = (__bridge void*)enc;
+            for (const auto& it : items) {
+                kd->encode_quantize_bf16_to_affine8(e_raw, *it.src, *it.dst);
+            }
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                NSError* err = [cb error];
+                std::string msg = err ? [[err localizedDescription] UTF8String] : "command buffer failed";
+                throw std::runtime_error("Qwen4Engine HC Affine8 quantization failed: " + msg);
+            }
+        }
+    }
+
     void encode_hc_pre(
         id<MTLComputeCommandEncoder> enc,
         const HcWeights& hc,
         bool has_inject,
         uint32_t M,
-        float eps
+        float eps,
+        bool skip_rmsnorm = false
     ) {
         void* e = (__bridge void*)enc;
-        kd->encode_rmsnorm(e, (__bridge void*)b_h_streams, 0, hc.hc_norm,
-                           (__bridge void*)b_h_norm, 0, M, 8192, 2048, eps, true);
+        if (!skip_rmsnorm) {
+            kd->encode_rmsnorm(e, (__bridge void*)b_h_streams, 0, hc.hc_norm,
+                               (__bridge void*)b_h_norm, 0, M, 8192, 2048, eps, true);
+            enc_barrier(enc);
+        }
+        if (M <= 8u && hc.mix_down_inject_a8.w_q_buf != nullptr) {
+            kd->encode_hc_down_inject_fused_a8(e, (__bridge void*)b_h_norm, 0, hc.mix_down_inject_a8,
+                                               (__bridge void*)b_hc_down_act, 0,
+                                               has_inject ? (__bridge void*)b_hc_inj_w : nullptr, 0,
+                                               M, has_inject);
+        } else {
+            kd->encode_hc_down_inject_fused(e, (__bridge void*)b_h_norm, 0, hc.mix_down_inject,
+                                            (__bridge void*)b_hc_down_act, 0,
+                                            has_inject ? (__bridge void*)b_hc_inj_w : nullptr, 0,
+                                            M, has_inject);
+        }
         enc_barrier(enc);
-        kd->encode_hc_down_inject_fused(e, (__bridge void*)b_h_norm, 0, hc.mix_down_inject,
-                                        (__bridge void*)b_hc_down_act, 0,
-                                        has_inject ? (__bridge void*)b_hc_inj_w : nullptr, 0,
-                                        M, has_inject);
-        enc_barrier(enc);
-        kd->encode_hc_up_mix_fused(e, (__bridge void*)b_hc_down_act, 0, hc.mix_up,
-                                   (__bridge void*)b_h_norm, 0,
-                                   (__bridge void*)b_x_mid, 0, M);
+        if (M <= 8u && hc.mix_up_a8.w_q_buf != nullptr) {
+            kd->encode_hc_up_mix_fused_a8(e, (__bridge void*)b_hc_down_act, 0, hc.mix_up_a8,
+                                          (__bridge void*)b_h_norm, 0,
+                                          (__bridge void*)b_x_mid, 0, M);
+        } else {
+            kd->encode_hc_up_mix_fused(e, (__bridge void*)b_hc_down_act, 0, hc.mix_up,
+                                       (__bridge void*)b_h_norm, 0,
+                                       (__bridge void*)b_x_mid, 0, M);
+        }
     }
 
     void forward_chunk(
@@ -705,6 +794,9 @@ struct Qwen4Engine::Impl {
             }
 
             // 2. 40 Transformer Layers
+            const bool run_final_mixer =
+                (out_logits_last || out_logits_all || out_hidden_last || out_argmax_last);
+            bool h_norm_ready = false;
             for (int l = 0; l < cfg.num_hidden_layers; ++l) {
                 const auto& lw = layers[static_cast<size_t>(l)];
 
@@ -725,10 +817,12 @@ struct Qwen4Engine::Impl {
                         ple.norm_key, ple.norm_query, ple.norm_conv, ple.conv_w,
                         (__bridge void*)ple_conv_state, 0, ple_sc, M, 2048, 4, cfg.rms_norm_eps);
                     enc_barrier(enc);
+                    h_norm_ready = false;
                 }
 
                 // Attn Hyper-Connection pre-block
-                encode_hc_pre(enc, lw.attn_hc, true, M, cfg.rms_norm_eps);
+                encode_hc_pre(enc, lw.attn_hc, true, M, cfg.rms_norm_eps, h_norm_ready);
+                h_norm_ready = false;
                 enc_barrier(enc);
 
                 if (!lw.is_full_attn) {
@@ -823,15 +917,20 @@ struct Qwen4Engine::Impl {
                                               M, false, &pf_sc, opts.fast_i8_prefill);
                 }
 
-                // Attn HC residual inject
+                // Attn HC residual inject fused with MLP HC RMSNorm
                 enc_barrier(enc);
-                kd->encode_hc_inject_residual(e_raw, (__bridge void*)b_h_streams, 0,
-                                              (__bridge void*)b_blk_out, 0,
-                                              (__bridge void*)b_hc_inj_w, 0, M);
+                kd->encode_hc_inject_and_rmsnorm(
+                    e_raw,
+                    (__bridge void*)b_h_streams, 0,
+                    (__bridge void*)b_blk_out, 0,
+                    (__bridge void*)b_hc_inj_w, 0,
+                    lw.mlp_hc.hc_norm,
+                    (__bridge void*)b_h_norm, 0,
+                    M, cfg.rms_norm_eps);
                 enc_barrier(enc);
 
-                // MLP Hyper-Connection pre-block
-                encode_hc_pre(enc, lw.mlp_hc, true, M, cfg.rms_norm_eps);
+                // MLP Hyper-Connection pre-block (b_h_norm already populated by fused inject+rmsnorm!)
+                encode_hc_pre(enc, lw.mlp_hc, true, M, cfg.rms_norm_eps, /*skip_rmsnorm=*/true);
                 enc_barrier(enc);
 
                 // Concurrent Shared Expert || Routed MoE + shared_gate * shared_out -> b_blk_out
@@ -848,16 +947,49 @@ struct Qwen4Engine::Impl {
                     M, 2048, 512, 256, 8);
                 enc_barrier(enc);
 
-                // MLP HC residual inject
-                kd->encode_hc_inject_residual(e_raw, (__bridge void*)b_h_streams, 0,
-                                              (__bridge void*)b_blk_out, 0,
-                                              (__bridge void*)b_hc_inj_w, 0, M);
-                enc_barrier(enc);
+                // MLP HC residual inject (fused with next Attn HC RMSNorm or final_mixer HC RMSNorm)
+                if (l + 1 < cfg.num_hidden_layers) {
+                    if (ple.present && (l + 1) == ple.layer_id) {
+                        // CRITICAL: Layer 1 PLE modifies b_h_streams BEFORE Layer 1 Attn RMSNorm -> never fuse here!
+                        kd->encode_hc_inject_residual(e_raw, (__bridge void*)b_h_streams, 0,
+                                                      (__bridge void*)b_blk_out, 0,
+                                                      (__bridge void*)b_hc_inj_w, 0, M);
+                        enc_barrier(enc);
+                        h_norm_ready = false;
+                    } else {
+                        kd->encode_hc_inject_and_rmsnorm(
+                            e_raw,
+                            (__bridge void*)b_h_streams, 0,
+                            (__bridge void*)b_blk_out, 0,
+                            (__bridge void*)b_hc_inj_w, 0,
+                            layers[static_cast<size_t>(l + 1)].attn_hc.hc_norm,
+                            (__bridge void*)b_h_norm, 0,
+                            M, cfg.rms_norm_eps);
+                        enc_barrier(enc);
+                        h_norm_ready = true;
+                    }
+                } else if (run_final_mixer) {
+                    kd->encode_hc_inject_and_rmsnorm(
+                        e_raw,
+                        (__bridge void*)b_h_streams, 0,
+                        (__bridge void*)b_blk_out, 0,
+                        (__bridge void*)b_hc_inj_w, 0,
+                        final_mixer.hc_norm,
+                        (__bridge void*)b_h_norm, 0,
+                        M, cfg.rms_norm_eps);
+                    enc_barrier(enc);
+                    h_norm_ready = true;
+                } else {
+                    kd->encode_hc_inject_residual(e_raw, (__bridge void*)b_h_streams, 0,
+                                                  (__bridge void*)b_blk_out, 0,
+                                                  (__bridge void*)b_hc_inj_w, 0, M);
+                    h_norm_ready = false;
+                }
             }
 
             // 3. Final Hyper-Connection Mixer (4 streams -> [M, 2048] in b_x_mid)
-            if (out_logits_last || out_logits_all || out_hidden_last || out_argmax_last) {
-                encode_hc_pre(enc, final_mixer, false, M, cfg.rms_norm_eps);
+            if (run_final_mixer) {
+                encode_hc_pre(enc, final_mixer, false, M, cfg.rms_norm_eps, h_norm_ready);
                 if (out_logits_all || out_logits_last || out_argmax_last) {
                     enc_barrier(enc);
                 }
@@ -1077,6 +1209,13 @@ void Qwen4Engine::init(const EngineOptions& opts) {
         lw.moe_shared_gate = impl_->loader.get_tensor(p + "mlp.shared_expert_gate.weight");
         lw.moe_experts_gu = impl_->loader.get_tensor(p + "mlp.experts.gate_up_proj");
         lw.moe_experts_dn = impl_->loader.get_tensor(p + "mlp.experts.down_proj");
+    }
+
+    // Optional on-the-fly GPU quantization of all 81 HC weight pairs to AFFINE8_G64 for M<=8 decode.
+    // Disabled by default to preserve 0 KL quality (HC matrices have heavy outliers); opt in via HM_ENABLE_HC_A8=1.
+    const char* enable_hc_a8 = std::getenv("HM_ENABLE_HC_A8");
+    if (enable_hc_a8 && enable_hc_a8[0] == '1') {
+        impl_->build_hc_affine8_pool();
     }
 
     // Allocate persistent GDN, PLE conv, and QSA states

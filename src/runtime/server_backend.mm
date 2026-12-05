@@ -41,18 +41,19 @@ struct AnchorHeader {
 };
 static_assert(sizeof(AnchorHeader) == 32);
 
-struct GdnConvBatchedArgs {
+struct GdnConvBatchedRingArgs {
     uint32_t num_slots;
     uint32_t conv_dim;
     uint32_t src_stride;
     uint32_t kernel_sz;
     uint32_t conv_state_stride;
+    uint32_t ring_stride;
+    uint32_t save_hist;
     uint32_t _pad0;
-    uint32_t _pad1;
-    uint32_t _pad2;
 };
+static_assert(sizeof(GdnConvBatchedRingArgs) == 32);
 
-struct GdnStepBatchedArgs {
+struct GdnStepBatchedRingArgs {
     uint32_t num_slots;
     uint32_t num_k_heads;
     uint32_t num_v_heads;
@@ -61,7 +62,12 @@ struct GdnStepBatchedArgs {
     uint32_t ab_stride;
     uint32_t state_slot_stride;
     float eps;
+    uint32_t ring_stride;
+    uint32_t save_hist;
+    uint32_t _pad0;
+    uint32_t _pad1;
 };
+static_assert(sizeof(GdnStepBatchedRingArgs) == 48);
 
 struct GdnNormGateArgs {
     uint32_t M;
@@ -192,6 +198,8 @@ struct HcWeights {
     LoadedTensor hc_norm;
     LoadedTensor mix_down_inject;
     LoadedTensor mix_up;
+    QuantizedAffine8Matrix mix_down_inject_a8{};
+    QuantizedAffine8Matrix mix_up_a8{};
 };
 
 struct TrunkLayerWeights {
@@ -224,10 +232,8 @@ struct PleWeights {
 };
 
 struct GdnPoolLayer {
-    id<MTLBuffer> conv_state_pool = nil; // [max_slots, 8192 * 3] bf16
-    id<MTLBuffer> conv_hist_pool = nil;  // [max_slots * 3, 8192 * 3] bf16
-    id<MTLBuffer> s_state_pool = nil;    // [max_slots, 32 * 128 * 128] float
-    id<MTLBuffer> s_hist_pool = nil;     // [max_slots * 3, 32 * 128 * 128] float
+    id<MTLBuffer> conv_state_pool = nil; // [max_slots * gdn_ring_stride, 8192 * 3] bf16
+    id<MTLBuffer> s_state_pool = nil;    // [max_slots * gdn_ring_stride, 32 * 128 * 128] float
 };
 
 struct SlotQsaLayerState {
@@ -255,6 +261,7 @@ struct SlotQsaLayerState {
 struct BatchSlotState {
     uint32_t seq_len = 0;
     int32_t rope_delta = 0;
+    uint32_t gdn_ring_idx = 0;  // Active GDN ring slice in [0, gdn_ring_stride - 1]
     uint32_t mtp_kv_origin = 0; // PrefixCache matched_tokens where MTP KV starts at 0
     bool has_last_h4 = false;
     std::vector<bf16_t> last_h4; // [8192] BF16 post-L39 4-stream hidden for MTP3
@@ -300,7 +307,6 @@ struct HeavyMetalBatchEngine::Impl {
     Qwen4Tokenizer tokenizer;
     std::unique_ptr<KernelDispatcher> kd;
     std::unique_ptr<QsaPleDispatcher> qd;
-    std::unique_ptr<MtpBatchDispatcher> md;
     std::unique_ptr<TrellisKvPool> trellis_pool;
     std::unique_ptr<BatchTrellisKvStorageAdapter> kv_storage;
     std::unique_ptr<PrefixCache> prefix_cache;
@@ -309,20 +315,20 @@ struct HeavyMetalBatchEngine::Impl {
 
     LoadedTensor embed_tokens;
     LoadedTensor lm_head;
+    id<MTLBuffer> b_hc_a8_pool = nil; // Single contiguous Private pool for all 81 HC AFFINE8_G64 W_q + W_sb
     HcWeights final_mixer;
     PleWeights ple;
     std::vector<TrunkLayerWeights> layers;
     uint32_t num_gdn_layers = 0;
     uint32_t num_qsa_layers = 0;
 
-    // Eagerly cached GDN PSOs (lock-free dispatch in encode_gdn_batched_layer)
-    void* pso_gdn_conv1d_silu_batched = nullptr;
-    void* pso_gdn_conv1d_silu_batched_hist = nullptr;
-    void* pso_gdn_delta_recurrent_batched = nullptr;
-    void* pso_gdn_delta_recurrent_batched_hist = nullptr;
+    // Eagerly cached GDN ring PSOs (lock-free dispatch in encode_gdn_batched_layer)
+    void* pso_gdn_conv1d_silu_batched_ring = nullptr;
+    void* pso_gdn_delta_recurrent_batched_ring = nullptr;
     void* pso_gdn_rmsnorm_gated = nullptr;
 
-    // Multi-slot state storage (C = 1..8)
+    // Multi-slot state storage (C = 1..8) with zero-copy 4-ring speculative GDN rollback
+    uint32_t gdn_ring_stride = 1; // 4 when mtp3_enabled, 1 otherwise
     std::vector<GdnPoolLayer> gdn_pools;
     std::vector<BatchSlotState> slots;
 
@@ -336,16 +342,14 @@ struct HeavyMetalBatchEngine::Impl {
     // Scratch buffers sized for max_m = max(prefill_chunk, 32)
     uint32_t scratch_max_m = 0;
     uint32_t logits_cap = 0;
-    uint32_t rb_cap = 0;
     uint32_t mtp_stitch_cap = 0;
     id<MTLBuffer> b_tok_ids = nil;
     id<MTLBuffer> b_kv_pos = nil;
     id<MTLBuffer> b_tmp_kv_pos = nil;
     id<MTLBuffer> b_rope_3d = nil;       // [3, cap] (or per-slot packed in decode)
-    id<MTLBuffer> b_slot_ids = nil;      // [8] uint32
-    id<MTLBuffer> b_slot_offsets = nil;  // [9] uint32
-    id<MTLBuffer> b_rb_slot_ids = nil;   // [rb_cap] uint32 (batched GDN rollback)
-    id<MTLBuffer> b_rb_accepted = nil;   // [rb_cap] uint32 (batched GDN rollback)
+    id<MTLBuffer> b_slot_ids = nil;      // [16] uint32
+    id<MTLBuffer> b_slot_rings = nil;    // [16] uint32 (active GDN ring slice per batch item)
+    id<MTLBuffer> b_slot_offsets = nil;  // [16] uint32
     id<MTLBuffer> b_h_streams = nil;     // [cap, 8192] bf16 (Shared: vision scatter & last_h4/verify_h4 reads)
     id<MTLBuffer> b_mtp_stitch = nil;    // [mtp_stitch_cap, 8192] bf16 (Shared: multi-chunk MTP3 prefill stitch)
     id<MTLBuffer> b_h_norm = nil;        // Private
@@ -408,12 +412,73 @@ struct HeavyMetalBatchEngine::Impl {
         return *vision_encoder;
     }
 
-    void ensure_rb_buffers(uint32_t n) {
-        if (n <= rb_cap) return;
+    void build_hc_affine8_pool() {
+        struct QuantItem {
+            const LoadedTensor* src;
+            QuantizedAffine8Matrix* dst;
+        };
+        std::vector<QuantItem> items;
+        items.reserve(layers.size() * 4u + 2u);
+        uint64_t total_bytes = 0;
+
+        auto plan_tensor = [&](const LoadedTensor& src, QuantizedAffine8Matrix& dst) {
+            dst = QuantizedAffine8Matrix{};
+            if (!src.entry || src.entry->dtype != DType::BF16 || src.entry->shape.size() != 2) return;
+            const uint32_t N = static_cast<uint32_t>(src.entry->shape[0]);
+            const uint32_t K = static_cast<uint32_t>(src.entry->shape[1]);
+            if (N == 0u || K == 0u || (K % kGroupSize) != 0u) return;
+            const uint64_t q_bytes = uint64_t(N) * uint64_t(K);
+            const uint64_t sb_bytes = uint64_t(N) * uint64_t(K / kGroupSize) * sizeof(AffineScaleBias);
+            dst.w_q_off = total_bytes;
+            total_bytes = static_cast<uint64_t>(align_up(static_cast<size_t>(total_bytes + q_bytes), kTensorAlign));
+            dst.w_sb_off = total_bytes;
+            total_bytes = static_cast<uint64_t>(align_up(static_cast<size_t>(total_bytes + sb_bytes), kTensorAlign));
+            dst.N = N;
+            dst.K = K;
+            items.push_back(QuantItem{&src, &dst});
+        };
+
+        for (auto& lw : layers) {
+            plan_tensor(lw.attn_hc.mix_down_inject, lw.attn_hc.mix_down_inject_a8);
+            plan_tensor(lw.attn_hc.mix_up, lw.attn_hc.mix_up_a8);
+            plan_tensor(lw.mlp_hc.mix_down_inject, lw.mlp_hc.mix_down_inject_a8);
+            plan_tensor(lw.mlp_hc.mix_up, lw.mlp_hc.mix_up_a8);
+        }
+        plan_tensor(final_mixer.mix_down_inject, final_mixer.mix_down_inject_a8);
+        plan_tensor(final_mixer.mix_up, final_mixer.mix_up_a8);
+
+        if (items.empty() || total_bytes == 0u) {
+            b_hc_a8_pool = nil;
+            return;
+        }
+
         id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->mtl_device_raw();
-        rb_cap = std::max<uint32_t>(n, 16u);
-        b_rb_slot_ids = alloc_shared(dev, size_t(rb_cap) * sizeof(uint32_t));
-        b_rb_accepted = alloc_shared(dev, size_t(rb_cap) * sizeof(uint32_t));
+        b_hc_a8_pool = alloc_private(dev, static_cast<size_t>(total_bytes));
+        void* pool_raw = (__bridge void*)b_hc_a8_pool;
+        for (const auto& it : items) {
+            it.dst->w_q_buf = pool_raw;
+            it.dst->w_sb_buf = pool_raw;
+        }
+
+        @autoreleasepool {
+            id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx->mtl_queue_raw();
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            // All 162 quantization dispatches write disjoint 128B-aligned slices of b_hc_a8_pool -> 0 barriers!
+            id<MTLComputeCommandEncoder> enc =
+                [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            void* e_raw = (__bridge void*)enc;
+            for (const auto& it : items) {
+                kd->encode_quantize_bf16_to_affine8(e_raw, *it.src, *it.dst);
+            }
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                NSError* err = [cb error];
+                std::string msg = err ? [[err localizedDescription] UTF8String] : "command buffer failed";
+                throw std::runtime_error("HeavyMetalBatchEngine HC Affine8 quantization failed: " + msg);
+            }
+        }
     }
 
     void ensure_mtp_stitch(uint32_t M) {
@@ -440,6 +505,7 @@ struct HeavyMetalBatchEngine::Impl {
             }
             b_rope_3d = alloc_shared(dev, size_t(cap) * 3 * 4);
             b_slot_ids = alloc_shared(dev, 16 * 4);
+            b_slot_rings = alloc_shared(dev, 16 * 4);
             b_slot_offsets = alloc_shared(dev, 16 * 4);
             b_h_streams = alloc_shared(dev, size_t(cap) * 8192 * 2);
             b_ple_embed = alloc_shared(dev, size_t(cap) * 2048 * 2);
@@ -704,20 +770,36 @@ struct HeavyMetalBatchEngine::Impl {
         bool has_inject,
         uint32_t M,
         float eps,
-        uint64_t h_streams_off = 0ull
+        uint64_t h_streams_off = 0ull,
+        bool skip_rmsnorm = false
     ) {
         void* e = (__bridge void*)enc;
-        kd->encode_rmsnorm(e, (__bridge void*)b_h_streams, h_streams_off, hc.hc_norm,
-                           (__bridge void*)b_h_norm, 0, M, 8192, 2048, eps, true);
+        if (!skip_rmsnorm) {
+            kd->encode_rmsnorm(e, (__bridge void*)b_h_streams, h_streams_off, hc.hc_norm,
+                               (__bridge void*)b_h_norm, 0, M, 8192, 2048, eps, true);
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+        if (M <= 8u && hc.mix_down_inject_a8.w_q_buf != nullptr) {
+            kd->encode_hc_down_inject_fused_a8(e, (__bridge void*)b_h_norm, 0, hc.mix_down_inject_a8,
+                                               (__bridge void*)b_hc_down_act, 0,
+                                               has_inject ? (__bridge void*)b_hc_inj_w : nullptr, 0,
+                                               M, has_inject);
+        } else {
+            kd->encode_hc_down_inject_fused(e, (__bridge void*)b_h_norm, 0, hc.mix_down_inject,
+                                            (__bridge void*)b_hc_down_act, 0,
+                                            has_inject ? (__bridge void*)b_hc_inj_w : nullptr, 0,
+                                            M, has_inject);
+        }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        kd->encode_hc_down_inject_fused(e, (__bridge void*)b_h_norm, 0, hc.mix_down_inject,
-                                        (__bridge void*)b_hc_down_act, 0,
-                                        has_inject ? (__bridge void*)b_hc_inj_w : nullptr, 0,
-                                        M, has_inject);
-        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        kd->encode_hc_up_mix_fused(e, (__bridge void*)b_hc_down_act, 0, hc.mix_up,
-                                   (__bridge void*)b_h_norm, 0,
-                                   (__bridge void*)b_x_mid, 0, M);
+        if (M <= 8u && hc.mix_up_a8.w_q_buf != nullptr) {
+            kd->encode_hc_up_mix_fused_a8(e, (__bridge void*)b_hc_down_act, 0, hc.mix_up_a8,
+                                          (__bridge void*)b_h_norm, 0,
+                                          (__bridge void*)b_x_mid, 0, M);
+        } else {
+            kd->encode_hc_up_mix_fused(e, (__bridge void*)b_hc_down_act, 0, hc.mix_up,
+                                       (__bridge void*)b_h_norm, 0,
+                                       (__bridge void*)b_x_mid, 0, M);
+        }
     }
 
     void encode_gdn_batched_layer(
@@ -731,56 +813,39 @@ struct HeavyMetalBatchEngine::Impl {
         const auto& gp = gdn_pools[static_cast<size_t>(lw.sub_idx)];
         const uint32_t conv_dim = 8192u;
         const uint32_t num_v_heads = 32u;
+        const uint32_t ring_stride = gdn_ring_stride;
+        const uint32_t do_hist = (save_spec_hist && ring_stride == 4u) ? 1u : 0u;
 
-        GdnConvBatchedArgs ca{num_slots, conv_dim, 12288u, 4u, conv_dim * 3u, 0u, 0u, 0u};
-        if (save_spec_hist && gp.conv_hist_pool != nil) {
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_gdn_conv1d_silu_batched_hist];
-            [enc setBuffer:b_proj_big offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)lw.gdn.conv_w.mtl_buffer_raw offset:lw.gdn.conv_w.data_offset atIndex:1];
-            [enc setBuffer:gp.conv_state_pool offset:0 atIndex:2];
-            [enc setBuffer:gp.conv_hist_pool offset:0 atIndex:3];
-            [enc setBuffer:b_gdn_qkv_conv offset:0 atIndex:4];
-            [enc setBuffer:b_slot_ids offset:0 atIndex:5];
-            [enc setBuffer:b_slot_offsets offset:0 atIndex:6];
-            [enc setBytes:&ca length:sizeof(ca) atIndex:7];
-        } else {
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_gdn_conv1d_silu_batched];
-            [enc setBuffer:b_proj_big offset:0 atIndex:0];
-            [enc setBuffer:(__bridge id<MTLBuffer>)lw.gdn.conv_w.mtl_buffer_raw offset:lw.gdn.conv_w.data_offset atIndex:1];
-            [enc setBuffer:gp.conv_state_pool offset:0 atIndex:2];
-            [enc setBuffer:b_gdn_qkv_conv offset:0 atIndex:3];
-            [enc setBuffer:b_slot_ids offset:0 atIndex:4];
-            [enc setBuffer:b_slot_offsets offset:0 atIndex:5];
-            [enc setBytes:&ca length:sizeof(ca) atIndex:6];
-        }
+        GdnConvBatchedRingArgs ca{
+            num_slots, conv_dim, 12288u, 4u, conv_dim * 3u, ring_stride, do_hist, 0u
+        };
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_gdn_conv1d_silu_batched_ring];
+        [enc setBuffer:b_proj_big offset:0 atIndex:0];
+        [enc setBuffer:(__bridge id<MTLBuffer>)lw.gdn.conv_w.mtl_buffer_raw offset:lw.gdn.conv_w.data_offset atIndex:1];
+        [enc setBuffer:gp.conv_state_pool offset:0 atIndex:2];
+        [enc setBuffer:b_gdn_qkv_conv offset:0 atIndex:3];
+        [enc setBuffer:b_slot_ids offset:0 atIndex:4];
+        [enc setBuffer:b_slot_rings offset:0 atIndex:5];
+        [enc setBuffer:b_slot_offsets offset:0 atIndex:6];
+        [enc setBytes:&ca length:sizeof(ca) atIndex:7];
         [enc dispatchThreads:MTLSizeMake(conv_dim, num_slots, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        GdnStepBatchedArgs sa{num_slots, 16u, num_v_heads, 128u, conv_dim, 64u, num_v_heads * 128u * 128u, eps};
-        if (save_spec_hist && gp.s_hist_pool != nil) {
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_gdn_delta_recurrent_batched_hist];
-            [enc setBuffer:b_gdn_qkv_conv offset:0 atIndex:0];
-            [enc setBuffer:b_gdn_ab offset:0 atIndex:1];
-            [enc setBuffer:(__bridge id<MTLBuffer>)lw.gdn.a_log.mtl_buffer_raw offset:lw.gdn.a_log.data_offset atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)lw.gdn.dt_bias.mtl_buffer_raw offset:lw.gdn.dt_bias.data_offset atIndex:3];
-            [enc setBuffer:gp.s_state_pool offset:0 atIndex:4];
-            [enc setBuffer:gp.s_hist_pool offset:0 atIndex:5];
-            [enc setBuffer:b_gdn_core offset:0 atIndex:6];
-            [enc setBuffer:b_slot_ids offset:0 atIndex:7];
-            [enc setBuffer:b_slot_offsets offset:0 atIndex:8];
-            [enc setBytes:&sa length:sizeof(sa) atIndex:9];
-        } else {
-            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_gdn_delta_recurrent_batched];
-            [enc setBuffer:b_gdn_qkv_conv offset:0 atIndex:0];
-            [enc setBuffer:b_gdn_ab offset:0 atIndex:1];
-            [enc setBuffer:(__bridge id<MTLBuffer>)lw.gdn.a_log.mtl_buffer_raw offset:lw.gdn.a_log.data_offset atIndex:2];
-            [enc setBuffer:(__bridge id<MTLBuffer>)lw.gdn.dt_bias.mtl_buffer_raw offset:lw.gdn.dt_bias.data_offset atIndex:3];
-            [enc setBuffer:gp.s_state_pool offset:0 atIndex:4];
-            [enc setBuffer:b_gdn_core offset:0 atIndex:5];
-            [enc setBuffer:b_slot_ids offset:0 atIndex:6];
-            [enc setBuffer:b_slot_offsets offset:0 atIndex:7];
-            [enc setBytes:&sa length:sizeof(sa) atIndex:8];
-        }
+        GdnStepBatchedRingArgs sa{
+            num_slots, 16u, num_v_heads, 128u, conv_dim, 64u,
+            num_v_heads * 128u * 128u, eps, ring_stride, do_hist, 0u, 0u
+        };
+        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_gdn_delta_recurrent_batched_ring];
+        [enc setBuffer:b_gdn_qkv_conv offset:0 atIndex:0];
+        [enc setBuffer:b_gdn_ab offset:0 atIndex:1];
+        [enc setBuffer:(__bridge id<MTLBuffer>)lw.gdn.a_log.mtl_buffer_raw offset:lw.gdn.a_log.data_offset atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)lw.gdn.dt_bias.mtl_buffer_raw offset:lw.gdn.dt_bias.data_offset atIndex:3];
+        [enc setBuffer:gp.s_state_pool offset:0 atIndex:4];
+        [enc setBuffer:b_gdn_core offset:0 atIndex:5];
+        [enc setBuffer:b_slot_ids offset:0 atIndex:6];
+        [enc setBuffer:b_slot_rings offset:0 atIndex:7];
+        [enc setBuffer:b_slot_offsets offset:0 atIndex:8];
+        [enc setBytes:&sa length:sizeof(sa) atIndex:9];
         [enc dispatchThreadgroups:MTLSizeMake(4, num_v_heads, num_slots) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -821,11 +886,13 @@ struct HeavyMetalBatchEngine::Impl {
         rope_cfg.rotary_dim = static_cast<uint32_t>(mcfg.head_dim * mcfg.partial_rotary_factor);
         rope_cfg.rope_theta = mcfg.rope_theta;
 
-        // Fill GPU slot_ids & slot_offsets buffers for batched GDN kernels
+        // Fill GPU slot_ids, slot_rings & slot_offsets buffers for batched GDN ring kernels
         auto* sids = static_cast<uint32_t*>([b_slot_ids contents]);
+        auto* srings = static_cast<uint32_t*>([b_slot_rings contents]);
         auto* soffs = static_cast<uint32_t*>([b_slot_offsets contents]);
         for (uint32_t i = 0; i < C; ++i) {
             sids[i] = slices[i].slot_id;
+            srings[i] = slots[slices[i].slot_id].gdn_ring_idx;
             soffs[i] = slices[i].tok_off;
         }
         soffs[C] = total_M;
@@ -867,6 +934,7 @@ struct HeavyMetalBatchEngine::Impl {
             }
 
             // 2. 40 Transformer Layers
+            bool h_norm_ready = false;
             for (int l = 0; l < mcfg.num_hidden_layers; ++l) {
                 const auto& lw = layers[static_cast<size_t>(l)];
 
@@ -892,10 +960,12 @@ struct HeavyMetalBatchEngine::Impl {
                             slc.M_s, 2048, 4, mcfg.rms_norm_eps);
                     }
                     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    h_norm_ready = false;
                 }
 
                 // Unified Attn HC pre-block
-                encode_hc_pre(enc, lw.attn_hc, true, total_M, mcfg.rms_norm_eps);
+                encode_hc_pre(enc, lw.attn_hc, true, total_M, mcfg.rms_norm_eps, 0ull, h_norm_ready);
+                h_norm_ready = false;
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                 if (!lw.is_full_attn) {
@@ -1042,14 +1112,19 @@ struct HeavyMetalBatchEngine::Impl {
                     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 }
 
-                // Unified Attn HC residual inject
-                kd->encode_hc_inject_residual(e_raw, (__bridge void*)b_h_streams, 0,
-                                              (__bridge void*)b_blk_out, 0,
-                                              (__bridge void*)b_hc_inj_w, 0, total_M);
+                // Unified Attn HC residual inject fused with MLP HC RMSNorm
+                kd->encode_hc_inject_and_rmsnorm(
+                    e_raw,
+                    (__bridge void*)b_h_streams, 0,
+                    (__bridge void*)b_blk_out, 0,
+                    (__bridge void*)b_hc_inj_w, 0,
+                    lw.mlp_hc.hc_norm,
+                    (__bridge void*)b_h_norm, 0,
+                    total_M, mcfg.rms_norm_eps);
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-                // Unified MLP HC pre-block
-                encode_hc_pre(enc, lw.mlp_hc, true, total_M, mcfg.rms_norm_eps);
+                // Unified MLP HC pre-block (b_h_norm already populated by fused inject+rmsnorm!)
+                encode_hc_pre(enc, lw.mlp_hc, true, total_M, mcfg.rms_norm_eps, 0ull, /*skip_rmsnorm=*/true);
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                 // Unified Concurrent Shared Expert || Deduplicated Routed MoE across ALL C slots!
@@ -1067,18 +1142,55 @@ struct HeavyMetalBatchEngine::Impl {
                     total_M, 2048, 512, 256, 8);
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-                // Unified MLP HC residual inject
-                kd->encode_hc_inject_residual(e_raw, (__bridge void*)b_h_streams, 0,
-                                              (__bridge void*)b_blk_out, 0,
-                                              (__bridge void*)b_hc_inj_w, 0, total_M);
-                if (l + 1 < mcfg.num_hidden_layers || compute_logits_all || compute_logits_last) {
-                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                // Unified MLP HC residual inject (fused with next Attn HC RMSNorm or final_mixer HC RMSNorm)
+                if (l + 1 < mcfg.num_hidden_layers) {
+                    if (ple.present && (l + 1) == ple.layer_id) {
+                        // CRITICAL: Layer 1 PLE modifies b_h_streams BEFORE Layer 1 Attn RMSNorm -> never fuse here!
+                        kd->encode_hc_inject_residual(e_raw, (__bridge void*)b_h_streams, 0,
+                                                      (__bridge void*)b_blk_out, 0,
+                                                      (__bridge void*)b_hc_inj_w, 0, total_M);
+                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        h_norm_ready = false;
+                    } else {
+                        kd->encode_hc_inject_and_rmsnorm(
+                            e_raw,
+                            (__bridge void*)b_h_streams, 0,
+                            (__bridge void*)b_blk_out, 0,
+                            (__bridge void*)b_hc_inj_w, 0,
+                            layers[static_cast<size_t>(l + 1)].attn_hc.hc_norm,
+                            (__bridge void*)b_h_norm, 0,
+                            total_M, mcfg.rms_norm_eps);
+                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        h_norm_ready = true;
+                    }
+                } else {
+                    const bool fuse_final_norm = compute_logits_all || (compute_logits_last && total_M == 1u);
+                    if (fuse_final_norm) {
+                        kd->encode_hc_inject_and_rmsnorm(
+                            e_raw,
+                            (__bridge void*)b_h_streams, 0,
+                            (__bridge void*)b_blk_out, 0,
+                            (__bridge void*)b_hc_inj_w, 0,
+                            final_mixer.hc_norm,
+                            (__bridge void*)b_h_norm, 0,
+                            total_M, mcfg.rms_norm_eps);
+                        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        h_norm_ready = true;
+                    } else {
+                        kd->encode_hc_inject_residual(e_raw, (__bridge void*)b_h_streams, 0,
+                                                      (__bridge void*)b_blk_out, 0,
+                                                      (__bridge void*)b_hc_inj_w, 0, total_M);
+                        if (compute_logits_last) {
+                            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        }
+                        h_norm_ready = false;
+                    }
                 }
             }
 
             // 3. Final Hyper-Connection Mixer + lm_head + GPU Argmax
             if (compute_logits_all) {
-                encode_hc_pre(enc, final_mixer, false, total_M, mcfg.rms_norm_eps, 0ull);
+                encode_hc_pre(enc, final_mixer, false, total_M, mcfg.rms_norm_eps, 0ull, h_norm_ready);
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 // All m0 chunks read disjoint b_x_mid slices and write disjoint b_logits_f32 slices (prefill_sc == nullptr)
                 for (uint32_t m0 = 0; m0 < total_M; m0 += 32u) {
@@ -1100,7 +1212,7 @@ struct HeavyMetalBatchEngine::Impl {
                                       nullptr, 0, total_M, static_cast<uint32_t>(mcfg.vocab_size));
             } else if (compute_logits_last) {
                 const uint64_t last_h_off = uint64_t(total_M - 1u) * 8192ull * 2ull;
-                encode_hc_pre(enc, final_mixer, false, 1u, mcfg.rms_norm_eps, last_h_off);
+                encode_hc_pre(enc, final_mixer, false, 1u, mcfg.rms_norm_eps, last_h_off, h_norm_ready);
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 if (lm_head.entry->dtype == DType::BF16) {
                     kd->encode_bf16_linear(e_raw, (__bridge void*)b_x_mid, 0, lm_head,
@@ -1147,13 +1259,10 @@ void HeavyMetalBatchEngine::init(const ServerEngineConfig& cfg) {
     impl_->tokenizer.load(cfg.model_dir);
     impl_->kd = std::make_unique<KernelDispatcher>(*impl_->ctx);
     impl_->qd = std::make_unique<QsaPleDispatcher>(*impl_->ctx);
-    impl_->md = std::make_unique<MtpBatchDispatcher>(*impl_->ctx);
 
-    // Eagerly cache GDN batched PSOs for lock-free dispatch in encode_gdn_batched_layer()
-    impl_->pso_gdn_conv1d_silu_batched = impl_->ctx->mtl_pipeline_raw("hm_gdn_conv1d_silu_batched");
-    impl_->pso_gdn_conv1d_silu_batched_hist = impl_->ctx->mtl_pipeline_raw("hm_gdn_conv1d_silu_batched_hist");
-    impl_->pso_gdn_delta_recurrent_batched = impl_->ctx->mtl_pipeline_raw("hm_gdn_delta_recurrent_batched");
-    impl_->pso_gdn_delta_recurrent_batched_hist = impl_->ctx->mtl_pipeline_raw("hm_gdn_delta_recurrent_batched_hist");
+    // Eagerly cache GDN ring batched PSOs for lock-free dispatch in encode_gdn_batched_layer()
+    impl_->pso_gdn_conv1d_silu_batched_ring = impl_->ctx->mtl_pipeline_raw("hm_gdn_conv1d_silu_batched_ring");
+    impl_->pso_gdn_delta_recurrent_batched_ring = impl_->ctx->mtl_pipeline_raw("hm_gdn_delta_recurrent_batched_ring");
     impl_->pso_gdn_rmsnorm_gated = impl_->ctx->mtl_pipeline_raw("hm_gdn_rmsnorm_gated");
 
     const auto& m = impl_->loader.manifest();
@@ -1223,6 +1332,11 @@ void HeavyMetalBatchEngine::init(const ServerEngineConfig& cfg) {
     impl_->num_gdn_layers = static_cast<uint32_t>(gdn_cnt);
     impl_->num_qsa_layers = static_cast<uint32_t>(qsa_cnt);
 
+    // On-the-fly GPU quantization of all 81 HC weight pairs to AFFINE8_G64 (saves ~320 MB/tok in M<=8 decode!)
+    if (impl_->cfg.quantize_hc_affine8) {
+        impl_->build_hc_affine8_pool();
+    }
+
     // Allocate unified Trellis-KV pool + PrefixCache
     const uint32_t min_pages = std::max<uint32_t>(
         (impl_->cfg.max_seq_len + kTrellisPageSize - 1u) / kTrellisPageSize, 256u);
@@ -1249,18 +1363,17 @@ void HeavyMetalBatchEngine::init(const ServerEngineConfig& cfg) {
         impl_->prefix_cache = std::make_unique<PrefixCache>(pcfg, impl_->kv_storage.get());
     }
 
-    // Allocate contiguous multi-slot GDN state & rollback history pools
+    // Allocate contiguous multi-slot GDN 4-ring state pools (0 GPU rollback copies!)
+    // When mtp3_enabled == true: 4 buffers/slot (indexed by slot_id * 4 + gdn_ring_idx).
+    // When mtp3_enabled == false: 1 buffer/slot (saves 3x RAM!).
     id<MTLDevice> dev = (__bridge id<MTLDevice>)impl_->ctx->mtl_device_raw();
     const uint32_t S_max = impl_->cfg.max_slots;
-    impl_->ensure_rb_buffers(S_max);
+    impl_->gdn_ring_stride = impl_->cfg.mtp3_enabled ? 4u : 1u;
+    const size_t ring_entries = size_t(S_max) * size_t(impl_->gdn_ring_stride);
     impl_->gdn_pools.resize(impl_->num_gdn_layers);
     for (auto& gp : impl_->gdn_pools) {
-        gp.conv_state_pool = alloc_shared(dev, size_t(S_max) * 8192ull * 3 * 2);
-        gp.s_state_pool = alloc_shared(dev, size_t(S_max) * 32ull * 128 * 128 * 4);
-        if (impl_->cfg.mtp3_enabled) {
-            gp.conv_hist_pool = alloc_private(dev, size_t(S_max) * 3ull * 8192ull * 3 * 2);
-            gp.s_hist_pool = alloc_private(dev, size_t(S_max) * 3ull * 32ull * 128 * 128 * 4);
-        }
+        gp.conv_state_pool = alloc_shared(dev, ring_entries * 8192ull * 3 * 2);
+        gp.s_state_pool = alloc_shared(dev, ring_entries * 32ull * 128 * 128 * 4);
     }
 
     // Allocate per-slot PLE & QSA states (idx_k_comp starts compact at <=32K tok = 20 MiB/slot
@@ -1303,6 +1416,8 @@ void HeavyMetalBatchEngine::init(const ServerEngineConfig& cfg) {
         m3.max_draft_k = 3;
         m3.prefill_chunk = impl_->cfg.prefill_chunk;
         m3.fast_i8_prefill = impl_->cfg.fast_i8_prefill;
+        m3.use_affine4_draft_head = impl_->cfg.mtp3_affine4_draft_head;
+        m3.quantize_hc_affine8 = impl_->cfg.quantize_hc_affine8;
         impl_->mtp_drafter = std::make_unique<Mtp3Drafter>();
         impl_->mtp_drafter->init(*impl_->ctx, impl_->loader, m3);
     }
@@ -1427,6 +1542,7 @@ void HeavyMetalBatchEngine::reset_slot(uint32_t slot_id) {
     auto& sl = impl_->slots[slot_id];
     sl.seq_len = 0;
     sl.rope_delta = 0;
+    sl.gdn_ring_idx = 0;
     sl.mtp_kv_origin = 0;
     sl.has_last_h4 = false;
     sl.saved_idx_pages = 0;
@@ -1448,10 +1564,11 @@ void HeavyMetalBatchEngine::reset_slot(uint32_t slot_id) {
     }
     const size_t conv_slot_bytes = 8192ull * 3 * 2;
     const size_t s_slot_bytes = 32ull * 128 * 128 * 4;
+    const size_t active_entry = size_t(slot_id) * size_t(impl_->gdn_ring_stride);
     for (auto& gp : impl_->gdn_pools) {
-        std::memset(static_cast<uint8_t*>([gp.conv_state_pool contents]) + size_t(slot_id) * conv_slot_bytes,
+        std::memset(static_cast<uint8_t*>([gp.conv_state_pool contents]) + active_entry * conv_slot_bytes,
                     0, conv_slot_bytes);
-        std::memset(static_cast<uint8_t*>([gp.s_state_pool contents]) + size_t(slot_id) * s_slot_bytes,
+        std::memset(static_cast<uint8_t*>([gp.s_state_pool contents]) + active_entry * s_slot_bytes,
                     0, s_slot_bytes);
     }
     if (impl_->mtp_drafter) {
@@ -1780,66 +1897,8 @@ void HeavyMetalBatchEngine::commit_slot_verify(
 void HeavyMetalBatchEngine::commit_slots_verify_batch(std::span<const CommitVerifySlotInput> commits) {
     if (commits.empty()) return;
 
-    // 1. Collect all slots needing GDN state rollback and execute ONE SINGLE Metal command buffer
-    //    across ALL 30 GDN layers and ALL rejected slots simultaneously!
-    std::vector<uint32_t> rb_slots;
-    std::vector<uint32_t> rb_accepted;
-    rb_slots.reserve(commits.size());
-    rb_accepted.reserve(commits.size());
-    for (const auto& c : commits) {
-        const auto& sl = impl_->slots.at(c.slot_id);
-        if (c.num_accepted < c.num_drafted && sl.verify_num_tokens > 1u && c.num_accepted < 3u) {
-            rb_slots.push_back(c.slot_id);
-            rb_accepted.push_back(c.num_accepted);
-        }
-    }
-
-    if (!rb_slots.empty() && !impl_->gdn_pools.empty() &&
-        impl_->gdn_pools[0].conv_hist_pool != nil && impl_->gdn_pools[0].s_hist_pool != nil) {
-        const uint32_t n_rb = static_cast<uint32_t>(rb_slots.size());
-        impl_->ensure_rb_buffers(n_rb);
-        std::memcpy([impl_->b_rb_slot_ids contents], rb_slots.data(), size_t(n_rb) * sizeof(uint32_t));
-        std::memcpy([impl_->b_rb_accepted contents], rb_accepted.data(), size_t(n_rb) * sizeof(uint32_t));
-
-        const uint32_t conv_slot_bytes = 8192u * 3u * 2u;
-        const uint32_t s_slot_bytes = 32u * 128u * 128u * 4u;
-
-        @autoreleasepool {
-            id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)impl_->ctx->mtl_queue_raw();
-            id<MTLCommandBuffer> cb = [queue commandBuffer];
-            // All 60 dispatches (30 GDN layers x conv + s_state) touch completely disjoint layer buffers -> 0 barriers!
-            id<MTLComputeCommandEncoder> enc =
-                [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-            void* e_raw = (__bridge void*)enc;
-            for (uint32_t g = 0; g < impl_->num_gdn_layers; ++g) {
-                auto& gp = impl_->gdn_pools[g];
-                impl_->md->encode_gdn_state_rollback_batch(
-                    e_raw,
-                    (__bridge void*)gp.conv_hist_pool, 0,
-                    (__bridge void*)gp.conv_state_pool, 0,
-                    (__bridge void*)impl_->b_rb_slot_ids, 0,
-                    (__bridge void*)impl_->b_rb_accepted, 0,
-                    n_rb, conv_slot_bytes, 3u);
-                impl_->md->encode_gdn_state_rollback_batch(
-                    e_raw,
-                    (__bridge void*)gp.s_hist_pool, 0,
-                    (__bridge void*)gp.s_state_pool, 0,
-                    (__bridge void*)impl_->b_rb_slot_ids, 0,
-                    (__bridge void*)impl_->b_rb_accepted, 0,
-                    n_rb, s_slot_bytes, 3u);
-            }
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            if ([cb status] != MTLCommandBufferStatusCompleted) {
-                NSError* err = [cb error];
-                std::string msg = err ? [[err localizedDescription] UTF8String] : "command buffer failed";
-                throw std::runtime_error("HeavyMetalBatchEngine batched GDN rollback failed: " + msg);
-            }
-        }
-    }
-
-    // 2. Finalize per-slot CPU/lightweight states (last_h4, PLE conv, QSA indexer tail, MTP3 rollback, idx pages)
+    // Finalize per-slot states: O(1) zero-copy 4-ring GDN rollback (0 GPU dispatches, 0 bytes copied!),
+    // last_h4, PLE conv, QSA indexer tail, MTP3 rollback, and completed idx pages.
     for (const auto& c : commits) {
         auto& sl = impl_->slots.at(c.slot_id);
         if (sl.verify_num_tokens > 0u) {
@@ -1850,6 +1909,12 @@ void HeavyMetalBatchEngine::commit_slots_verify_batch(std::span<const CommitVeri
         }
 
         if (c.num_accepted < c.num_drafted && sl.verify_num_tokens > 1u) {
+            // 1. Zero-copy O(1) 4-ring GDN state rollback: point directly to post-step `num_accepted` ring slice!
+            if (c.num_accepted < 3u && (c.num_accepted + 1u) < sl.verify_num_tokens &&
+                impl_->gdn_ring_stride == 4u) {
+                sl.gdn_ring_idx = (sl.gdn_ring_idx + 1u + c.num_accepted) & 3u;
+            }
+
             // 2a. Roll back PLE prev-2 token history & dilated conv state [8192, 9] (3 us!)
             const uint32_t steps = std::min<uint32_t>(c.num_accepted + 1u, std::min<uint32_t>(sl.verify_num_tokens, 9u));
             int32_t pt0 = sl.pre_ple_prev[0];
@@ -2053,11 +2118,13 @@ bool HeavyMetalBatchEngine::restore_gdn_anchor(
 
     read_bytes([sl.ple_conv_state contents], ple_bytes);
 
+    sl.gdn_ring_idx = 0u;
+    const size_t active_entry = size_t(slot_id) * size_t(impl_->gdn_ring_stride);
     for (uint32_t g = 0; g < impl_->num_gdn_layers; ++g) {
         auto& gp = impl_->gdn_pools[g];
-        read_bytes(static_cast<uint8_t*>([gp.conv_state_pool contents]) + size_t(slot_id) * conv_slot_bytes,
+        read_bytes(static_cast<uint8_t*>([gp.conv_state_pool contents]) + active_entry * conv_slot_bytes,
                    conv_slot_bytes);
-        read_bytes(static_cast<uint8_t*>([gp.s_state_pool contents]) + size_t(slot_id) * s_slot_bytes,
+        read_bytes(static_cast<uint8_t*>([gp.s_state_pool contents]) + active_entry * s_slot_bytes,
                    s_slot_bytes);
     }
     for (uint32_t q = 0; q < impl_->num_qsa_layers; ++q) {
@@ -2119,12 +2186,13 @@ std::vector<uint8_t> HeavyMetalBatchEngine::capture_gdn_anchor(uint32_t slot_id,
     std::memcpy(p, [sl.ple_conv_state contents], ple_bytes);
     p += ple_bytes;
 
+    const size_t active_entry = size_t(slot_id) * size_t(impl_->gdn_ring_stride) + size_t(sl.gdn_ring_idx);
     for (uint32_t g = 0; g < impl_->num_gdn_layers; ++g) {
         const auto& gp = impl_->gdn_pools[g];
-        std::memcpy(p, static_cast<const uint8_t*>([gp.conv_state_pool contents]) + size_t(slot_id) * conv_slot_bytes,
+        std::memcpy(p, static_cast<const uint8_t*>([gp.conv_state_pool contents]) + active_entry * conv_slot_bytes,
                     conv_slot_bytes);
         p += conv_slot_bytes;
-        std::memcpy(p, static_cast<const uint8_t*>([gp.s_state_pool contents]) + size_t(slot_id) * s_slot_bytes,
+        std::memcpy(p, static_cast<const uint8_t*>([gp.s_state_pool contents]) + active_entry * s_slot_bytes,
                     s_slot_bytes);
         p += s_slot_bytes;
     }

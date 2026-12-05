@@ -27,10 +27,12 @@ struct ServerEngineConfig {
     uint32_t max_seq_len = 32768;     // Max tokens per sequence (up to 1M with Trellis-KV)
     uint32_t kv_pool_pages = 2048;    // Physical 64-tok Trellis-KV pages in unified RAM (2048 = 128K tok = ~726 MiB)
     uint32_t prefill_chunk = 512;     // Engine GPU chunk cap (scheduler handles 4096/512 chunking)
-    bool mtp3_enabled = true;         // Enable Qwen4 native MTP3 (K=3) speculative decoding
-    bool fast_i8_prefill = false;     // false = lossless BF16 NAX; true = ~85 TOPS INT8 NAX
-    bool load_ple = true;             // Pure CPU mmap PLE (0 GPU IOMMU wire-in)
-    bool warmup = true;               // 1-token startup warmup to pre-wire weights.hmq
+    bool mtp3_enabled = true;            // Enable Qwen4 native MTP3 (K=3) speculative decoding
+    bool fast_i8_prefill = false;        // false = lossless BF16 NAX; true = ~85 TOPS INT8 NAX
+    bool load_ple = true;                // Pure CPU mmap PLE (0 GPU IOMMU wire-in)
+    bool warmup = true;                  // 1-token startup warmup to pre-wire weights.hmq
+    bool quantize_hc_affine8 = false;    // Optional 8-bit HC weights for M<=8 decode (off by default: preserves 0 KL!)
+    bool mtp3_affine4_draft_head = true; // On-the-fly 4-bit draft-only lm_head for MTP3 M<=2 (0 target KL loss!)
 
     // 2-Tier Persistent Prefix Cache (L1 Unified RAM Radix + L2 NVMe F_NOCACHE)
     bool enable_prefix_cache = true;
@@ -51,7 +53,7 @@ struct ServerEngineConfig {
 // Full multi-slot (C=1..8) GPU implementation of BatchStepBackend for ContinuousBatchScheduler:
 //   - Unified 40-layer Qwen4-35B-A3B forward across C=1..8 slots in ONE Metal 4.1 command buffer
 //   - Real 4-bit L=12 Trellis-KV paged pool (11 layers) + paged QSA compressed indexer keys
-//   - Zero-recompute bit-exact GDN + PLE + QSA speculative rollback (0.11 ms) for MTP3 (K=3)
+//   - Zero-copy 4-ring bit-exact GDN + PLE + QSA speculative rollback (0 GPU copies) for MTP3 (K=3)
 //   - Native 27-layer BF16 Qwen4MoeVision + 3D MRoPE + rope_delta continuation
 //   - 2-Tier PrefixCache (L1 RAM Radix + L2 persistent NVMe) with exact GDN state anchors
 class HeavyMetalBatchEngine final : public BatchStepBackend {
