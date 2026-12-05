@@ -1,0 +1,412 @@
+#include "hm/converter.hpp"
+#include "hm/model_spec.hpp"
+#include "hm/quant_spec.hpp"
+#include "hm/safetensors.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace hm {
+namespace {
+
+void pwrite_all(int fd, const void* buf, size_t nbytes, uint64_t offset) {
+    const uint8_t* p = static_cast<const uint8_t*>(buf);
+    size_t written = 0;
+    while (written < nbytes) {
+        ssize_t r = ::pwrite(fd, p + written, nbytes - written, static_cast<off_t>(offset + written));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error(std::string("pwrite failed: ") + std::strerror(errno));
+        }
+        written += static_cast<size_t>(r);
+    }
+}
+
+int open_output_file(const std::filesystem::path& path, uint64_t total_size) {
+    int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        throw std::runtime_error("Failed to create output file: " + path.string());
+    }
+    // Bypass macOS Unified Buffer Cache during bulk multi-GB writes to keep RAM clean
+    ::fcntl(fd, F_NOCACHE, 1);
+    if (::ftruncate(fd, static_cast<off_t>(total_size)) != 0) {
+        ::close(fd);
+        throw std::runtime_error("ftruncate failed on: " + path.string());
+    }
+    return fd;
+}
+
+struct WorkChunk {
+    size_t plan_idx = 0;
+    size_t src_sub_idx = 0;      // Index into item.src_names (for fused tensors)
+    size_t row_begin = 0;        // Row slice within that source tensor
+    size_t row_count = 0;
+    uint64_t dst_row_offset = 0; // Starting row index in the destination tensor
+};
+
+} // namespace
+
+ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
+    const auto t_start = std::chrono::steady_clock::now();
+    ConvertStats stats;
+
+    if (!std::filesystem::exists(opts.src_dir / "config.json")) {
+        throw std::runtime_error("Missing config.json in source dir: " + opts.src_dir.string());
+    }
+    std::filesystem::create_directories(opts.dst_dir);
+
+    const Qwen4Config cfg = parse_qwen4_config_file(opts.src_dir / "config.json");
+
+    SafetensorsReader reader;
+    reader.open(opts.src_dir);
+    stats.source_tensor_count = reader.metadata().size();
+
+    auto plan = build_qwen4_conversion_plan(cfg, reader.metadata(), opts.mode, opts.head_bf16);
+    stats.output_tensor_count = plan.size();
+
+    // Lay out exact aligned offsets for weights.hmq and ple.bin
+    uint64_t weights_cursor = align_up(sizeof(HmqFileHeader), kTensorAlign);
+    uint64_t ple_cursor = 0;
+
+    HmqManifest manifest;
+    manifest.format_version = kHmqFormatVersion;
+    manifest.model_type = "qwen4_moe";
+    manifest.quant_mode = opts.mode;
+    manifest.group_size = kGroupSize;
+    manifest.head_bf16 = opts.head_bf16;
+    manifest.config = cfg;
+    manifest.tensors.reserve(plan.size());
+
+    int ple_plan_idx = -1;
+    for (size_t i = 0; i < plan.size(); ++i) {
+        const auto& item = plan[i];
+        uint64_t data_bytes = 0;
+        uint64_t sb_bytes = 0;
+        compute_tensor_storage_bytes(item.dst_dtype, item.dst_shape, data_bytes, sb_bytes);
+
+        HmqTensorEntry entry;
+        entry.name = item.dst_name;
+        entry.role = item.role;
+        entry.file = item.dst_file;
+        entry.dtype = item.dst_dtype;
+        entry.shape = item.dst_shape;
+        entry.data_bytes = data_bytes;
+        entry.sb_bytes = sb_bytes;
+        entry.group_size = entry.is_quantized() ? kGroupSize : 0;
+        entry.splits = item.splits;
+
+        if (item.dst_file == "ple.bin") {
+            ple_plan_idx = static_cast<int>(i);
+            entry.data_offset = ple_cursor;
+            ple_cursor = align_up(ple_cursor + data_bytes, kPageSize);
+        } else {
+            weights_cursor = align_up(weights_cursor, kTensorAlign);
+            entry.data_offset = weights_cursor;
+            weights_cursor += data_bytes;
+            if (sb_bytes > 0) {
+                weights_cursor = align_up(weights_cursor, kTensorAlign);
+                entry.sb_offset = weights_cursor;
+                weights_cursor += sb_bytes;
+            }
+        }
+        manifest.tensors.push_back(std::move(entry));
+    }
+
+    const uint64_t total_weights_bytes = align_up(weights_cursor, kPageSize);
+    const uint64_t total_ple_bytes = align_up(ple_cursor, kPageSize);
+    manifest.weights_file_bytes = total_weights_bytes;
+    manifest.ple_file_bytes = total_ple_bytes;
+    stats.weights_bytes = total_weights_bytes;
+    stats.ple_bytes = total_ple_bytes;
+
+    const int nthreads = (opts.num_threads > 0)
+                             ? opts.num_threads
+                             : std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+
+    if (opts.verbose) {
+        std::printf("[HeavyMetal] Converting Qwen4-35B-A3B (%s%s) using %d CPU threads\n",
+                    quant_mode_name(opts.mode).data(),
+                    opts.head_bf16 ? ", head=bf16" : ", head=8b",
+                    nthreads);
+        std::printf("  Source tensors : %zu across %zu safetensors shards\n",
+                    stats.source_tensor_count, reader.shard_count());
+        std::printf("  Output tensors : %zu (Shared-X fused)\n", stats.output_tensor_count);
+        std::printf("  weights.hmq    : %.2f GiB (%llu B, 16 KiB page-aligned)\n",
+                    static_cast<double>(total_weights_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<unsigned long long>(total_weights_bytes));
+        std::printf("  ple.bin        : %.2f GiB (%llu B, lossless BF16)\n",
+                    static_cast<double>(total_ple_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<unsigned long long>(total_ple_bytes));
+        std::fflush(stdout);
+    }
+
+    // Build parallel work queue for weights.hmq
+    std::vector<WorkChunk> chunks;
+    chunks.reserve(4096);
+    for (size_t i = 0; i < plan.size(); ++i) {
+        const auto& item = plan[i];
+        if (item.dst_file != "weights.hmq") continue;
+
+        if (item.src_names.size() > 1) {
+            // Shared-X vertical concatenation along axis 0
+            uint64_t dst_row = 0;
+            for (size_t s = 0; s < item.src_names.size(); ++s) {
+                const auto& sm = reader.metadata().at(item.src_names[s]);
+                const size_t nrows = static_cast<size_t>(sm.shape[0]);
+                chunks.push_back({i, s, 0, nrows, dst_row});
+                dst_row += nrows;
+            }
+        } else {
+            const auto& entry = manifest.tensors[i];
+            if (entry.is_quantized()) {
+                const size_t K = static_cast<size_t>(entry.shape.back());
+                const size_t total_rows = static_cast<size_t>(entry.numel() / static_cast<int64_t>(K));
+                // Split large tensors (MoE experts & lm_head) into ~16-expert / 8192-row work units
+                size_t chunk_rows = total_rows;
+                if (entry.shape.size() == 3 && entry.shape[0] == 256) {
+                    // 16 experts per work chunk
+                    chunk_rows = static_cast<size_t>(16 * entry.shape[1]);
+                } else if (total_rows > 16384) {
+                    chunk_rows = 8192;
+                }
+                for (size_t r0 = 0; r0 < total_rows; r0 += chunk_rows) {
+                    size_t rc = std::min(chunk_rows, total_rows - r0);
+                    chunks.push_back({i, 0, r0, rc, r0});
+                }
+            } else {
+                // Non-quantized single tensor copied directly
+                chunks.push_back({i, 0, 0, 0, 0});
+            }
+        }
+    }
+
+    // Write weights.hmq in parallel
+    const auto t_w0 = std::chrono::steady_clock::now();
+    const auto weights_path = opts.dst_dir / "weights.hmq";
+    int wfd = open_output_file(weights_path, total_weights_bytes);
+
+    std::atomic<size_t> next_chunk{0};
+    std::atomic<size_t> done_chunks{0};
+    std::mutex err_mtx;
+    std::exception_ptr first_err = nullptr;
+
+    auto worker_fn = [&]() {
+        std::vector<uint8_t> q_buf;
+        std::vector<AffineScaleBias> sb_buf;
+
+        while (true) {
+            if (first_err) return;
+            const size_t ci = next_chunk.fetch_add(1, std::memory_order_relaxed);
+            if (ci >= chunks.size()) break;
+
+            try {
+                const auto& ch = chunks[ci];
+                const auto& item = plan[ch.plan_idx];
+                const auto& entry = manifest.tensors[ch.plan_idx];
+                const std::string& src_name = item.src_names[ch.src_sub_idx];
+                const TensorView tv = reader.get_tensor(src_name);
+
+                if (entry.is_quantized()) {
+                    const size_t K = static_cast<size_t>(entry.shape.back());
+                    const size_t groups_per_row = K / kGroupSize;
+                    const size_t grp_bytes = (entry.dtype == DType::AFFINE6_G64)
+                                                 ? kAffine6GroupBytes
+                                                 : kAffine8GroupBytes;
+                    const size_t out_q_bytes = ch.row_count * groups_per_row * grp_bytes;
+                    const size_t out_sb_count = ch.row_count * groups_per_row;
+
+                    q_buf.resize(out_q_bytes);
+                    sb_buf.resize(out_sb_count);
+
+                    const bf16_t* src_bf16 = reinterpret_cast<const bf16_t*>(tv.data) + ch.row_begin * K;
+                    if (entry.dtype == DType::AFFINE6_G64) {
+                        quantize_rows_affine6(src_bf16, ch.row_count, K, q_buf.data(), sb_buf.data());
+                    } else {
+                        quantize_rows_affine8(src_bf16, ch.row_count, K, q_buf.data(), sb_buf.data());
+                    }
+
+                    const uint64_t q_off = entry.data_offset + ch.dst_row_offset * groups_per_row * grp_bytes;
+                    const uint64_t sb_off = entry.sb_offset + ch.dst_row_offset * groups_per_row * sizeof(AffineScaleBias);
+                    pwrite_all(wfd, q_buf.data(), out_q_bytes, q_off);
+                    pwrite_all(wfd, sb_buf.data(), out_sb_count * sizeof(AffineScaleBias), sb_off);
+                } else {
+                    if (item.src_names.size() > 1) {
+                        // Fused BF16 along axis 0
+                        const size_t K = static_cast<size_t>(entry.shape.back());
+                        const uint64_t dst_off = entry.data_offset + ch.dst_row_offset * K * 2;
+                        pwrite_all(wfd, tv.data, tv.nbytes, dst_off);
+                    } else {
+                        if (tv.nbytes != entry.data_bytes) {
+                            throw std::runtime_error("Byte size mismatch on raw copy for: " + entry.name);
+                        }
+                        pwrite_all(wfd, tv.data, tv.nbytes, entry.data_offset);
+                    }
+                }
+
+                const size_t d = done_chunks.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (opts.verbose && (d % 200 == 0 || d == chunks.size())) {
+                    std::printf("\r  weights.hmq progress: %zu / %zu chunks (%.0f%%)",
+                                d, chunks.size(), 100.0 * static_cast<double>(d) / static_cast<double>(chunks.size()));
+                    std::fflush(stdout);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mtx);
+                if (!first_err) first_err = std::current_exception();
+                return;
+            }
+        }
+    };
+
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<size_t>(nthreads));
+    for (int t = 0; t < nthreads; ++t) pool.emplace_back(worker_fn);
+    for (auto& th : pool) th.join();
+    if (opts.verbose) std::printf("\n");
+
+    if (first_err) {
+        ::close(wfd);
+        std::rethrow_exception(first_err);
+    }
+
+    // Write 64-byte HMQ header at offset 0
+    HmqFileHeader hdr{};
+    std::memcpy(hdr.magic, kHmqMagic, sizeof(hdr.magic));
+    hdr.version = kHmqFormatVersion;
+    hdr.group_size = kGroupSize;
+    hdr.quant_mode = static_cast<uint32_t>(opts.mode);
+    hdr.tensor_align = static_cast<uint32_t>(kTensorAlign);
+    hdr.tensor_count = manifest.tensors.size();
+    hdr.payload_bytes = total_weights_bytes;
+    pwrite_all(wfd, &hdr, sizeof(hdr), 0);
+    ::close(wfd);
+
+    const auto t_w1 = std::chrono::steady_clock::now();
+    stats.elapsed_weights_sec = std::chrono::duration<double>(t_w1 - t_w0).count();
+    if (opts.verbose) {
+        std::printf("  weights.hmq written in %.2f s (%.2f GB/s out)\n",
+                    stats.elapsed_weights_sec,
+                    static_cast<double>(total_weights_bytes) / 1e9 / std::max(1e-6, stats.elapsed_weights_sec));
+        std::fflush(stdout);
+    }
+
+    // Write ple.bin (128 lossless BF16 shards concatenated in order 0..127)
+    const auto t_p0 = std::chrono::steady_clock::now();
+    const auto ple_path = opts.dst_dir / "ple.bin";
+    bool reuse_ple = false;
+    if (opts.skip_ple && std::filesystem::exists(ple_path)) {
+        if (std::filesystem::file_size(ple_path) == total_ple_bytes) {
+            reuse_ple = true;
+            if (opts.verbose) {
+                std::printf("  ple.bin reused existing file (%llu B)\n",
+                            static_cast<unsigned long long>(total_ple_bytes));
+            }
+        }
+    }
+
+    if (!reuse_ple && ple_plan_idx >= 0) {
+        const auto& ple_item = plan[static_cast<size_t>(ple_plan_idx)];
+        int pfd = open_output_file(ple_path, total_ple_bytes);
+
+        // Precompute shard offsets in ple.bin
+        std::vector<uint64_t> shard_offsets(ple_item.src_names.size(), 0);
+        uint64_t cur = 0;
+        for (size_t s = 0; s < ple_item.src_names.size(); ++s) {
+            shard_offsets[s] = cur;
+            cur += reader.get_tensor(ple_item.src_names[s]).nbytes;
+        }
+
+        // Copy shards in parallel using 4 I/O threads (optimal NVMe queue depth without thrashing)
+        const int io_threads = std::min(4, nthreads);
+        std::atomic<size_t> next_shard{0};
+        std::atomic<size_t> done_shards{0};
+        first_err = nullptr;
+
+        auto ple_worker = [&]() {
+            constexpr size_t kCopyBlock = 16 * 1024 * 1024; // 16 MiB
+            while (true) {
+                if (first_err) return;
+                size_t si = next_shard.fetch_add(1, std::memory_order_relaxed);
+                if (si >= ple_item.src_names.size()) break;
+                try {
+                    const std::string& sname = ple_item.src_names[si];
+                    const TensorView tv = reader.get_tensor(sname);
+                    uint64_t off = shard_offsets[si];
+                    size_t pos = 0;
+                    while (pos < tv.nbytes) {
+                        size_t n = std::min(kCopyBlock, tv.nbytes - pos);
+                        pwrite_all(pfd, tv.data + pos, n, off + pos);
+                        pos += n;
+                    }
+                    // Drop source shard from page cache right after copying
+                    reader.release_tensor_pages(sname);
+                    size_t d = done_shards.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (opts.verbose && (d % 16 == 0 || d == ple_item.src_names.size())) {
+                        std::printf("\r  ple.bin progress: %zu / %zu shards (%.0f%%)",
+                                    d, ple_item.src_names.size(),
+                                    100.0 * static_cast<double>(d) / static_cast<double>(ple_item.src_names.size()));
+                        std::fflush(stdout);
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mtx);
+                    if (!first_err) first_err = std::current_exception();
+                    return;
+                }
+            }
+        };
+
+        std::vector<std::thread> io_pool;
+        for (int t = 0; t < io_threads; ++t) io_pool.emplace_back(ple_worker);
+        for (auto& th : io_pool) th.join();
+        if (opts.verbose) std::printf("\n");
+        ::close(pfd);
+        if (first_err) std::rethrow_exception(first_err);
+    }
+
+    const auto t_p1 = std::chrono::steady_clock::now();
+    stats.elapsed_ple_sec = std::chrono::duration<double>(t_p1 - t_p0).count();
+    if (opts.verbose && !reuse_ple) {
+        std::printf("  ple.bin written in %.2f s (%.2f GB/s out)\n",
+                    stats.elapsed_ple_sec,
+                    static_cast<double>(total_ple_bytes) / 1e9 / std::max(1e-6, stats.elapsed_ple_sec));
+    }
+
+    // Copy small metadata & tokenizer files so the destination directory is self-contained
+    static const char* kAuxFiles[] = {
+        "config.json",
+        "generation_config.json",
+        "tiktoken.model",
+        "tokenizer_config.json",
+        "preprocessor_config.json",
+        "processor_config.json",
+        "video_preprocessor_config.json",
+        "encoding_qwen4.py",
+        "tokenization_qwen4.py",
+    };
+    for (const char* f : kAuxFiles) {
+        auto src_f = opts.src_dir / f;
+        if (std::filesystem::exists(src_f)) {
+            std::filesystem::copy_file(src_f, opts.dst_dir / f,
+                                       std::filesystem::copy_options::overwrite_existing);
+        }
+    }
+
+    manifest.save_to_file(opts.dst_dir / "manifest.json");
+
+    const auto t_end = std::chrono::steady_clock::now();
+    stats.elapsed_total_sec = std::chrono::duration<double>(t_end - t_start).count();
+    if (opts.verbose) {
+        std::printf("[HeavyMetal] Done in %.2f s -> %s\n",
+                    stats.elapsed_total_sec, opts.dst_dir.c_str());
+    }
+    return stats;
+}
+
+} // namespace hm

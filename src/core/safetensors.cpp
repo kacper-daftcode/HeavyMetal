@@ -1,0 +1,181 @@
+#include "hm/safetensors.hpp"
+#include "hm/json.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace hm {
+namespace {
+
+std::string read_file_str(const std::filesystem::path& p) {
+    std::ifstream ifs(p);
+    if (!ifs) throw std::runtime_error("Cannot open file: " + p.string());
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+
+} // namespace
+
+SafetensorsReader::~SafetensorsReader() {
+    close();
+}
+
+void SafetensorsReader::close() {
+    for (auto& s : shards_) {
+        if (s.addr && s.addr != MAP_FAILED) {
+            ::munmap(s.addr, s.file_size);
+        }
+        if (s.fd >= 0) {
+            ::close(s.fd);
+        }
+    }
+    shards_.clear();
+    locs_.clear();
+    meta_.clear();
+}
+
+void SafetensorsReader::open(const std::filesystem::path& model_dir) {
+    close();
+    const auto index_path = model_dir / "model.safetensors.index.json";
+    std::vector<std::filesystem::path> shard_files;
+
+    if (std::filesystem::exists(index_path)) {
+        JsonValue idx = JsonValue::parse(read_file_str(index_path));
+        const auto& wm = idx.at("weight_map").as_object();
+        std::set<std::string> unique_files;
+        for (const auto& [tname, fname] : wm) {
+            unique_files.insert(fname.as_string());
+        }
+        for (const auto& f : unique_files) {
+            shard_files.push_back(model_dir / f);
+        }
+    } else if (std::filesystem::exists(model_dir / "model.safetensors")) {
+        shard_files.push_back(model_dir / "model.safetensors");
+    } else {
+        throw std::runtime_error("No safetensors index or model.safetensors found in: " + model_dir.string());
+    }
+
+    for (const auto& sp : shard_files) {
+        map_shard(sp);
+    }
+}
+
+void SafetensorsReader::map_shard(const std::filesystem::path& shard_path) {
+    int fd = ::open(shard_path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        throw std::runtime_error("Failed to open safetensors shard: " + shard_path.string());
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        ::close(fd);
+        throw std::runtime_error("fstat failed on: " + shard_path.string());
+    }
+    const size_t file_size = static_cast<size_t>(st.st_size);
+    if (file_size < 8) {
+        ::close(fd);
+        throw std::runtime_error("Safetensors file too small: " + shard_path.string());
+    }
+
+    void* addr = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (addr == MAP_FAILED) {
+        ::close(fd);
+        throw std::runtime_error("mmap failed on: " + shard_path.string());
+    }
+
+    uint64_t header_len = 0;
+    std::memcpy(&header_len, addr, sizeof(uint64_t));
+    if (8 + header_len > file_size) {
+        ::munmap(addr, file_size);
+        ::close(fd);
+        throw std::runtime_error("Invalid safetensors header length in: " + shard_path.string());
+    }
+
+    std::string_view hdr_sv(static_cast<const char*>(addr) + 8, static_cast<size_t>(header_len));
+    JsonValue hdr = JsonValue::parse(hdr_sv);
+
+    const size_t shard_idx = shards_.size();
+    const size_t base_off = 8 + static_cast<size_t>(header_len);
+
+    MappedShard ms;
+    ms.path = shard_path;
+    ms.fd = fd;
+    ms.addr = addr;
+    ms.file_size = file_size;
+    ms.data_base_offset = base_off;
+    shards_.push_back(std::move(ms));
+
+    for (const auto& [k, v] : hdr.as_object()) {
+        if (k == "__metadata__") continue;
+        DType dt = DType::BF16;
+        const std::string& dt_str = v.at("dtype").as_string();
+        if (!parse_dtype(dt_str, dt)) {
+            throw std::runtime_error("Unsupported safetensors dtype '" + dt_str + "' for tensor " + k);
+        }
+        std::vector<int64_t> shape;
+        for (const auto& d : v.at("shape").as_array()) {
+            shape.push_back(d.as_int());
+        }
+        const auto& offs = v.at("data_offsets").as_array();
+        if (offs.size() != 2) {
+            throw std::runtime_error("Invalid data_offsets for tensor: " + k);
+        }
+        const size_t rel_begin = static_cast<size_t>(offs[0].as_int());
+        const size_t rel_end = static_cast<size_t>(offs[1].as_int());
+        if (rel_end < rel_begin || base_off + rel_end > file_size) {
+            throw std::runtime_error("Tensor data_offsets out of bounds: " + k);
+        }
+
+        TensorLoc loc;
+        loc.shard_idx = shard_idx;
+        loc.offset_in_file = base_off + rel_begin;
+        loc.nbytes = rel_end - rel_begin;
+        loc.dtype = dt;
+        loc.shape = shape;
+        locs_.emplace(k, std::move(loc));
+
+        SourceTensorMeta sm;
+        sm.name = k;
+        sm.dtype = dt;
+        sm.shape = std::move(shape);
+        meta_.emplace(k, std::move(sm));
+    }
+}
+
+TensorView SafetensorsReader::get_tensor(const std::string& name) const {
+    auto it = locs_.find(name);
+    if (it == locs_.end()) {
+        throw std::runtime_error("Tensor not found in safetensors: " + name);
+    }
+    const auto& loc = it->second;
+    const auto& shard = shards_[loc.shard_idx];
+    TensorView tv;
+    tv.data = static_cast<const uint8_t*>(shard.addr) + loc.offset_in_file;
+    tv.nbytes = loc.nbytes;
+    tv.dtype = loc.dtype;
+    tv.shape = loc.shape;
+    return tv;
+}
+
+void SafetensorsReader::release_tensor_pages(const std::string& name) const {
+    auto it = locs_.find(name);
+    if (it == locs_.end()) return;
+    const auto& loc = it->second;
+    const auto& shard = shards_[loc.shard_idx];
+    const uintptr_t base = reinterpret_cast<uintptr_t>(shard.addr);
+    const uintptr_t start = (base + loc.offset_in_file + kPageSize - 1) & ~(kPageSize - 1);
+    const uintptr_t end = (base + loc.offset_in_file + loc.nbytes) & ~(kPageSize - 1);
+    if (end > start) {
+        ::madvise(reinterpret_cast<void*>(start), end - start, MADV_DONTNEED);
+    }
+}
+
+} // namespace hm
