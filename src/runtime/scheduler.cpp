@@ -13,15 +13,6 @@ inline double elapsed_ms(std::chrono::steady_clock::time_point t0,
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
 }
 
-struct ScopeResetBool {
-    bool& flag;
-    std::mutex& mu;
-    ~ScopeResetBool() {
-        std::lock_guard<std::mutex> lk(mu);
-        flag = false;
-    }
-};
-
 } // namespace
 
 // ============================================================================
@@ -53,6 +44,7 @@ void ContinuousBatchScheduler::Slot::clear_for_reuse(uint32_t id) {
     prefix_hit_l1 = false;
     prefix_hit_l2 = false;
     on_delta = nullptr;
+    on_admitted = nullptr;
     pending_committed_token = -1;
     pending_draft_tokens.clear();
     pending_draft_logits.clear();
@@ -110,7 +102,7 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(
 
 ContinuousBatchScheduler::~ContinuousBatchScheduler() {
     // Guarantee zero leaked PrefixCache refcounts or uncommitted pages on teardown.
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<std::mutex> step_lk(step_mu_);
     for (auto& sl : slots_) {
         if (sl.phase != SlotPhase::Empty) {
             if (prefix_cache_) {
@@ -129,7 +121,12 @@ ContinuousBatchScheduler::~ContinuousBatchScheduler() {
             sl.clear_for_reuse(sl.slot_id);
         }
     }
+    std::lock_guard<std::mutex> ctrl_lk(ctrl_mu_);
     pending_queue_.clear();
+    active_request_ids_.clear();
+    pending_cancels_.clear();
+    published_snapshots_.clear();
+    published_has_work_ = false;
 }
 
 bool ContinuousBatchScheduler::is_stop_token(const SamplingParams& p, int32_t tok) noexcept {
@@ -161,11 +158,73 @@ SlotSnapshot ContinuousBatchScheduler::make_snapshot(const Slot& s) {
 }
 
 // ============================================================================
-// Public Request Management & Inspection
+// Public Request Management & Inspection (Non-Blocking Control Plane!)
 // ============================================================================
 
+void ContinuousBatchScheduler::apply_pending_cancels_locked() {
+    std::vector<uint64_t> to_cancel;
+    {
+        std::lock_guard<std::mutex> lk(ctrl_mu_);
+        if (pending_cancels_.empty()) return;
+        to_cancel.assign(pending_cancels_.begin(), pending_cancels_.end());
+        pending_cancels_.clear();
+    }
+    for (uint64_t rid : to_cancel) {
+        for (auto& sl : slots_) {
+            if (sl.phase != SlotPhase::Empty && sl.request_id == rid) {
+                sl.cancel_requested = true;
+                break;
+            }
+        }
+    }
+}
+
+void ContinuousBatchScheduler::publish_state_locked() {
+    SchedulerMetrics m{};
+    m.total_requests_completed = total_requests_completed_;
+    m.total_prompt_tokens = total_prompt_tokens_;
+    m.total_gen_tokens = total_gen_tokens_;
+    m.prefix_cache_hits = prefix_cache_hits_;
+    m.prefix_cache_tokens_saved = prefix_cache_tokens_saved_;
+    m.total_mtp_drafted = total_mtp_drafted_;
+    m.total_mtp_accepted = total_mtp_accepted_;
+    m.mtp_accept_rate = (total_mtp_drafted_ > 0)
+                            ? (static_cast<double>(total_mtp_accepted_) / static_cast<double>(total_mtp_drafted_))
+                            : 0.0;
+
+    std::vector<SlotSnapshot> snaps;
+    snaps.reserve(slots_.size());
+
+    double rate_sum = sum_completed_decode_tok_s_;
+    uint64_t rate_cnt = count_completed_decode_rates_;
+    for (const auto& sl : slots_) {
+        if (sl.phase == SlotPhase::Empty) continue;
+        ++m.active_slots;
+        if (sl.phase == SlotPhase::Decoding) {
+            ++m.decoding_slots;
+            if (sl.decode_tok_s > 0.0) {
+                rate_sum += sl.decode_tok_s;
+                ++rate_cnt;
+            }
+        } else if (sl.phase == SlotPhase::Prefilling) {
+            ++m.prefilling_slots;
+        }
+        snaps.push_back(make_snapshot(sl));
+    }
+    m.avg_decode_tok_s = (rate_cnt > 0) ? (rate_sum / static_cast<double>(rate_cnt)) : 0.0;
+    m.avg_ttft_ms = (count_ttft_samples_ > 0) ? (sum_ttft_ms_ / static_cast<double>(count_ttft_samples_)) : 0.0;
+
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    m.queued_requests = static_cast<uint32_t>(pending_queue_.size());
+    m.total_requests_submitted = total_requests_submitted_;
+    m.total_requests_cancelled = total_requests_cancelled_ + total_queued_cancelled_;
+    published_metrics_ = m;
+    published_snapshots_ = std::move(snaps);
+    published_has_work_ = !pending_queue_.empty() || (m.active_slots > 0);
+}
+
 uint64_t ContinuousBatchScheduler::submit(InferenceRequest request) {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
     if (request.request_id == 0) {
         request.request_id = next_request_id_++;
     } else if (request.request_id >= next_request_id_) {
@@ -183,43 +242,73 @@ uint64_t ContinuousBatchScheduler::submit(InferenceRequest request) {
     });
     pending_queue_.insert(pos, std::move(item));
     ++total_requests_submitted_;
+    published_metrics_.queued_requests = static_cast<uint32_t>(pending_queue_.size());
+    published_metrics_.total_requests_submitted = total_requests_submitted_;
+    published_has_work_ = true;
     return rid;
 }
 
 bool ContinuousBatchScheduler::cancel_request(uint64_t request_id) {
     std::vector<DeferredCallback> callbacks;
     bool found = false;
-    {
-        std::lock_guard<std::mutex> lk(mu_);
 
-        // 1. Check waiting queue first
+    // Non-blocking try_lock on step_mu_:
+    //   - If scheduler is idle between ticks, tear down active slots & release PrefixCache pages synchronously.
+    //   - If GPU step() is running on worker thread, NEVER block on step_mu_ — cancel queued items
+    //     or record pending_cancels_ under microsecond ctrl_mu_ so HTTP threads never stall!
+    std::unique_lock<std::mutex> step_lk(step_mu_, std::try_to_lock);
+    if (step_lk.owns_lock()) {
+        // 1. Check waiting queue first (under ctrl_mu_)
+        {
+            std::lock_guard<std::mutex> ctrl_lk(ctrl_mu_);
+            for (auto it = pending_queue_.begin(); it != pending_queue_.end(); ++it) {
+                if (it->req.request_id == request_id) {
+                    if (it->req.on_delta) {
+                        callbacks.push_back({std::move(it->req.on_delta), -1, true, FinishReason::Cancelled});
+                    }
+                    pending_queue_.erase(it);
+                    ++total_queued_cancelled_;
+                    found = true;
+                    break;
+                }
+            }
+        }
+
+        // 2. Check active slots (exclusive ownership via step_mu_)
+        if (!found) {
+            for (auto& sl : slots_) {
+                if (sl.phase != SlotPhase::Empty && sl.request_id == request_id) {
+                    found = true;
+                    finalize_slot_locked(sl, FinishReason::Cancelled, /*emit_terminal_callback=*/true, callbacks);
+                    break;
+                }
+            }
+        }
+
+        if (found) {
+            publish_state_locked();
+        }
+        step_lk.unlock();
+    } else {
+        // GPU step() in flight: fast microsecond control-plane path!
+        std::lock_guard<std::mutex> ctrl_lk(ctrl_mu_);
         for (auto it = pending_queue_.begin(); it != pending_queue_.end(); ++it) {
             if (it->req.request_id == request_id) {
                 if (it->req.on_delta) {
                     callbacks.push_back({std::move(it->req.on_delta), -1, true, FinishReason::Cancelled});
                 }
                 pending_queue_.erase(it);
-                ++total_requests_cancelled_;
+                ++total_queued_cancelled_;
+                published_metrics_.queued_requests = static_cast<uint32_t>(pending_queue_.size());
+                published_metrics_.total_requests_cancelled = total_requests_cancelled_ + total_queued_cancelled_;
+                published_has_work_ = !pending_queue_.empty() || (published_metrics_.active_slots > 0);
                 found = true;
                 break;
             }
         }
-
-        // 2. Check active slots
-        if (!found) {
-            for (auto& sl : slots_) {
-                if (sl.phase != SlotPhase::Empty && sl.request_id == request_id) {
-                    found = true;
-                    if (!stepping_) {
-                        // Safe to immediately tear down slot & release all PrefixCache refcounts.
-                        finalize_slot_locked(sl, FinishReason::Cancelled, /*emit_terminal_callback=*/true, callbacks);
-                    } else {
-                        // Mid-step cancellation from another thread: mark for immediate teardown when step settles.
-                        sl.cancel_requested = true;
-                    }
-                    break;
-                }
-            }
+        if (!found && active_request_ids_.find(request_id) != active_request_ids_.end()) {
+            pending_cancels_.insert(request_id);
+            found = true;
         }
     }
 
@@ -230,66 +319,25 @@ bool ContinuousBatchScheduler::cancel_request(uint64_t request_id) {
 }
 
 bool ContinuousBatchScheduler::has_work() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (!pending_queue_.empty()) return true;
-    for (const auto& sl : slots_) {
-        if (sl.phase != SlotPhase::Empty) return true;
-    }
-    return false;
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    return published_has_work_ || !pending_queue_.empty();
 }
 
 SchedulerMetrics ContinuousBatchScheduler::metrics() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    SchedulerMetrics m{};
-    m.queued_requests = static_cast<uint32_t>(pending_queue_.size());
-    m.total_requests_submitted = total_requests_submitted_;
-    m.total_requests_completed = total_requests_completed_;
-    m.total_requests_cancelled = total_requests_cancelled_;
-    m.total_prompt_tokens = total_prompt_tokens_;
-    m.total_gen_tokens = total_gen_tokens_;
-    m.prefix_cache_hits = prefix_cache_hits_;
-    m.prefix_cache_tokens_saved = prefix_cache_tokens_saved_;
-    m.total_mtp_drafted = total_mtp_drafted_;
-    m.total_mtp_accepted = total_mtp_accepted_;
-    m.mtp_accept_rate = (total_mtp_drafted_ > 0)
-                            ? (static_cast<double>(total_mtp_accepted_) / static_cast<double>(total_mtp_drafted_))
-                            : 0.0;
-
-    double rate_sum = sum_completed_decode_tok_s_;
-    uint64_t rate_cnt = count_completed_decode_rates_;
-    for (const auto& sl : slots_) {
-        if (sl.phase == SlotPhase::Empty) continue;
-        ++m.active_slots;
-        if (sl.phase == SlotPhase::Decoding) {
-            ++m.decoding_slots;
-            if (sl.decode_tok_s > 0.0) {
-                rate_sum += sl.decode_tok_s;
-                ++rate_cnt;
-            }
-        } else if (sl.phase == SlotPhase::Prefilling) {
-            ++m.prefilling_slots;
-        }
-    }
-    m.avg_decode_tok_s = (rate_cnt > 0) ? (rate_sum / static_cast<double>(rate_cnt)) : 0.0;
-    m.avg_ttft_ms = (count_ttft_samples_ > 0) ? (sum_ttft_ms_ / static_cast<double>(count_ttft_samples_)) : 0.0;
-    return m;
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    return published_metrics_;
 }
 
 std::vector<SlotSnapshot> ContinuousBatchScheduler::active_slot_snapshots() const {
-    std::lock_guard<std::mutex> lk(mu_);
-    std::vector<SlotSnapshot> out;
-    out.reserve(slots_.size());
-    for (const auto& sl : slots_) {
-        if (sl.phase != SlotPhase::Empty) out.push_back(make_snapshot(sl));
-    }
-    return out;
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    return published_snapshots_;
 }
 
 std::optional<SlotSnapshot> ContinuousBatchScheduler::get_slot_snapshot(uint64_t request_id) const {
-    std::lock_guard<std::mutex> lk(mu_);
-    for (const auto& sl : slots_) {
-        if (sl.phase != SlotPhase::Empty && sl.request_id == request_id) {
-            return make_snapshot(sl);
+    std::lock_guard<std::mutex> lk(ctrl_mu_);
+    for (const auto& snap : published_snapshots_) {
+        if (snap.request_id == request_id) {
+            return snap;
         }
     }
     return std::nullopt;
@@ -337,7 +385,13 @@ void ContinuousBatchScheduler::finalize_slot_locked(
         slot.delta_finished_sent = true;
     }
 
+    const uint64_t finished_rid = slot.request_id;
     slot.clear_for_reuse(slot.slot_id);
+    if (finished_rid != 0) {
+        std::lock_guard<std::mutex> ctrl_lk(ctrl_mu_);
+        active_request_ids_.erase(finished_rid);
+        pending_cancels_.erase(finished_rid);
+    }
 }
 
 bool ContinuousBatchScheduler::ensure_slot_pages(Slot& slot, uint32_t target_seq_len) {
@@ -413,8 +467,32 @@ void ContinuousBatchScheduler::commit_completed_pages_and_anchors(Slot& slot, bo
     }
 }
 
-void ContinuousBatchScheduler::admit_pending_locked(std::vector<DeferredCallback>& callbacks) {
-    while (!pending_queue_.empty()) {
+void ContinuousBatchScheduler::admit_pending_locked(
+    std::vector<DeferredCallback>& callbacks,
+    std::vector<DeferredAdmitCallback>& admit_callbacks
+) {
+    // Count free slots first without touching ctrl_mu_ if full
+    uint32_t free_slots = 0;
+    for (const auto& sl : slots_) {
+        if (sl.phase == SlotPhase::Empty) ++free_slots;
+    }
+    if (free_slots == 0) return;
+
+    // Pop up to free_slots items atomically from pending_queue_ -> active_request_ids_
+    std::vector<PendingItem> to_admit;
+    {
+        std::lock_guard<std::mutex> ctrl_lk(ctrl_mu_);
+        while (free_slots > 0 && !pending_queue_.empty()) {
+            PendingItem item = std::move(pending_queue_.front());
+            pending_queue_.erase(pending_queue_.begin());
+            active_request_ids_.insert(item.req.request_id);
+            to_admit.push_back(std::move(item));
+            --free_slots;
+        }
+        published_metrics_.queued_requests = static_cast<uint32_t>(pending_queue_.size());
+    }
+
+    for (auto& item : to_admit) {
         // Find a free slot
         Slot* free_slot = nullptr;
         for (auto& sl : slots_) {
@@ -425,9 +503,6 @@ void ContinuousBatchScheduler::admit_pending_locked(std::vector<DeferredCallback
         }
         if (!free_slot) break;
 
-        PendingItem item = std::move(pending_queue_.front());
-        pending_queue_.erase(pending_queue_.begin());
-
         auto& req = item.req;
         const auto now = std::chrono::steady_clock::now();
 
@@ -436,6 +511,9 @@ void ContinuousBatchScheduler::admit_pending_locked(std::vector<DeferredCallback
                 callbacks.push_back({std::move(req.on_delta), -1, true, FinishReason::Error});
             }
             ++total_requests_completed_;
+            std::lock_guard<std::mutex> ctrl_lk(ctrl_mu_);
+            active_request_ids_.erase(req.request_id);
+            pending_cancels_.erase(req.request_id);
             continue;
         }
 
@@ -451,6 +529,7 @@ void ContinuousBatchScheduler::admit_pending_locked(std::vector<DeferredCallback
         free_slot->mtp_draft_k = free_slot->mtp_enabled ? std::min<uint32_t>(req.mtp_draft_k, 3u) : 0u;
         free_slot->is_turn_boundary = req.is_turn_boundary;
         free_slot->on_delta = std::move(req.on_delta);
+        free_slot->on_admitted = std::move(req.on_admitted);
         free_slot->rng.seed(free_slot->sampling_params.seed);
         free_slot->submitted_at = now;
         free_slot->admitted_at = now;
@@ -487,6 +566,16 @@ void ContinuousBatchScheduler::admit_pending_locked(std::vector<DeferredCallback
             } else if (!match.kv_page_ids.empty()) {
                 prefix_cache_->release_pages(match.kv_page_ids);
             }
+        }
+
+        if (free_slot->on_admitted) {
+            admit_callbacks.push_back({
+                std::move(free_slot->on_admitted),
+                free_slot->prefix_matched_tokens,
+                free_slot->prefix_hit_l1,
+                free_slot->prefix_hit_l2
+            });
+            free_slot->on_admitted = nullptr;
         }
     }
 }
@@ -588,6 +677,7 @@ void ContinuousBatchScheduler::run_prefill_step(
                                        (last_prompt_page > 0);
     commit_completed_pages_and_anchors(slot, at_turn_boundary_page);
 
+    apply_pending_cancels_locked();
     if (slot.cancel_requested) {
         finalize_slot_locked(slot, FinishReason::Cancelled, /*emit_terminal_callback=*/true, callbacks);
         ++summary.requests_completed;
@@ -749,6 +839,7 @@ void ContinuousBatchScheduler::run_decode_batch_step(
     summary.decode_batch_input_tokens = total_m;
 
     const auto now = std::chrono::steady_clock::now();
+    apply_pending_cancels_locked();
 
     for (size_t i = 0; i < active_ids.size(); ++i) {
         const uint32_t sid = active_ids[i];
@@ -900,17 +991,13 @@ void ContinuousBatchScheduler::run_decode_batch_step(
 StepSummary ContinuousBatchScheduler::step() {
     StepSummary summary{};
     std::vector<DeferredCallback> callbacks;
+    std::vector<DeferredAdmitCallback> admit_callbacks;
 
     {
-        std::lock_guard<std::mutex> lk(mu_);
-        stepping_ = true;
-    }
-
-    {
-        ScopeResetBool reset_stepping{stepping_, mu_};
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<std::mutex> step_lk(step_mu_);
 
         // 1. Honor any asynchronous cancellations cleanly before scheduling work
+        apply_pending_cancels_locked();
         for (auto& sl : slots_) {
             if (sl.phase != SlotPhase::Empty && sl.cancel_requested) {
                 finalize_slot_locked(sl, FinishReason::Cancelled, /*emit_terminal_callback=*/true, callbacks);
@@ -919,7 +1006,21 @@ StepSummary ContinuousBatchScheduler::step() {
         }
 
         // 2. Admit waiting requests into free slots (priority-ordered, PrefixCache match + GDN restore)
-        admit_pending_locked(callbacks);
+        admit_pending_locked(callbacks, admit_callbacks);
+
+        // Honor any cancellation that arrived concurrently during admission before running GPU work
+        apply_pending_cancels_locked();
+        for (auto& sl : slots_) {
+            if (sl.phase != SlotPhase::Empty && sl.cancel_requested) {
+                finalize_slot_locked(sl, FinishReason::Cancelled, /*emit_terminal_callback=*/true, callbacks);
+                ++summary.requests_completed;
+            }
+        }
+
+        // Publish freshly admitted slots immediately so metrics/snapshots see them even during long prefills
+        if (!admit_callbacks.empty() || summary.requests_completed > 0) {
+            publish_state_locked();
+        }
 
         // 3. Classify active slots into Prefilling vs Decoding
         std::vector<uint32_t> prefilling;
@@ -1010,12 +1111,18 @@ StepSummary ContinuousBatchScheduler::step() {
 
             // Try admitting newly queued requests immediately if any slot finished on this step
             if (summary.requests_completed > 0) {
-                admit_pending_locked(callbacks);
+                admit_pending_locked(callbacks, admit_callbacks);
             }
         }
+
+        // Publish fresh lock-free-readable metrics & slot snapshots under microsecond ctrl_mu_
+        publish_state_locked();
     }
 
-    // Fire streaming callbacks outside mutex so user callbacks may inspect/cancel/submit safely!
+    // Fire callbacks outside ALL mutexes so user callbacks may inspect/cancel/submit safely!
+    for (auto& acb : admit_callbacks) {
+        if (acb.cb) acb.cb(acb.prefix_matched_tokens, acb.hit_l1, acb.hit_l2);
+    }
     for (auto& cb : callbacks) {
         if (cb.cb) cb.cb(cb.token_id, cb.finished, cb.reason);
     }

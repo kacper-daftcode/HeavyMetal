@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -19,6 +20,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -786,7 +788,7 @@ static void test_speculative_verification() {
 // Computes next token deterministically as a hash of (running_state, token_id, pos) so:
 //   - Restoring a GDN anchor at `seq_len` produces BIT-EXACT identical state & tokens as full prefill!
 //   - MTP3 acceptance rate is controllable per slot (0/3, 1/3, 2/3, 3/3) to verify rollback & parity!
-class MockHeavyMetalBackend final : public hm::BatchStepBackend {
+class MockHeavyMetalBackend : public hm::BatchStepBackend {
 public:
     static constexpr size_t kVocab = 128;
     static constexpr int32_t kStopTok = 127;
@@ -1281,6 +1283,95 @@ static void test_continuous_batch_scheduler() {
                    "UNCOMMITTED PAGE LEAK detected after cancelling active slots!");
         std::printf("  Cancellation (queued + mid-prefill + mid-decode): in_use=%u, free+cached=%u/%u: PASS\n",
                     ps.l1_pages_in_use, ps.l1_pages_free + ps.l1_pages_cached, ps.l1_pages_total);
+    }
+
+    // 4E. Non-blocking Control Plane During Slow GPU Step (zero mutex starvation regression test!)
+    {
+        struct SlowGpuBackend final : public MockHeavyMetalBackend {
+            explicit SlowGpuBackend(uint32_t max_s) : MockHeavyMetalBackend(max_s) {}
+            std::atomic<bool> in_gpu_step{false};
+            std::atomic<int> sleep_ms{0};
+
+            std::vector<hm::DecodeVerifySlotOutput> decode_verify_batch(
+                std::span<const hm::DecodeVerifySlotInput> inputs
+            ) override {
+                in_gpu_step.store(true, std::memory_order_release);
+                const int ms = sleep_ms.load(std::memory_order_acquire);
+                if (ms > 0) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+                }
+                auto out = MockHeavyMetalBackend::decode_verify_batch(inputs);
+                in_gpu_step.store(false, std::memory_order_release);
+                return out;
+            }
+        };
+
+        auto pcache = make_prefix_cache(128, 4096);
+        SlowGpuBackend backend(4);
+        hm::SchedulerConfig scfg{};
+        scfg.max_slots = 4;
+        hm::ContinuousBatchScheduler sched(&backend, pcache.get(), scfg);
+
+        std::atomic<uint32_t> admitted_matched{999};
+        std::atomic<bool> r1_cancelled{false};
+
+        hm::InferenceRequest r1{};
+        r1.priority = hm::RequestPriority::Interactive;
+        r1.prompt_ids = make_prompt(130, 701);
+        r1.sampling_params.max_tokens = 200;
+        r1.on_admitted = [&](uint32_t matched, bool, bool) {
+            admitted_matched.store(matched, std::memory_order_release);
+        };
+        r1.on_delta = [&](int32_t, bool fin, hm::FinishReason reason) {
+            if (fin && reason == hm::FinishReason::Cancelled) {
+                r1_cancelled.store(true, std::memory_order_release);
+            }
+        };
+        const uint64_t id1 = sched.submit(r1);
+        while (sched.metrics().decoding_slots == 0 && sched.has_work()) {
+            (void)sched.step(); // Finish chunked prefill (128 + 2) -> r1 enters Decoding!
+        }
+        CHECK_TRUE(sched.metrics().decoding_slots == 1u, "r1 did not enter Decoding!");
+        CHECK_TRUE(admitted_matched.load() == 0u, "on_admitted callback did not fire on admission!");
+
+        // Run a slow 120 ms GPU decode step on a worker thread
+        backend.sleep_ms.store(120, std::memory_order_release);
+        std::thread worker([&]() { (void)sched.step(); });
+
+        while (!backend.in_gpu_step.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        // Measure control-plane latency WHILE GPU step() is actively running!
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool hw = sched.has_work();
+        const auto m_mid = sched.metrics();
+        const auto snap_mid = sched.get_slot_snapshot(id1);
+        hm::InferenceRequest r2{};
+        r2.prompt_ids = make_prompt(20, 702);
+        r2.sampling_params.max_tokens = 4;
+        const uint64_t id2 = sched.submit(r2);
+        const bool cancel_ok = sched.cancel_request(id1);
+        const double ctrl_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+
+        worker.join();
+
+        CHECK_TRUE(hw, "has_work() should be true mid-step");
+        CHECK_TRUE(m_mid.active_slots == 1, "metrics().active_slots should be 1 mid-step");
+        CHECK_TRUE(snap_mid.has_value() && snap_mid->request_id == id1, "get_slot_snapshot() failed mid-step");
+        CHECK_TRUE(cancel_ok, "cancel_request() failed mid-step");
+        CHECK_TRUE(ctrl_ms < 20.0, "Control-plane ops blocked on GPU step() mutex!");
+        CHECK_TRUE(r1_cancelled.load(), "Mid-step cancel did not immediately finalize r1 on the same step!");
+
+        // Finish r2 cleanly
+        backend.sleep_ms.store(0, std::memory_order_release);
+        (void)id2;
+        sched.run_until_idle();
+        CHECK_TRUE(sched.metrics().active_slots == 0, "Expected 0 active slots after draining");
+        CHECK_TRUE(pcache->stats().l1_pages_in_use == 0, "Leaked L1 pages after mid-step cancel!");
+        std::printf("  Non-blocking control plane mid-GPU-step: ctrl_latency=%.3f ms (vs 120 ms GPU step): PASS\n",
+                    ctrl_ms);
     }
 }
 

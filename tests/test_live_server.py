@@ -79,17 +79,29 @@ def http_sse_chat(url: str, body: dict, timeout: float = 60.0) -> dict:
     usage = None
     saw_done = False
     frames = 0
+    t_start = time.monotonic()
+    first_reasoning_ms: float | None = None
+    last_reasoning_ms: float | None = None
+    first_content_ms: float | None = None
+    done_ms: float | None = None
+    transfer_encoding = ""
 
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         assert resp.status == 200, f"HTTP {resp.status}"
         assert "text/event-stream" in resp.headers.get("Content-Type", "")
-        for raw_line in resp:
+        transfer_encoding = resp.headers.get("Transfer-Encoding", "")
+        while True:
+            raw_line = resp.readline()
+            if not raw_line:
+                break
             line = raw_line.decode("utf-8").strip()
             if not line.startswith("data: "):
                 continue
+            now_ms = (time.monotonic() - t_start) * 1000.0
             payload = line[6:]
             if payload == "[DONE]":
                 saw_done = True
+                done_ms = now_ms
                 break
             frames += 1
             obj = json.loads(payload)
@@ -102,8 +114,13 @@ def http_sse_chat(url: str, body: dict, timeout: float = 60.0) -> dict:
                     finish_reason = c0["finish_reason"]
                 delta = c0.get("delta") or {}
                 if delta.get("reasoning_content"):
+                    if first_reasoning_ms is None:
+                        first_reasoning_ms = now_ms
+                    last_reasoning_ms = now_ms
                     reasoning_parts.append(delta["reasoning_content"])
                 if delta.get("content"):
+                    if first_content_ms is None:
+                        first_content_ms = now_ms
                     content_parts.append(delta["content"])
                 if delta.get("tool_calls"):
                     tool_calls.extend(delta["tool_calls"])
@@ -116,6 +133,11 @@ def http_sse_chat(url: str, body: dict, timeout: float = 60.0) -> dict:
         "content": "".join(content_parts),
         "tool_calls": tool_calls,
         "usage": usage,
+        "transfer_encoding": transfer_encoding,
+        "first_reasoning_ms": first_reasoning_ms,
+        "last_reasoning_ms": last_reasoning_ms,
+        "first_content_ms": first_content_ms,
+        "done_ms": done_ms,
     }
 
 
@@ -173,9 +195,14 @@ def main() -> int:
             )
             dt = (time.time() - t0) * 1000.0
             assert r_think["saw_done"], "Missing [DONE]"
+            assert "chunked" in r_think["transfer_encoding"].lower(), f"Expected chunked SSE, got {r_think['transfer_encoding']!r}"
             assert "391" in r_think["content"], f"Expected 391 in content, got: {r_think['content']!r}"
+            assert r_think["first_reasoning_ms"] is not None and r_think["done_ms"] is not None
+            reasoning_span = r_think["last_reasoning_ms"] - r_think["first_reasoning_ms"]
+            assert reasoning_span > 50.0, f"Reasoning tokens arrived in a single burst ({reasoning_span:.1f} ms) instead of streaming incrementally!"
             print(
-                f"  [2] SSE Thinking+Content OK ({dt:.0f} ms, {r_think['frames']} frames): "
+                f"  [2] SSE Thinking+Content OK ({dt:.0f} ms, {r_think['frames']} frames, "
+                f"first_think={r_think['first_reasoning_ms']:.0f}ms, think_span={reasoning_span:.0f}ms, done={r_think['done_ms']:.0f}ms): "
                 f"reasoning={len(r_think['reasoning'])}B, content={r_think['content'].strip()!r}, "
                 f"usage={r_think['usage']}",
                 flush=True,

@@ -167,8 +167,41 @@ RawHttpResponse read_http_response_from_fd(int fd, std::string& carry, bool read
         }
     }
 
+    std::string te_str = resp.header_lower("transfer-encoding");
+    bool is_chunked = (te_str.find("chunked") != std::string::npos);
     std::string cl_str = resp.header_lower("content-length");
-    if (!read_until_eof && !cl_str.empty()) {
+    if (is_chunked) {
+        auto ensure = [&](size_t need) {
+            while (carry.size() < need) {
+                ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                if (n <= 0) return false;
+                carry.append(buf, static_cast<size_t>(n));
+            }
+            return true;
+        };
+        for (;;) {
+            size_t crlf = std::string::npos;
+            while ((crlf = carry.find("\r\n")) == std::string::npos) {
+                ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                carry.append(buf, static_cast<size_t>(n));
+            }
+            if (crlf == std::string::npos) break;
+            std::string hex_line = carry.substr(0, crlf);
+            carry.erase(0, crlf + 2);
+            size_t chunk_sz = static_cast<size_t>(std::strtoull(hex_line.c_str(), nullptr, 16));
+            if (chunk_sz == 0) {
+                // Consume trailing "\r\n"
+                if (ensure(2) && carry.size() >= 2 && carry[0] == '\r' && carry[1] == '\n') {
+                    carry.erase(0, 2);
+                }
+                break;
+            }
+            if (!ensure(chunk_sz + 2)) break;
+            resp.body.append(carry.data(), chunk_sz);
+            carry.erase(0, chunk_sz + 2);
+        }
+    } else if (!read_until_eof && !cl_str.empty()) {
         size_t cl = static_cast<size_t>(std::strtoull(cl_str.c_str(), nullptr, 10));
         while (carry.size() < cl) {
             ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
@@ -917,6 +950,37 @@ public:
             prompt_toks = static_cast<uint32_t>(rt.token_ids.size());
         }
 
+        // Large burst test (>1 MiB SSE payload to saturate macOS send buffer; verifies no EAGAIN drop)
+        if (req.model == "large-burst-test") {
+            const std::string payload(1024, 'A');
+            for (int i = 0; i < 1200; ++i) {
+                if (client_disconnected.load(std::memory_order_acquire)) return;
+                hm::StreamChunk sc;
+                sc.raw_text = (i == 0) ? ("thinking-burst</think>" + payload) : payload;
+                on_chunk(sc);
+            }
+            hm::StreamChunk fin;
+            fin.is_final = true;
+            fin.finish_reason = "stop";
+            fin.usage = {prompt_toks, 1200, 0};
+            on_chunk(fin);
+            return;
+        }
+
+        // Silent prefill disconnect test: checks req.poll_disconnected() without sending any bytes
+        if (req.model == "silent-prefill-cancel-test") {
+            silent_cancel_observed.store(false, std::memory_order_release);
+            for (int i = 0; i < 200; ++i) {
+                if (client_disconnected.load(std::memory_order_acquire) ||
+                    (req.poll_disconnected && req.poll_disconnected())) {
+                    silent_cancel_observed.store(true, std::memory_order_release);
+                    return;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            return;
+        }
+
         // Slow stream mode to verify client-disconnect cancellation
         if (req.model == "slow-cancel-test") {
             cancelled_observed.store(false, std::memory_order_release);
@@ -985,6 +1049,7 @@ public:
     std::vector<hm::ExtractedImage> last_extracted_images;
     hm::ChatCompletionRequest last_req;
     std::atomic<bool> cancelled_observed{false};
+    std::atomic<bool> silent_cancel_observed{false};
     std::atomic<int> slow_chunks_emitted{0};
 };
 
@@ -1143,7 +1208,7 @@ void test_http_server_loopback(const hm::Qwen4Tokenizer* tok) {
         CHECK_EQ(r.status_code, 200);
         CHECK(r.header_lower("content-type").find("text/event-stream") != std::string::npos);
         CHECK(r.header_lower("cache-control").find("no-cache") != std::string::npos);
-        CHECK(r.header_lower("connection").find("keep-alive") != std::string::npos);
+        CHECK(r.header_lower("transfer-encoding").find("chunked") != std::string::npos);
 
         // Parse every SSE "data: ...\n\n" frame
         std::string sse_reasoning, sse_content, sse_finish_reason;
@@ -1352,6 +1417,60 @@ void test_http_server_loopback(const hm::Qwen4Tokenizer* tok) {
         CHECK(backend->slow_chunks_emitted.load() < 400);
         std::printf("  client disconnect mid-SSE cancellation OK (aborted after %d/500 chunks)\n",
                     backend->slow_chunks_emitted.load());
+    }
+
+    // 3j-pre. Large >1 MiB SSE burst with slow client + HTTP/1.1 keep-alive reuse after chunked SSE
+    {
+        int fd = connect_loopback(port);
+        std::string body = R"({"model":"large-burst-test","stream":true,"messages":[{"role":"user","content":"burst"}]})";
+        std::ostringstream req;
+        req << "POST /v1/chat/completions HTTP/1.1\r\n"
+            << "Host: 127.0.0.1:" << port << "\r\n"
+            << "Content-Type: application/json\r\n"
+            << "Content-Length: " << body.size() << "\r\n"
+            << "Connection: keep-alive\r\n\r\n"
+            << body;
+        write_all_fd(fd, req.str());
+        // Let server saturate kernel send buffer before client drains!
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        std::string carry;
+        auto r_burst = read_http_response_from_fd(fd, carry, false);
+        CHECK_EQ(r_burst.status_code, 200);
+        CHECK(r_burst.header_lower("transfer-encoding").find("chunked") != std::string::npos);
+        CHECK(r_burst.body.size() > 1200 * 1024);
+        CHECK(r_burst.body.find(R"("finish_reason":"stop")") != std::string::npos);
+        CHECK(r_burst.body.find("data: [DONE]\n\n") != std::string::npos);
+
+        // Reuse the SAME keep-alive TCP socket right after chunked SSE completed!
+        std::string req2 = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        write_all_fd(fd, req2);
+        auto r_health = read_http_response_from_fd(fd, carry, false);
+        CHECK_EQ(r_health.status_code, 200);
+        CHECK_EQ(hm::JsonValue::parse(r_health.body).at("status").as_string(), std::string("ok"));
+        ::close(fd);
+        std::printf("  >1 MiB SSE burst (no EAGAIN truncation) + keep-alive reuse OK (%zu bytes)\n",
+                    r_burst.body.size());
+    }
+
+    // 3j-pre2. Silent client disconnect during prefill/buffering detected via poll_disconnected
+    {
+        int fd = connect_loopback(port);
+        std::string body = R"({"model":"silent-prefill-cancel-test","stream":true,"messages":[{"role":"user","content":"prefill"}]})";
+        std::ostringstream req;
+        req << "POST /v1/chat/completions HTTP/1.1\r\n"
+            << "Host: 127.0.0.1:" << port << "\r\n"
+            << "Content-Type: application/json\r\n"
+            << "Content-Length: " << body.size() << "\r\n\r\n"
+            << body;
+        write_all_fd(fd, req.str());
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        ::close(fd);
+
+        for (int i = 0; i < 100 && !backend->silent_cancel_observed.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        CHECK(backend->silent_cancel_observed.load());
+        std::printf("  silent prefill client disconnect detection OK\n");
     }
 
     // 3j. Graceful shutdown & zero leaked sockets/pipes

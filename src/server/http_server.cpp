@@ -217,6 +217,12 @@ bool set_nonblocking(int fd) noexcept {
     return ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
+bool clear_nonblocking(int fd) noexcept {
+    int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return false;
+    return ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0;
+}
+
 bool parse_hex_size(std::string_view sv, size_t& out) noexcept {
     sv = trim_ascii(sv);
     if (sv.empty()) return false;
@@ -617,6 +623,10 @@ void HttpServer::accept_loop() {
                     if (errno == EINTR) continue;
                     break;
                 }
+                // On macOS/BSD, accept() inherits O_NONBLOCK from listen_fd_!
+                // Explicitly restore blocking mode on accepted client sockets so
+                // send()/recv() don't spuriously fail with EAGAIN on send-buffer saturation.
+                clear_nonblocking(cfd);
                 int one = 1;
                 ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 #ifdef SO_NOSIGPIPE
@@ -694,12 +704,42 @@ bool HttpServer::send_all(int client_fd, const char* data, size_t len, std::atom
         if (n < 0 && errno == EINTR) {
             continue;
         }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            pollfd pfds[2]{};
+            pfds[0].fd = client_fd;
+            pfds[0].events = POLLOUT;
+            pfds[1].fd = wakeup_pipe_[0];
+            pfds[1].events = POLLIN;
+            int rc = ::poll(pfds, 2, 1000);
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+            } else if (rc == 0) {
+                if (!stopping_.load(std::memory_order_acquire)) continue;
+            } else if (!(pfds[1].revents & POLLIN) &&
+                       !(pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) &&
+                       (pfds[0].revents & POLLOUT)) {
+                continue;
+            }
+        }
         if (disconnected) {
             disconnected->store(true, std::memory_order_release);
         }
         return false;
     }
     return true;
+}
+
+bool HttpServer::send_chunked(int client_fd, std::string_view payload, std::atomic<bool>* disconnected) {
+    if (payload.empty()) return true;
+    char hdr[32];
+    int hlen = std::snprintf(hdr, sizeof(hdr), "%zx\r\n", payload.size());
+    if (hlen <= 0) return false;
+    std::string framed;
+    framed.reserve(static_cast<size_t>(hlen) + payload.size() + 2);
+    framed.append(hdr, static_cast<size_t>(hlen));
+    framed.append(payload.data(), payload.size());
+    framed.append("\r\n", 2);
+    return send_all(client_fd, framed.data(), framed.size(), disconnected);
 }
 
 bool HttpServer::read_http_request(
@@ -1219,6 +1259,32 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
     Qwen4StreamParser stream_parser(std::move(pcfg));
 
     std::atomic<bool> client_disconnected{false};
+    parsed.poll_disconnected = [client_fd, this, &client_disconnected]() -> bool {
+        if (stopping_.load(std::memory_order_acquire) ||
+            client_disconnected.load(std::memory_order_acquire)) {
+            return true;
+        }
+        pollfd pfd{};
+        pfd.fd = client_fd;
+        pfd.events = POLLIN | POLLHUP | POLLERR;
+        int rc = ::poll(&pfd, 1, 0);
+        if (rc > 0) {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                client_disconnected.store(true, std::memory_order_release);
+                return true;
+            }
+            if (pfd.revents & POLLIN) {
+                char probe = 0;
+                ssize_t n = ::recv(client_fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+                if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                    client_disconnected.store(true, std::memory_order_release);
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
     UsageStats final_usage{};
     std::string final_finish_reason;
     std::string backend_error;
@@ -1235,7 +1301,8 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: text/event-stream\r\n"
                 "Cache-Control: no-cache\r\n"
-                "Connection: keep-alive\r\n"
+                "Transfer-Encoding: chunked\r\n" +
+                std::string(keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n") +
                 "X-Accel-Buffering: no\r\n" +
                 cors_headers_block() +
                 "\r\n";
@@ -1250,7 +1317,7 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
                     parsed.request_id, created, parsed.model, std::move(delta),
                     std::nullopt, parsed.stream_include_usage);
                 std::string frame = "data: " + dump_json_compact(chunk) + "\n\n";
-                if (!send_all(client_fd, frame.data(), frame.size(), &client_disconnected)) {
+                if (!send_chunked(client_fd, frame, &client_disconnected)) {
                     return false;
                 }
                 role_sent = true;
@@ -1274,7 +1341,7 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
                     parsed.request_id, created, parsed.model, std::move(delta),
                     std::nullopt, parsed.stream_include_usage);
                 std::string frame = "data: " + dump_json_compact(chunk) + "\n\n";
-                if (!send_all(client_fd, frame.data(), frame.size(), &client_disconnected)) return;
+                if (!send_chunked(client_fd, frame, &client_disconnected)) return;
             }
 
             if (!d.content.empty()) {
@@ -1284,7 +1351,7 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
                     parsed.request_id, created, parsed.model, std::move(delta),
                     std::nullopt, parsed.stream_include_usage);
                 std::string frame = "data: " + dump_json_compact(chunk) + "\n\n";
-                if (!send_all(client_fd, frame.data(), frame.size(), &client_disconnected)) return;
+                if (!send_chunked(client_fd, frame, &client_disconnected)) return;
             }
 
             if (!d.tool_calls.empty()) {
@@ -1310,7 +1377,7 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
                         parsed.request_id, created, parsed.model, std::move(delta),
                         std::nullopt, parsed.stream_include_usage);
                     std::string frame = "data: " + dump_json_compact(chunk) + "\n\n";
-                    if (!send_all(client_fd, frame.data(), frame.size(), &client_disconnected)) return;
+                    if (!send_chunked(client_fd, frame, &client_disconnected)) return;
                 }
             }
         };
@@ -1369,6 +1436,7 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
         total_prompt_tokens_.fetch_add(final_usage.prompt_tokens, std::memory_order_relaxed);
         total_completion_tokens_.fetch_add(final_usage.completion_tokens, std::memory_order_relaxed);
 
+        bool chunked_closed_cleanly = false;
         if (!client_disconnected.load(std::memory_order_acquire) && ensure_sse_started()) {
             std::string reason = final_finish_reason;
             if (has_any_tool_calls && (reason.empty() || reason == "stop")) {
@@ -1381,18 +1449,27 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
                 parsed.request_id, created, parsed.model, JsonValue::object(),
                 reason, parsed.stream_include_usage);
             std::string frame = "data: " + dump_json_compact(finish_chunk) + "\n\n";
-            if (send_all(client_fd, frame.data(), frame.size(), &client_disconnected)) {
+            if (send_chunked(client_fd, frame, &client_disconnected)) {
+                bool ok = true;
                 if (parsed.stream_include_usage) {
                     JsonValue usage_chunk = build_sse_usage_chunk(
                         parsed.request_id, created, parsed.model, final_usage);
                     std::string uframe = "data: " + dump_json_compact(usage_chunk) + "\n\n";
-                    send_all(client_fd, uframe.data(), uframe.size(), &client_disconnected);
+                    ok = send_chunked(client_fd, uframe, &client_disconnected);
                 }
-                static constexpr std::string_view kDone = "data: [DONE]\n\n";
-                send_all(client_fd, kDone.data(), kDone.size(), &client_disconnected);
+                if (ok) {
+                    static constexpr std::string_view kDone = "data: [DONE]\n\n";
+                    if (send_chunked(client_fd, kDone, &client_disconnected)) {
+                        static constexpr std::string_view kTerm = "0\r\n\r\n";
+                        chunked_closed_cleanly = send_all(client_fd, kTerm.data(), kTerm.size(), &client_disconnected);
+                    }
+                }
             }
         }
-        // Close socket cleanly after EOF-delimited SSE stream completes.
+        // RFC 9112: Properly terminated chunked SSE stream supports keep-alive reuse!
+        if (keep_alive && chunked_closed_cleanly && !client_disconnected.load(std::memory_order_acquire)) {
+            return true;
+        }
         ::shutdown(client_fd, SHUT_WR);
         return false;
     }

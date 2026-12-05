@@ -72,6 +72,10 @@ struct ChatCompletionRequest {
 
     JsonValue raw_body;                           // original parsed JSON body
 
+    // Optional non-blocking socket-liveness probe provided by HttpServer so
+    // backends can detect client disconnect even during prefill or buffering.
+    std::function<bool()> poll_disconnected;
+
     // Build a ChatTemplateRequest ready for Qwen4ChatRenderer::render_tokens().
     ChatTemplateRequest to_chat_template_request(bool add_generation_prompt = true) const {
         ChatTemplateRequest r;
@@ -196,6 +200,7 @@ private:
     bool send_openai_error(int client_fd, int status, std::string_view message,
                            std::string_view error_type, bool keep_alive);
     bool send_all(int client_fd, const char* data, size_t len, std::atomic<bool>* disconnected = nullptr);
+    bool send_chunked(int client_fd, std::string_view payload, std::atomic<bool>* disconnected = nullptr);
     int poll_read_or_wakeup(int fd, int timeout_ms);
 
     std::shared_ptr<InferenceBackend> backend_;

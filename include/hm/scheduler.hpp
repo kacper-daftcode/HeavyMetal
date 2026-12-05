@@ -16,6 +16,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace hm {
@@ -49,6 +50,7 @@ enum class SlotPhase : uint8_t {
 };
 
 using TokenDeltaCallback = std::function<void(int32_t token_id, bool finished, FinishReason reason)>;
+using PrefixMatchCallback = std::function<void(uint32_t prefix_matched_tokens, bool hit_l1, bool hit_l2)>;
 
 struct InferenceRequest {
     uint64_t request_id = 0; // Auto-assigned monotonically if 0
@@ -60,6 +62,7 @@ struct InferenceRequest {
     uint32_t mtp_draft_k = 3;
     bool is_turn_boundary = true; // Anchor GDN state at end of prompt prefill / completion
     TokenDeltaCallback on_delta;
+    PrefixMatchCallback on_admitted;
 };
 
 // Public read-only snapshot of an active (or recently inspected) batch slot.
@@ -306,6 +309,7 @@ private:
         bool prefix_hit_l1 = false;
         bool prefix_hit_l2 = false;
         TokenDeltaCallback on_delta;
+        PrefixMatchCallback on_admitted;
 
         // Decode / MTP3 speculative state
         int32_t pending_committed_token = -1;
@@ -337,10 +341,20 @@ private:
         FinishReason reason = FinishReason::None;
     };
 
+    struct DeferredAdmitCallback {
+        PrefixMatchCallback cb;
+        uint32_t prefix_matched_tokens = 0;
+        bool hit_l1 = false;
+        bool hit_l2 = false;
+    };
+
     static bool is_stop_token(const SamplingParams& p, int32_t tok) noexcept;
     static SlotSnapshot make_snapshot(const Slot& s);
 
-    void admit_pending_locked(std::vector<DeferredCallback>& callbacks);
+    void apply_pending_cancels_locked();
+    void publish_state_locked();
+    void admit_pending_locked(std::vector<DeferredCallback>& callbacks,
+                              std::vector<DeferredAdmitCallback>& admit_callbacks);
     bool ensure_slot_pages(Slot& slot, uint32_t target_seq_len);
     void commit_completed_pages_and_anchors(Slot& slot, bool at_turn_boundary);
     uint32_t compute_prefill_chunk_len(const Slot& slot, bool has_interactive_decoder, bool has_any_decoder) const;
@@ -355,8 +369,12 @@ private:
     PrefixCache* prefix_cache_ = nullptr;
     SchedulerConfig config_{};
 
-    mutable std::mutex mu_;
-    bool stepping_ = false;
+    // Strict lock ordering: step_mu_ -> ctrl_mu_.
+    // step_mu_ serializes GPU step() execution and idle synchronous teardown.
+    // ctrl_mu_ is held ONLY for microseconds (never during backend GPU work!),
+    // preventing HTTP/metrics/submit/cancel threads from ever starving behind GPU steps.
+    mutable std::mutex step_mu_;
+    mutable std::mutex ctrl_mu_;
     uint64_t next_request_id_ = 1;
     uint64_t next_submit_seq_ = 1;
     uint32_t decode_rr_cursor_ = 0;
@@ -364,10 +382,18 @@ private:
     uint32_t consecutive_decode_steps_ = 0;
 
     std::vector<PendingItem> pending_queue_;
+    std::unordered_set<uint64_t> active_request_ids_;
+    std::unordered_set<uint64_t> pending_cancels_;
     std::vector<Slot> slots_;
 
-    // Cumulative scheduler metrics
-    uint64_t total_requests_submitted_ = 0;
+    // Lock-free-friendly published control-plane snapshots (protected by ctrl_mu_)
+    SchedulerMetrics published_metrics_{};
+    std::vector<SlotSnapshot> published_snapshots_;
+    bool published_has_work_ = false;
+
+    // Cumulative scheduler metrics (owned by step_mu_, mirrored to published_metrics_)
+    uint64_t total_requests_submitted_ = 0; // protected by ctrl_mu_
+    uint64_t total_queued_cancelled_ = 0;   // protected by ctrl_mu_
     uint64_t total_requests_completed_ = 0;
     uint64_t total_requests_cancelled_ = 0;
     uint64_t total_prompt_tokens_ = 0;

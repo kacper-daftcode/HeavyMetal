@@ -1766,7 +1766,7 @@ HeavyMetalHttpBackend::HeavyMetalHttpBackend(const ServerEngineConfig& cfg)
     SchedulerConfig scfg;
     scfg.max_slots = impl_->engine.config().max_slots;
     scfg.max_batch_tokens = 32;
-    scfg.prefill_chunk = 4096;
+    scfg.prefill_chunk = 2048;
     scfg.adaptive_tail_chunk = 1024;
     scfg.interactive_prefill_chunk = 512;
     scfg.decode_steps_per_prefill = 1;
@@ -1846,11 +1846,16 @@ void HeavyMetalHttpBackend::run_chat_completion(
 
     const uint32_t prompt_token_count = static_cast<uint32_t>(prompt_ids.size());
 
+    const auto req_t0 = std::chrono::steady_clock::now();
+    auto first_tok_at = req_t0;
+    bool has_first_tok = false;
+
     // 2. Build InferenceRequest + thread-safe synchronization for streaming back to HTTP thread
     struct ReqSync {
         std::mutex mu;
         std::condition_variable cv;
         std::vector<std::pair<int32_t, bool>> queue;
+        std::atomic<uint32_t> cached_tokens{0};
         bool done = false;
         FinishReason finish_reason = FinishReason::None;
     };
@@ -1874,6 +1879,9 @@ void HeavyMetalHttpBackend::run_chat_completion(
     ireq.mtp_enabled = impl_->cfg.mtp3_enabled && (impl_->engine.mtp_drafter() != nullptr);
     ireq.mtp_draft_k = ireq.mtp_enabled ? 3u : 0u;
     ireq.is_turn_boundary = true;
+    ireq.on_admitted = [sync](uint32_t matched_tokens, bool, bool) {
+        sync->cached_tokens.store(matched_tokens, std::memory_order_release);
+    };
     ireq.on_delta = [sync](int32_t tok_id, bool finished, FinishReason reason) {
         {
             std::lock_guard<std::mutex> lk(sync->mu);
@@ -1899,23 +1907,52 @@ void HeavyMetalHttpBackend::run_chat_completion(
 
     // 3. Stream token deltas to HTTP thread, honouring user `stop` strings & client disconnect
     uint32_t completion_tokens = 0;
-    uint32_t cached_tokens = 0;
     std::string stop_acc;
     size_t max_stop_len = 0;
     for (const auto& s : req.stop) max_stop_len = std::max(max_stop_len, s.size());
     bool hit_user_stop = false;
 
+    auto log_request_summary = [&](const char* finish_label) {
+        const auto now = std::chrono::steady_clock::now();
+        const double total_s = std::chrono::duration<double>(now - req_t0).count();
+        const double ttft_ms = has_first_tok
+            ? std::chrono::duration<double, std::milli>(first_tok_at - req_t0).count()
+            : total_s * 1000.0;
+        const double gen_s = has_first_tok
+            ? std::chrono::duration<double>(now - first_tok_at).count()
+            : 0.0;
+        const double tok_s = (completion_tokens > 1 && gen_s > 0.0)
+            ? (static_cast<double>(completion_tokens - 1u) / gen_s)
+            : 0.0;
+        std::fprintf(
+            stderr,
+            "[HeavyMetal] req=%s prompt=%u cached=%u gen=%u ttft=%.0fms total=%.2fs tok_s=%.1f finish=%s\n",
+            req.request_id.c_str(),
+            prompt_token_count,
+            sync->cached_tokens.load(std::memory_order_acquire),
+            completion_tokens,
+            ttft_ms,
+            total_s,
+            tok_s,
+            finish_label);
+        std::fflush(stderr);
+    };
+
+    auto check_disconnected = [&]() -> bool {
+        if (client_disconnected.load(std::memory_order_acquire)) return true;
+        if (req.poll_disconnected && req.poll_disconnected()) {
+            client_disconnected.store(true, std::memory_order_release);
+            return true;
+        }
+        return false;
+    };
+
     while (true) {
-        if (client_disconnected.load(std::memory_order_acquire)) {
+        if (check_disconnected()) {
             impl_->scheduler->cancel_request(req_id);
             impl_->wake_cv.notify_one();
+            log_request_summary("cancelled");
             return;
-        }
-
-        if (cached_tokens == 0) {
-            if (auto snap = impl_->scheduler->get_slot_snapshot(req_id)) {
-                cached_tokens = snap->prefix_matched_tokens;
-            }
         }
 
         std::vector<std::pair<int32_t, bool>> batch;
@@ -1933,9 +1970,15 @@ void HeavyMetalHttpBackend::run_chat_completion(
         }
 
         for (const auto& [tid, _] : batch) {
-            if (client_disconnected.load(std::memory_order_acquire)) {
+            if (check_disconnected()) {
                 impl_->scheduler->cancel_request(req_id);
+                impl_->wake_cv.notify_one();
+                log_request_summary("cancelled");
                 return;
+            }
+            if (!has_first_tok) {
+                first_tok_at = std::chrono::steady_clock::now();
+                has_first_tok = true;
             }
             std::string_view piece = impl_->engine.tokenizer().token_bytes(tid);
             ++completion_tokens;
@@ -1985,7 +2028,7 @@ void HeavyMetalHttpBackend::run_chat_completion(
             fin.is_final = true;
             fin.usage.prompt_tokens = prompt_token_count;
             fin.usage.completion_tokens = completion_tokens;
-            fin.usage.cached_tokens = cached_tokens;
+            fin.usage.cached_tokens = sync->cached_tokens.load(std::memory_order_acquire);
             if (hit_user_stop || reason == FinishReason::Stop) {
                 fin.finish_reason = "stop";
             } else if (reason == FinishReason::Length) {
@@ -1995,6 +2038,7 @@ void HeavyMetalHttpBackend::run_chat_completion(
             } else {
                 fin.finish_reason = "stop";
             }
+            log_request_summary(fin.error_message.empty() ? fin.finish_reason.c_str() : "error");
             on_chunk(fin);
             return;
         }
