@@ -120,6 +120,10 @@ public:
     virtual std::string model_id() = 0;
     virtual MetricsSnapshot get_metrics() = 0;
 
+    // Optional lifecycle hook: unload model & GPU buffers if idle (returns true if unloaded or already idle).
+    virtual bool unload_if_idle() { return false; }
+    virtual bool is_loaded() const noexcept { return true; }
+
     // Execute one chat completion request. Calls `on_chunk` for each generated piece and
     // once with `is_final = true` at completion. Poll `client_disconnected.load()` to abort
     // generation immediately when a streaming client closes its connection.

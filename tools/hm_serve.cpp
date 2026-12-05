@@ -36,6 +36,8 @@ static void print_usage(const char* argv0) {
                  "  --fast-i8               Use ~85 TOPS INT8 dynamic prefill\n"
                  "  --cache-dir <dir>       L2 persistent NVMe prefix cache directory (default: ~/.cache/heavymetal/kv_l2)\n"
                  "  --max-l2-gb <GB>        Max L2 NVMe cache budget in GiB (default: 64)\n"
+                 "  --idle-timeout <sec>    Auto-unload GPU & model RAM after N idle seconds; 0 = never (default: 300)\n"
+                 "  --start-idle            Start listening immediately with ~0 GPU RAM; load on first request\n"
                  "  --no-prefix-cache       Disable L1/L2 prefix cache\n"
                  "  --no-warmup             Skip 1-token startup GPU warmup\n",
                  argv0);
@@ -66,6 +68,10 @@ int main(int argc, char** argv) {
         else if (a == "--max-l2-gb" && i + 1 < argc) {
             ecfg.max_l2_bytes = static_cast<uint64_t>(std::atoll(argv[++i])) * 1024ULL * 1024ULL * 1024ULL;
         }
+        else if (a == "--idle-timeout" && i + 1 < argc) {
+            ecfg.idle_timeout_sec = static_cast<uint32_t>(std::atoi(argv[++i]));
+        }
+        else if (a == "--start-idle") ecfg.start_idle = true;
         else if (a == "--no-prefix-cache") ecfg.enable_prefix_cache = false;
         else if (a == "--no-warmup") ecfg.warmup = false;
         else if (a == "-h" || a == "--help") {
@@ -75,25 +81,7 @@ int main(int argc, char** argv) {
     }
 
     try {
-        std::fprintf(stderr, "[HeavyMetal] Initializing engine from %s ...\n", ecfg.model_dir.c_str());
-        auto backend = std::make_shared<hm::HeavyMetalHttpBackend>(ecfg);
-        auto& eng = backend->engine();
-        std::fprintf(stderr,
-                     "[HeavyMetal] Ready! Model=%s (%s) | GPU=%s | Load=%.2f ms | Slots=%u | MaxSeq=%u | "
-                     "TrellisKV=%u pages (%.2f GiB) | MTP3=%s | PrefixCache=%s\n",
-                     ecfg.model_id.c_str(),
-                     hm::quant_mode_name(eng.manifest().quant_mode).data(),
-                     eng.metal_context().device_info().name.c_str(),
-                     eng.loader().last_load_ms(),
-                     eng.config().max_slots,
-                     eng.config().max_seq_len,
-                     eng.trellis_pool() ? eng.trellis_pool()->config().max_pages : eng.config().kv_pool_pages,
-                     eng.prefix_cache()
-                         ? (double(eng.prefix_cache()->config().max_l1_pages) *
-                            double(eng.prefix_cache()->config().kv_page_bytes) / (1024.0 * 1024.0 * 1024.0))
-                         : 0.0,
-                     eng.config().mtp3_enabled ? "ON (K=3)" : "OFF",
-                     eng.config().enable_prefix_cache ? "L1+L2 NVMe" : "OFF");
+        auto backend = std::make_shared<hm::LazyHeavyMetalHttpBackend>(ecfg);
 
         hm::HttpServer server(backend, hcfg);
         g_server_ptr = &server;
@@ -102,17 +90,20 @@ int main(int argc, char** argv) {
 
         server.start();
         std::fprintf(stderr,
-                     "[HeavyMetal] Listening on http://%s:%u (OpenAI /v1/chat/completions, /v1/models, /metrics, /health)\n",
+                     "[HeavyMetal] Listening on http://%s:%u (OpenAI /v1/chat/completions, /v1/models, /metrics, /health, POST /unload)\n",
                      hcfg.host.c_str(), server.bound_port());
+        std::fflush(stderr);
 
         while (!g_stop_requested.load(std::memory_order_acquire) && server.is_running()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
 
         std::fprintf(stderr, "\n[HeavyMetal] Shutting down and flushing L2 NVMe Prefix Cache...\n");
+        std::fflush(stderr);
         server.stop();
         backend->shutdown();
         std::fprintf(stderr, "[HeavyMetal] Clean shutdown complete.\n");
+        std::fflush(stderr);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[HeavyMetal] FATAL: %s\n", e.what());

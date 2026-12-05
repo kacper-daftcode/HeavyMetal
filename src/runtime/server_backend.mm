@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <malloc/malloc.h>
 
 #include "hm/server_backend.hpp"
 
@@ -13,6 +14,7 @@
 #include <mutex>
 #include <numeric>
 #include <stdexcept>
+#include <sys/mman.h>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -92,10 +94,6 @@ inline id<MTLComputePipelineState> pso(const MetalContext& ctx, const char* name
 // Unified-memory KvPageStorageAdapter storing 10-layer Trellis-KV + 10-layer QSA idx_k_comp per 64-tok page.
 class BatchTrellisKvStorageAdapter final : public KvPageStorageAdapter {
 public:
-    struct FreeDeleter {
-        void operator()(uint8_t* p) const noexcept { std::free(p); }
-    };
-
     BatchTrellisKvStorageAdapter(TrellisKvPool* pool, uint32_t idx_blocks_per_page = 16, uint32_t idx_dim = 128)
         : pool_(pool),
           num_layers_(pool->config().num_layers),
@@ -104,9 +102,20 @@ public:
           idx_bytes_all_layers_(size_t(num_layers_) * idx_bytes_per_layer_),
           kv_bytes_all_layers_(pool->page_bytes()),
           total_page_bytes_(kv_bytes_all_layers_ + idx_bytes_all_layers_),
-          idx_k_pool_(static_cast<uint8_t*>(std::calloc(std::max<size_t>(size_t(max_pages_) * idx_bytes_all_layers_, 64), 1))) {
-        if (!idx_k_pool_) {
+          idx_pool_bytes_(std::max<size_t>(size_t(max_pages_) * idx_bytes_all_layers_, 4096u)) {
+        // Direct anonymous mmap: zero physical RAM faulted until pages are written,
+        // and munmap() returns 100% of pages straight to macOS on idle unload!
+        void* p = ::mmap(nullptr, idx_pool_bytes_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) {
             throw std::bad_alloc();
+        }
+        idx_k_pool_ = static_cast<uint8_t*>(p);
+    }
+
+    ~BatchTrellisKvStorageAdapter() override {
+        if (idx_k_pool_) {
+            ::munmap(idx_k_pool_, idx_pool_bytes_);
+            idx_k_pool_ = nullptr;
         }
     }
 
@@ -114,11 +123,11 @@ public:
     size_t idx_bytes_per_layer() const noexcept { return idx_bytes_per_layer_; }
 
     uint8_t* idx_page_layer_ptr(uint32_t page_id, uint32_t layer) noexcept {
-        return idx_k_pool_.get() + size_t(page_id) * idx_bytes_all_layers_ + size_t(layer) * idx_bytes_per_layer_;
+        return idx_k_pool_ + size_t(page_id) * idx_bytes_all_layers_ + size_t(layer) * idx_bytes_per_layer_;
     }
 
     const uint8_t* idx_page_layer_ptr(uint32_t page_id, uint32_t layer) const noexcept {
-        return idx_k_pool_.get() + size_t(page_id) * idx_bytes_all_layers_ + size_t(layer) * idx_bytes_per_layer_;
+        return idx_k_pool_ + size_t(page_id) * idx_bytes_all_layers_ + size_t(layer) * idx_bytes_per_layer_;
     }
 
     void read_page_bytes(uint32_t page_id, void* dst, size_t byte_len) override {
@@ -132,7 +141,7 @@ public:
             std::memcpy(out + size_t(l) * lbytes, kv_base + pool_->page_byte_offset(l, page_id), lbytes);
         }
         std::memcpy(out + kv_bytes_all_layers_,
-                    idx_k_pool_.get() + size_t(page_id) * idx_bytes_all_layers_,
+                    idx_k_pool_ + size_t(page_id) * idx_bytes_all_layers_,
                     idx_bytes_all_layers_);
     }
 
@@ -146,7 +155,7 @@ public:
         for (uint32_t l = 0; l < num_layers_; ++l) {
             std::memcpy(kv_base + pool_->page_byte_offset(l, page_id), in + size_t(l) * lbytes, lbytes);
         }
-        std::memcpy(idx_k_pool_.get() + size_t(page_id) * idx_bytes_all_layers_,
+        std::memcpy(idx_k_pool_ + size_t(page_id) * idx_bytes_all_layers_,
                     in + kv_bytes_all_layers_,
                     idx_bytes_all_layers_);
     }
@@ -159,7 +168,8 @@ private:
     size_t idx_bytes_all_layers_ = 0;
     size_t kv_bytes_all_layers_ = 0;
     size_t total_page_bytes_ = 0;
-    std::unique_ptr<uint8_t[], FreeDeleter> idx_k_pool_;
+    size_t idx_pool_bytes_ = 0;
+    uint8_t* idx_k_pool_ = nullptr;
 };
 
 struct GdnWeights {
@@ -2117,5 +2127,273 @@ void HeavyMetalHttpBackend::run_chat_completion(
 
 HeavyMetalBatchEngine& HeavyMetalHttpBackend::engine() noexcept { return impl_->engine; }
 ContinuousBatchScheduler& HeavyMetalHttpBackend::scheduler() noexcept { return *impl_->scheduler; }
+
+// ============================================================================
+// LazyHeavyMetalHttpBackend (Idle Auto-Unload to ~0 GPU RAM + Transparent Wake)
+// ============================================================================
+
+struct LazyHeavyMetalHttpBackend::Impl {
+    ServerEngineConfig cfg;
+    std::chrono::steady_clock::time_point server_start;
+
+    mutable std::mutex lifecycle_mu;
+    std::shared_ptr<HeavyMetalHttpBackend> active;
+    std::atomic<bool> loaded_flag{false};
+    std::atomic<uint32_t> inflight{0};
+    std::atomic<int64_t> last_activity_ms{0};
+
+    // Preserved cumulative counters across sleep/wake cycles
+    uint64_t cum_requests = 0;
+    uint64_t cum_prompt_tokens = 0;
+    uint64_t cum_completion_tokens = 0;
+    uint64_t last_l2_bytes = 0;
+
+    std::mutex watchdog_mu;
+    std::condition_variable watchdog_cv;
+    bool stop_watchdog = false;
+    std::thread watchdog_thread;
+
+    int64_t now_ms() const noexcept {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - server_start).count();
+    }
+
+    void touch_activity() noexcept {
+        last_activity_ms.store(now_ms(), std::memory_order_release);
+    }
+
+    std::shared_ptr<HeavyMetalHttpBackend> acquire_or_wake() {
+        std::lock_guard<std::mutex> lk(lifecycle_mu);
+        if (!active) {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::fprintf(stderr, "[HeavyMetal] Waking engine on incoming request...\n");
+            std::fflush(stderr);
+            @autoreleasepool {
+                ServerEngineConfig wake_cfg = cfg;
+                wake_cfg.warmup = false; // Real request prefill IS the warmup — saves ~1.5s on wake!
+                active = std::make_shared<HeavyMetalHttpBackend>(wake_cfg);
+            }
+            loaded_flag.store(true, std::memory_order_release);
+            const double wake_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            auto& eng = active->engine();
+            std::fprintf(
+                stderr,
+                "[HeavyMetal] Awake in %.0f ms! Slots=%u | MaxSeq=%u | TrellisKV=%u pages (%.2f GiB) | MTP3=%s | PrefixCache=%s\n",
+                wake_ms,
+                eng.config().max_slots,
+                eng.config().max_seq_len,
+                eng.trellis_pool() ? eng.trellis_pool()->config().max_pages : eng.config().kv_pool_pages,
+                eng.prefix_cache()
+                    ? (double(eng.prefix_cache()->config().max_l1_pages) *
+                       double(eng.prefix_cache()->config().kv_page_bytes) / (1024.0 * 1024.0 * 1024.0))
+                    : 0.0,
+                eng.config().mtp3_enabled ? "ON (K=3)" : "OFF",
+                eng.config().enable_prefix_cache ? "L1+L2 NVMe" : "OFF");
+            std::fflush(stderr);
+        }
+        inflight.fetch_add(1, std::memory_order_acq_rel);
+        touch_activity();
+        return active;
+    }
+
+    bool unload_if_idle_impl(const char* reason) {
+        std::lock_guard<std::mutex> lk(lifecycle_mu);
+        if (!active) {
+            return true; // already idle
+        }
+        if (inflight.load(std::memory_order_acquire) > 0) {
+            return false;
+        }
+        const MetricsSnapshot snap = active->get_metrics();
+        if (snap.active_slots > 0 || snap.queued > 0) {
+            return false;
+        }
+        cum_requests += snap.total_requests;
+        cum_prompt_tokens += snap.total_prompt_tokens;
+        cum_completion_tokens += snap.total_completion_tokens;
+        last_l2_bytes = snap.l2_bytes;
+
+        // Release 100% of GPU Metal buffers, mmap weight mappings, and L2 NVMe flush
+        // BEFORE releasing lifecycle_mu so an incoming wake never overlaps teardown!
+        @autoreleasepool {
+            active->shutdown();
+            active.reset();
+        }
+        loaded_flag.store(false, std::memory_order_release);
+        ::malloc_zone_pressure_relief(nullptr, 0);
+
+        std::fprintf(
+            stderr,
+            "[HeavyMetal] Engine unloaded (%s) — GPU & model RAM released; L2 NVMe cache persisted (auto-wake active)\n",
+            reason);
+        std::fflush(stderr);
+        return true;
+    }
+
+    void watchdog_loop() {
+        const uint32_t timeout_s = cfg.idle_timeout_sec;
+        if (timeout_s == 0) return;
+        const int64_t timeout_ms = int64_t(timeout_s) * 1000LL;
+        const auto poll_interval = std::chrono::milliseconds(std::min<int64_t>(timeout_ms, 5000LL));
+
+        std::unique_lock<std::mutex> lk(watchdog_mu);
+        while (!stop_watchdog) {
+            watchdog_cv.wait_for(lk, poll_interval, [&] { return stop_watchdog; });
+            if (stop_watchdog) break;
+
+            if (loaded_flag.load(std::memory_order_acquire) &&
+                inflight.load(std::memory_order_acquire) == 0) {
+                const int64_t idle_ms = now_ms() - last_activity_ms.load(std::memory_order_acquire);
+                if (idle_ms >= timeout_ms) {
+                    lk.unlock();
+                    char reason[64];
+                    std::snprintf(reason, sizeof(reason), "idle %.0fs", double(idle_ms) / 1000.0);
+                    unload_if_idle_impl(reason);
+                    lk.lock();
+                }
+            }
+        }
+    }
+};
+
+LazyHeavyMetalHttpBackend::LazyHeavyMetalHttpBackend(const ServerEngineConfig& cfg)
+    : impl_(std::make_unique<Impl>()) {
+    impl_->cfg = cfg;
+    impl_->server_start = std::chrono::steady_clock::now();
+    impl_->touch_activity();
+
+    if (!cfg.start_idle) {
+        std::fprintf(stderr, "[HeavyMetal] Initializing engine from %s ...\n", cfg.model_dir.c_str());
+        std::fflush(stderr);
+        @autoreleasepool {
+            impl_->active = std::make_shared<HeavyMetalHttpBackend>(cfg);
+        }
+        impl_->loaded_flag.store(true, std::memory_order_release);
+        impl_->touch_activity();
+        auto& eng = impl_->active->engine();
+        std::fprintf(
+            stderr,
+            "[HeavyMetal] Ready! Model=%s (%s) | GPU=%s | Load=%.2f ms | Slots=%u | MaxSeq=%u | "
+            "TrellisKV=%u pages (%.2f GiB) | MTP3=%s | PrefixCache=%s | IdleUnload=%us\n",
+            cfg.model_id.c_str(),
+            quant_mode_name(eng.manifest().quant_mode).data(),
+            eng.metal_context().device_info().name.c_str(),
+            eng.loader().last_load_ms(),
+            eng.config().max_slots,
+            eng.config().max_seq_len,
+            eng.trellis_pool() ? eng.trellis_pool()->config().max_pages : eng.config().kv_pool_pages,
+            eng.prefix_cache()
+                ? (double(eng.prefix_cache()->config().max_l1_pages) *
+                   double(eng.prefix_cache()->config().kv_page_bytes) / (1024.0 * 1024.0 * 1024.0))
+                : 0.0,
+            eng.config().mtp3_enabled ? "ON (K=3)" : "OFF",
+            eng.config().enable_prefix_cache ? "L1+L2 NVMe" : "OFF",
+            cfg.idle_timeout_sec);
+        std::fflush(stderr);
+    } else {
+        std::fprintf(
+            stderr,
+            "[HeavyMetal] Started in idle mode (0 GB GPU RAM) | Model=%s | Slots=%u | MaxSeq=%u | "
+            "IdleUnload=%us (auto-wake on first request)\n",
+            cfg.model_id.c_str(),
+            cfg.max_slots,
+            cfg.max_seq_len,
+            cfg.idle_timeout_sec);
+        std::fflush(stderr);
+    }
+
+    if (cfg.idle_timeout_sec > 0) {
+        impl_->watchdog_thread = std::thread([this] { impl_->watchdog_loop(); });
+    }
+}
+
+LazyHeavyMetalHttpBackend::~LazyHeavyMetalHttpBackend() {
+    shutdown();
+}
+
+std::string LazyHeavyMetalHttpBackend::model_id() {
+    return impl_->cfg.model_id;
+}
+
+MetricsSnapshot LazyHeavyMetalHttpBackend::get_metrics() {
+    MetricsSnapshot ms{};
+    const double uptime = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - impl_->server_start).count();
+    std::shared_ptr<HeavyMetalHttpBackend> cur;
+    uint64_t base_req = 0, base_pt = 0, base_ct = 0, base_l2 = 0;
+    {
+        std::lock_guard<std::mutex> lk(impl_->lifecycle_mu);
+        cur = impl_->active;
+        base_req = impl_->cum_requests;
+        base_pt = impl_->cum_prompt_tokens;
+        base_ct = impl_->cum_completion_tokens;
+        base_l2 = impl_->last_l2_bytes;
+    }
+    if (cur) {
+        ms = cur->get_metrics();
+        ms.total_requests += base_req;
+        ms.total_prompt_tokens += base_pt;
+        ms.total_completion_tokens += base_ct;
+        ms.uptime_sec = uptime;
+    } else {
+        ms.uptime_sec = uptime;
+        ms.l2_bytes = base_l2;
+        ms.total_requests = base_req;
+        ms.total_prompt_tokens = base_pt;
+        ms.total_completion_tokens = base_ct;
+    }
+    return ms;
+}
+
+void LazyHeavyMetalHttpBackend::run_chat_completion(
+    const ChatCompletionRequest& req,
+    const StreamCallback& on_chunk,
+    std::atomic<bool>& client_disconnected
+) {
+    auto backend = impl_->acquire_or_wake();
+    struct InflightGuard {
+        Impl* impl;
+        ~InflightGuard() {
+            impl->touch_activity();
+            impl->inflight.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    } guard{impl_.get()};
+
+    backend->run_chat_completion(req, on_chunk, client_disconnected);
+}
+
+bool LazyHeavyMetalHttpBackend::unload_if_idle() {
+    return impl_->unload_if_idle_impl("manual /unload");
+}
+
+bool LazyHeavyMetalHttpBackend::is_loaded() const noexcept {
+    return impl_->loaded_flag.load(std::memory_order_acquire);
+}
+
+void LazyHeavyMetalHttpBackend::shutdown() {
+    {
+        std::lock_guard<std::mutex> lk(impl_->watchdog_mu);
+        impl_->stop_watchdog = true;
+    }
+    impl_->watchdog_cv.notify_all();
+    if (impl_->watchdog_thread.joinable()) {
+        impl_->watchdog_thread.join();
+    }
+
+    std::shared_ptr<HeavyMetalHttpBackend> to_drop;
+    {
+        std::lock_guard<std::mutex> lk(impl_->lifecycle_mu);
+        to_drop = std::move(impl_->active);
+        impl_->active.reset();
+        impl_->loaded_flag.store(false, std::memory_order_release);
+    }
+    if (to_drop) {
+        @autoreleasepool {
+            to_drop->shutdown();
+            to_drop.reset();
+        }
+    }
+}
 
 } // namespace hm

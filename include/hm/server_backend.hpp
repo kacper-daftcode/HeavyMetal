@@ -38,6 +38,10 @@ struct ServerEngineConfig {
     uint32_t gdn_snapshot_budget = 64;
     uint32_t anchor_interval = 4096;
 
+    // Lifecycle & idle RAM release
+    uint32_t idle_timeout_sec = 300;   // Auto-unload GPU + model RAM after N idle seconds (0 = stay loaded)
+    bool start_idle = false;           // If true, listen immediately with ~0 GPU RAM and load on first request
+
     // Vision Tower
     bool load_vision_on_start = false; // false = lazy-load on first image request
     std::filesystem::path vision_cache_dir;
@@ -144,6 +148,37 @@ public:
 
     HeavyMetalBatchEngine& engine() noexcept;
     ContinuousBatchScheduler& scheduler() noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Auto-unloading wrapper around HeavyMetalHttpBackend:
+//   - Keeps HTTP server listening on port 8080 while releasing 100% of GPU/KV/model RAM
+//     after `cfg.idle_timeout_sec` seconds of inactivity (flushing L2 NVMe PrefixCache first).
+//   - Transparently reloads on the next POST /v1/chat/completions in ~1-2s and restores
+//     active conversations from persistent L2 NVMe PrefixCache.
+//   - /health, /v1/models, and /metrics respond instantaneously without waking the GPU.
+class LazyHeavyMetalHttpBackend final : public InferenceBackend {
+public:
+    explicit LazyHeavyMetalHttpBackend(const ServerEngineConfig& cfg);
+    ~LazyHeavyMetalHttpBackend() override;
+
+    LazyHeavyMetalHttpBackend(const LazyHeavyMetalHttpBackend&) = delete;
+    LazyHeavyMetalHttpBackend& operator=(const LazyHeavyMetalHttpBackend&) = delete;
+
+    std::string model_id() override;
+    MetricsSnapshot get_metrics() override;
+    void run_chat_completion(
+        const ChatCompletionRequest& req,
+        const StreamCallback& on_chunk,
+        std::atomic<bool>& client_disconnected
+    ) override;
+
+    bool unload_if_idle() override;
+    bool is_loaded() const noexcept override;
+    void shutdown();
 
 private:
     struct Impl;

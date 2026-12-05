@@ -1127,11 +1127,27 @@ bool HttpServer::handle_request(int client_fd, const HttpRequest& req, bool keep
         return handle_chat_completions(client_fd, req, keep_alive);
     }
 
+    if (req.path == "/unload" || req.path == "/v1/unload") {
+        if (req.method != "POST") {
+            return send_openai_error(client_fd, 405, "Method not allowed; use POST", "invalid_request_error", keep_alive);
+        }
+        const bool ok = backend_->unload_if_idle();
+        if (ok) {
+            return send_response(client_fd, 200, "OK", "application/json",
+                                 R"({"status":"unloaded","engine_loaded":false})", keep_alive);
+        }
+        return send_response(client_fd, 409, "Conflict", "application/json",
+                             R"({"status":"busy","engine_loaded":true})", keep_alive);
+    }
+
     return send_openai_error(client_fd, 404, "Unknown endpoint: " + req.path, "not_found_error", keep_alive);
 }
 
 bool HttpServer::handle_health(int client_fd, bool keep_alive) {
-    return send_response(client_fd, 200, "OK", "application/json", R"({"status":"ok"})", keep_alive);
+    const std::string body = backend_->is_loaded()
+        ? R"({"status":"ok","engine_loaded":true})"
+        : R"({"status":"ok","engine_loaded":false})";
+    return send_response(client_fd, 200, "OK", "application/json", body, keep_alive);
 }
 
 bool HttpServer::handle_models(int client_fd, std::string_view model_subpath, bool keep_alive) {
@@ -1187,6 +1203,7 @@ bool HttpServer::handle_metrics(int client_fd, std::string_view query, bool keep
         obj.set("total_requests", JsonValue(static_cast<int64_t>(m.total_requests)));
         obj.set("total_prompt_tokens", JsonValue(static_cast<int64_t>(m.total_prompt_tokens)));
         obj.set("total_completion_tokens", JsonValue(static_cast<int64_t>(m.total_completion_tokens)));
+        obj.set("engine_loaded", JsonValue(backend_->is_loaded()));
 
         return send_response(client_fd, 200, "OK", "application/json", dump_json_compact(obj), keep_alive);
     }

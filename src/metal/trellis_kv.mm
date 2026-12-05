@@ -431,7 +431,11 @@ struct TrellisKvPool::Impl {
 TrellisKvPool::TrellisKvPool(const MetalContext& ctx, const TrellisKvPoolConfig& cfg)
     : impl_(std::make_unique<Impl>(ctx, cfg)) {}
 
-TrellisKvPool::~TrellisKvPool() = default;
+TrellisKvPool::~TrellisKvPool() {
+    if (impl_ && impl_->pool_buf != nil) {
+        [impl_->pool_buf setPurgeableState:MTLPurgeableStateEmpty];
+    }
+}
 
 const TrellisKvPoolConfig& TrellisKvPool::config() const noexcept {
     return impl_->cfg;
