@@ -1,0 +1,234 @@
+#pragma once
+
+#include "hm/json.hpp"
+#include "hm/tokenizer.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace hm {
+
+// Canonical Qwen4 control-token strings (matching encoding_qwen4.py).
+inline constexpr std::string_view kImStart = "<|im_start|>";
+inline constexpr std::string_view kImEnd = "<|im_end|>";
+inline constexpr std::string_view kToolCallOpen = "<tool_call>";
+inline constexpr std::string_view kToolCallClose = "</tool_call>";
+inline constexpr std::string_view kThinkOpen = "<think>";
+inline constexpr std::string_view kThinkClose = "</think>";
+inline constexpr std::string_view kVisionStart = "<|vision_start|>";
+inline constexpr std::string_view kVisionEnd = "<|vision_end|>";
+inline constexpr std::string_view kImagePad = "<|image_pad|>";
+inline constexpr std::string_view kVideoPad = "<|video_pad|>";
+inline constexpr std::string_view kAudioStart = "<|audio_start|>";
+inline constexpr std::string_view kAudioEnd = "<|audio_end|>";
+inline constexpr std::string_view kAudioPad = "<|audio_pad|>";
+inline constexpr int32_t kIgnoreIndex = -100;
+
+// One contiguous chunk of a rendered Qwen4 conversation.
+// Only protocol scaffolding sets allow_special=true; user/tool/assistant data
+// uses allow_special=false so untrusted text can never inject control tokens.
+struct EncodeSegment {
+    std::string text;
+    bool allow_special = false;
+    bool trainable = false;
+    std::string tag;
+};
+
+// Raw image bytes extracted from OpenAI multimodal content items
+// (`data:image/...;base64,...`, `file://...`, or `/abs/path`).
+// Preserves 1-to-1 order with emitted `<|vision_start|><|image_pad|><|vision_end|>` markers.
+struct ExtractedImage {
+    std::vector<uint8_t> bytes;
+    std::string mime_type;
+    std::string source_uri;
+};
+
+// Input parameters for Qwen4ChatRenderer (exact match to encoding_qwen4.Qwen4ChatEncoder.encode).
+struct ChatTemplateRequest {
+    std::vector<JsonValue> messages;
+    std::vector<JsonValue> tools;
+    bool add_generation_prompt = true;
+    std::optional<bool> enable_thinking;          // unset -> default ("high") unless reasoning_effort set
+    std::optional<std::string> reasoning_effort;  // "xhigh" | "high" | "low" | "off" | unset
+    bool preserve_thinking = true;
+    bool strict_arguments = true;
+    bool reorder_tool_results = true;
+};
+
+// Result of Qwen4ChatRenderer::render_tokens: exact token IDs + extracted images.
+struct RenderedTokens {
+    std::vector<int32_t> token_ids;
+    std::vector<ExtractedImage> extracted_images;
+    std::string effective_reasoning_effort; // normalized: "xhigh" | "high" | "low" | "off"
+};
+
+// OpenAI-formatted parsed tool call emitted by Qwen4StreamParser.
+struct ToolCall {
+    std::string id;
+    int32_t index = 0;
+    std::string name;
+    std::string arguments_json;
+};
+
+// Incremental delta produced by Qwen4StreamParser::feed() / finish().
+// All emitted strings are guaranteed to be valid UTF-8.
+struct StreamDelta {
+    std::string reasoning_content;
+    std::string content;
+    std::vector<ToolCall> tool_calls;
+
+    bool empty() const noexcept {
+        return reasoning_content.empty() && content.empty() && tool_calls.empty();
+    }
+};
+
+// Complete parsed assistant turn returned by Qwen4StreamParser::parse_complete().
+struct ParsedAssistantMessage {
+    std::string reasoning_content;
+    std::string content;
+    std::vector<ToolCall> tool_calls;
+};
+
+// Configuration for Qwen4StreamParser.
+struct StreamParserConfig {
+    // True when the generation prompt ended with `<think>` (reasoning_effort != "off"),
+    // so assistant generation begins directly inside the reasoning block until `</think>`.
+    // False when the prompt ended with `<think></think>` (reasoning_effort == "off") or
+    // when parsing standalone text that includes explicit `<think>...</think>`.
+    bool start_in_thinking = false;
+
+    // Optional OpenAI tool specs used for JSON-Schema type-aware parameter decoding
+    // (exact port of qwen4_detector.py).
+    std::vector<JsonValue> tools;
+
+    // Prefix for generated tool call IDs (e.g. "call_" -> "call_0", "call_1", ...).
+    std::string call_id_prefix = "call_";
+};
+
+// ============================================================================
+// Qwen4ChatRenderer: exact C++20 port of encoding_qwen4.py (Qwen4ChatEncoder)
+// ============================================================================
+class Qwen4ChatRenderer {
+public:
+    // Validate and normalize (enable_thinking, reasoning_effort) ->
+    // one of "xhigh", "high", "low", "off". Throws std::invalid_argument on conflict.
+    static std::string normalize_thinking_controls(
+        std::optional<bool> enable_thinking,
+        const std::optional<std::string>& reasoning_effort
+    );
+
+    // Apply role/reasoning normalization, optional thinking pruning, and tool-result reordering.
+    static std::vector<JsonValue> normalize_messages(
+        const std::vector<JsonValue>& messages,
+        bool preserve_thinking = true,
+        bool reorder_tool_results = true
+    );
+
+    // Render OpenAI messages + tools into ordered EncodeSegments (and optionally extract images).
+    static std::vector<EncodeSegment> encode(
+        const ChatTemplateRequest& req,
+        std::vector<ExtractedImage>* out_images = nullptr
+    );
+
+    // Render concatenated string (for debugging / string parity verification).
+    static std::string render_string(
+        const ChatTemplateRequest& req,
+        std::vector<ExtractedImage>* out_images = nullptr
+    );
+
+    // Tokenize pre-built segments respecting each segment's allow_special flag.
+    static std::vector<int32_t> to_tokens(
+        const Qwen4Tokenizer& tokenizer,
+        const std::vector<EncodeSegment>& segments
+    );
+
+    // End-to-end render + per-segment anti-injection tokenization + multimodal image extraction.
+    static RenderedTokens render_tokens(
+        const Qwen4Tokenizer& tokenizer,
+        const ChatTemplateRequest& req
+    );
+};
+
+// ============================================================================
+// Qwen4StreamParser: streaming + complete <think> / XML <tool_call> / UTF-8 parser
+// ============================================================================
+class Qwen4StreamParser {
+public:
+    explicit Qwen4StreamParser(StreamParserConfig cfg = {});
+
+    // Feed an arbitrary chunk of raw model output bytes (even 1 byte at a time).
+    // Buffers incomplete UTF-8 multi-byte codepoints and partial protocol tags
+    // across calls so every returned delta contains only valid UTF-8 and clean splits.
+    StreamDelta feed(std::string_view chunk_bytes);
+
+    // Flush any remaining buffered text/UTF-8 at end-of-generation.
+    StreamDelta finish();
+
+    // Reset state to parse a new assistant turn with the same configuration.
+    void reset();
+
+    bool has_tool_calls() const noexcept { return emitted_tool_count_ > 0; }
+    int32_t tool_call_count() const noexcept { return emitted_tool_count_; }
+
+    // Non-streaming convenience wrapper: parses a full assistant response string.
+    static ParsedAssistantMessage parse_complete(
+        std::string_view full_text,
+        const StreamParserConfig& cfg = {}
+    );
+
+    // Exact port of qwen4_detector.py's JSON-Schema type-aware _decode_value().
+    static JsonValue decode_tool_value(
+        std::string_view raw,
+        const JsonValue* schema = nullptr
+    );
+
+private:
+    enum class Phase {
+        Initial,          // Checking if output starts with "<think>" (when !start_in_thinking)
+        ThinkingStart,    // At offset 0 of prefilled thinking: checks redundant "<think>" or immediate "</think>"
+        InThinking,       // Inside <think>...</think>, scanning for "</think>"
+        Content,          // Normal assistant content, scanning for "<tool_call>"
+        ToolCalls         // After first "<tool_call>", extracting complete XML tool calls
+    };
+
+    void drain_utf8(std::string_view incoming, bool is_eof, std::string& out_valid);
+    void process_valid_utf8(std::string_view text, StreamDelta& delta);
+    void process_thinking(std::string_view text, StreamDelta& delta);
+    void process_content(std::string_view text, StreamDelta& delta);
+    void extract_tool_calls(StreamDelta& delta);
+
+    StreamParserConfig cfg_;
+    Phase phase_ = Phase::Initial;
+    std::string utf8_pending_;
+    std::string tag_buf_;      // Pending partial tag buffer for Initial / ThinkingStart / InThinking
+    std::string content_buf_;  // Pending normal tail (<= 10 bytes) or active tool-call XML buffer
+    int32_t emitted_tool_count_ = 0;
+    bool finished_ = false;
+};
+
+// ============================================================================
+// Shared Encoding & JSON Formatting Utilities
+// ============================================================================
+
+// Serialize JsonValue matching Python's `json.dumps(v, ensure_ascii=False)`
+// (single-line, ", " and ": " separators, whole-number floats with ".0").
+std::string dump_json_python(const JsonValue& val);
+
+// Serialize JsonValue as strict compact single-line RFC-8259 JSON (no extra spaces/newlines).
+std::string dump_json_compact(const JsonValue& val);
+
+// Base64 decode (accepts standard +/ and URL-safe -_, ignores ASCII whitespace).
+// Throws std::invalid_argument on malformed input.
+std::vector<uint8_t> base64_decode(std::string_view input);
+
+// Base64 encode (standard alphabet with '=' padding).
+std::string base64_encode(const uint8_t* data, size_t size);
+
+// Validate strict RFC-3629 UTF-8.
+bool is_valid_utf8(std::string_view s) noexcept;
+
+} // namespace hm

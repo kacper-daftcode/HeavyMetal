@@ -1,0 +1,3278 @@
+#include "hm/prefix_cache.hpp"
+#include "hm/json.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <fcntl.h>
+#include <functional>
+#include <stdexcept>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
+
+namespace hm {
+namespace {
+
+inline constexpr size_t kDiskBlockAlign = 4096;
+inline constexpr size_t kMaxReadRunBytes = 4u * 1024u * 1024u;  // 4 MiB coalesced F_NOCACHE pread
+inline constexpr size_t kMaxWriteBatchPages = 16;                // Up to ~6.4 MiB per F_NOCACHE pwrite
+inline constexpr size_t kMaxCachedReadFds = 64;
+
+inline constexpr char kKvPackMagic[8]  = {'H', 'M', 'K', 'V', 'P', 'G', '0', '1'};
+inline constexpr char kGdnFileMagic[8] = {'H', 'M', 'G', 'D', 'N', 'A', '0', '1'};
+inline constexpr char kImgFileMagic[8] = {'H', 'M', 'I', 'M', 'G', 'E', '0', '1'};
+inline constexpr char kL2IndexMagic[8] = {'H', 'M', 'L', '2', 'I', 'D', 'X', '1'};
+
+inline constexpr uint32_t kL2FormatVersion = 1;
+inline constexpr uint32_t kFlagPinned = 1u << 0;
+
+// -----------------------------------------------------------------------------
+// On-disk binary structures (fixed-size, little-endian)
+// -----------------------------------------------------------------------------
+
+struct KvPackFooter {
+    char magic[8];
+    uint8_t page_hash[32];
+    uint8_t parent_hash[32];
+    uint32_t token_offset;
+    uint32_t payload_bytes;
+    uint64_t created_tick;
+    uint32_t payload_crc32c;
+    uint32_t flags;
+    uint32_t reserved[8];
+};
+static_assert(sizeof(KvPackFooter) == 128);
+
+struct GdnFileHeader {
+    char magic[8];
+    uint8_t anchor_hash[32];
+    uint8_t page_hash[32];
+    uint32_t seq_len;
+    uint32_t flags;
+    uint64_t payload_bytes;
+    uint64_t created_tick;
+    uint32_t payload_crc32c;
+    uint32_t header_version;
+    uint32_t reserved[6];
+};
+static_assert(sizeof(GdnFileHeader) == 128);
+
+struct ImgFileHeader {
+    char magic[8];
+    uint8_t image_hash[32];
+    uint64_t payload_bytes;
+    uint64_t created_tick;
+    uint32_t payload_crc32c;
+    uint32_t header_version;
+};
+static_assert(sizeof(ImgFileHeader) == 64);
+
+struct L2IndexHeader {
+    char magic[8];
+    uint32_t version;
+    uint32_t flags;
+    uint64_t kv_page_bytes;
+    uint64_t next_tick;
+    uint32_t next_segment_id;
+    uint32_t num_segments;
+    uint64_t num_kv_entries;
+    uint64_t num_anchor_entries;
+    uint64_t num_image_entries;
+};
+static_assert(sizeof(L2IndexHeader) == 64);
+
+struct L2IndexSegmentRecord {
+    uint32_t segment_id;
+    uint32_t live_entries;
+    uint64_t file_bytes;
+    uint64_t live_bytes;
+    uint64_t max_access_tick;
+};
+static_assert(sizeof(L2IndexSegmentRecord) == 32);
+
+struct L2IndexKvRecord {
+    uint8_t page_hash[32];
+    uint8_t parent_hash[32];
+    uint32_t token_offset;
+    uint32_t segment_id;
+    uint64_t file_offset;
+    uint32_t payload_bytes;
+    uint32_t slot_bytes;
+    uint64_t last_access_tick;
+    uint32_t crc32c;
+    uint32_t flags;
+};
+static_assert(sizeof(L2IndexKvRecord) == 104);
+
+struct L2IndexAnchorRecord {
+    uint8_t anchor_hash[32];
+    uint8_t page_hash[32];
+    uint32_t seq_len;
+    uint32_t flags;
+    uint64_t payload_bytes;
+    uint64_t file_bytes;
+    uint64_t last_access_tick;
+    uint32_t crc32c;
+    uint32_t reserved;
+};
+static_assert(sizeof(L2IndexAnchorRecord) == 104);
+
+struct L2IndexImageRecord {
+    uint8_t image_hash[32];
+    uint64_t payload_bytes;
+    uint64_t file_bytes;
+    uint64_t last_access_tick;
+    uint32_t crc32c;
+    uint32_t reserved;
+};
+static_assert(sizeof(L2IndexImageRecord) == 64);
+
+// -----------------------------------------------------------------------------
+// Fast CRC32C (ARMv8.1+ hardware __crc32cd, >20 GB/s/core on Apple Silicon)
+// -----------------------------------------------------------------------------
+
+uint32_t crc32c_update(uint32_t crc, const void* data, size_t len) noexcept {
+    const auto* p = static_cast<const uint8_t*>(data);
+#if defined(__ARM_FEATURE_CRC32)
+    while (len >= 8) {
+        uint64_t w;
+        std::memcpy(&w, p, 8);
+        crc = __crc32cd(crc, w);
+        p += 8;
+        len -= 8;
+    }
+    if (len >= 4) {
+        uint32_t w;
+        std::memcpy(&w, p, 4);
+        crc = __crc32cw(crc, w);
+        p += 4;
+        len -= 4;
+    }
+    if (len >= 2) {
+        uint16_t w;
+        std::memcpy(&w, p, 2);
+        crc = __crc32ch(crc, w);
+        p += 2;
+        len -= 2;
+    }
+    if (len >= 1) {
+        crc = __crc32cb(crc, *p);
+    }
+    return crc;
+#else
+    static const std::array<uint32_t, 256> kTable = [] {
+        std::array<uint32_t, 256> t{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
+            for (int b = 0; b < 8; ++b) {
+                c = (c & 1u) ? (0x82F63B78u ^ (c >> 1)) : (c >> 1);
+            }
+            t[i] = c;
+        }
+        return t;
+    }();
+    for (size_t i = 0; i < len; ++i) {
+        crc = kTable[(crc ^ p[i]) & 0xFFu] ^ (crc >> 8);
+    }
+    return crc;
+#endif
+}
+
+uint32_t crc32c(const void* data, size_t len) noexcept {
+    return ~crc32c_update(0xFFFFFFFFu, data, len);
+}
+
+// -----------------------------------------------------------------------------
+// Page-aligned RAII buffer & SharedFd
+// -----------------------------------------------------------------------------
+
+class AlignedBuffer {
+public:
+    AlignedBuffer() = default;
+    explicit AlignedBuffer(size_t size, size_t alignment = kPageSize) { resize(size, alignment); }
+    ~AlignedBuffer() { reset(); }
+
+    AlignedBuffer(const AlignedBuffer&) = delete;
+    AlignedBuffer& operator=(const AlignedBuffer&) = delete;
+
+    AlignedBuffer(AlignedBuffer&& o) noexcept
+        : data_(o.data_), capacity_(o.capacity_) {
+        o.data_ = nullptr;
+        o.capacity_ = 0;
+    }
+
+    AlignedBuffer& operator=(AlignedBuffer&& o) noexcept {
+        if (this != &o) {
+            reset();
+            data_ = o.data_;
+            capacity_ = o.capacity_;
+            o.data_ = nullptr;
+            o.capacity_ = 0;
+        }
+        return *this;
+    }
+
+    void ensure(size_t size, size_t alignment = kPageSize) {
+        if (size <= capacity_ && data_ != nullptr) return;
+        resize(size, alignment);
+    }
+
+    void resize(size_t size, size_t alignment = kPageSize) {
+        reset();
+        if (size == 0) return;
+        const size_t alloc_size = align_up(size, alignment);
+        void* p = nullptr;
+        if (posix_memalign(&p, alignment, alloc_size) != 0 || p == nullptr) {
+            throw std::bad_alloc();
+        }
+        data_ = static_cast<uint8_t*>(p);
+        capacity_ = alloc_size;
+    }
+
+    void reset() noexcept {
+        if (data_ != nullptr) {
+            std::free(data_);
+            data_ = nullptr;
+            capacity_ = 0;
+        }
+    }
+
+    uint8_t* data() noexcept { return data_; }
+    const uint8_t* data() const noexcept { return data_; }
+    size_t capacity() const noexcept { return capacity_; }
+
+private:
+    uint8_t* data_ = nullptr;
+    size_t capacity_ = 0;
+};
+
+struct SharedFd {
+    int fd = -1;
+    explicit SharedFd(int f) noexcept : fd(f) {}
+    ~SharedFd() {
+        if (fd >= 0) ::close(fd);
+    }
+    SharedFd(const SharedFd&) = delete;
+    SharedFd& operator=(const SharedFd&) = delete;
+};
+
+// -----------------------------------------------------------------------------
+// POSIX F_NOCACHE I/O helpers
+// -----------------------------------------------------------------------------
+
+void configure_fd_nocache(int fd, bool enable_nocache) noexcept {
+#ifdef __APPLE__
+    if (enable_nocache && fd >= 0) {
+        (void)::fcntl(fd, F_NOCACHE, 1);
+        (void)::fcntl(fd, F_RDAHEAD, 0);
+    }
+#else
+    (void)fd;
+    (void)enable_nocache;
+#endif
+}
+
+bool pread_full(int fd, void* dst, size_t len, uint64_t offset) noexcept {
+    auto* p = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t n = ::pread(fd, p + done, len - done,
+                                  static_cast<off_t>(offset + done));
+        if (n > 0) {
+            done += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool pwrite_full(int fd, const void* src, size_t len, uint64_t offset) noexcept {
+    const auto* p = static_cast<const uint8_t*>(src);
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t n = ::pwrite(fd, p + done, len - done,
+                                   static_cast<off_t>(offset + done));
+        if (n > 0) {
+            done += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool atomic_write_bytes(const std::filesystem::path& target,
+                        const void* data, size_t len,
+                        bool nocache = false, bool do_fsync = false) noexcept {
+    auto tmp = target;
+    tmp += ".tmp";
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return false;
+    if (nocache) configure_fd_nocache(fd, true);
+    const bool ok = pwrite_full(fd, data, len, 0);
+    bool sync_ok = true;
+    if (ok && do_fsync) {
+        sync_ok = (::fsync(fd) == 0);
+    }
+    ::close(fd);
+    if (!ok || !sync_ok) {
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    if (::rename(tmp.c_str(), target.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+std::filesystem::path expand_cache_dir(const std::filesystem::path& configured) {
+    if (configured.empty()) {
+        const char* home = std::getenv("HOME");
+        if (home != nullptr && home[0] != '\0') {
+            return std::filesystem::path(home) / ".cache" / "heavymetal" / "kv_l2";
+        }
+        return std::filesystem::temp_directory_path() / "heavymetal_kv_l2";
+    }
+    const std::string s = configured.string();
+    if (s.size() >= 2 && s[0] == '~' && s[1] == '/') {
+        const char* home = std::getenv("HOME");
+        if (home != nullptr && home[0] != '\0') {
+            return std::filesystem::path(home) / s.substr(2);
+        }
+    }
+    return configured;
+}
+
+std::string format_segment_filename(uint32_t seg_id) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "kv_seg_%08u.pack", seg_id);
+    return std::string(buf);
+}
+
+bool parse_segment_filename(std::string_view name, uint32_t& out_id) noexcept {
+    if (name.size() != 20) return false; // "kv_seg_00000000.pack"
+    if (name.substr(0, 7) != "kv_seg_" || name.substr(15) != ".pack") return false;
+    uint32_t val = 0;
+    for (size_t i = 7; i < 15; ++i) {
+        if (name[i] < '0' || name[i] > '9') return false;
+        val = val * 10u + static_cast<uint32_t>(name[i] - '0');
+    }
+    out_id = val;
+    return true;
+}
+
+double elapsed_ms(std::chrono::steady_clock::time_point t0,
+                  std::chrono::steady_clock::time_point t1) noexcept {
+    return std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
+
+// -----------------------------------------------------------------------------
+// Lightweight persistent thread pool for parallel F_NOCACHE preads
+// -----------------------------------------------------------------------------
+
+class ParallelIoPool {
+public:
+    explicit ParallelIoPool(uint32_t num_threads)
+        : num_threads_(std::max<uint32_t>(1, num_threads)) {
+        // Reserve one staging buffer per participating worker (0 = caller thread, 1..N-1 = pool threads).
+        staging_.resize(num_threads_);
+        if (num_threads_ > 1) {
+            workers_.reserve(num_threads_ - 1);
+            for (uint32_t tid = 1; tid < num_threads_; ++tid) {
+                workers_.emplace_back([this, tid] { worker_loop(tid); });
+            }
+        }
+    }
+
+    ~ParallelIoPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    ParallelIoPool(const ParallelIoPool&) = delete;
+    ParallelIoPool& operator=(const ParallelIoPool&) = delete;
+
+    // Run `task_count` independent I/O jobs passing (worker_id, task_index, worker_staging_buffer).
+    void run(size_t task_count, const std::function<void(uint32_t, size_t, AlignedBuffer&)>& fn) {
+        if (task_count == 0) return;
+        if (task_count == 1 || num_threads_ == 1) {
+            std::lock_guard<std::mutex> call_lk(call_mu_);
+            for (size_t i = 0; i < task_count; ++i) {
+                fn(0, i, staging_[0]);
+            }
+            return;
+        }
+
+        std::lock_guard<std::mutex> call_lk(call_mu_);
+        const uint32_t active_workers =
+            static_cast<uint32_t>(std::min<size_t>(num_threads_, task_count));
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            current_fn_ = &fn;
+            task_count_ = task_count;
+            next_task_.store(0, std::memory_order_relaxed);
+            active_pool_workers_ = active_workers - 1;
+            remaining_pool_workers_ = active_workers - 1;
+            ++epoch_;
+        }
+        cv_.notify_all();
+
+        // Calling thread executes as worker 0 concurrently with pool workers 1..active-1.
+        execute_worker_slice(0, fn);
+
+        std::unique_lock<std::mutex> lk(mu_);
+        done_cv_.wait(lk, [&] { return remaining_pool_workers_ == 0; });
+        current_fn_ = nullptr;
+    }
+
+    uint32_t num_threads() const noexcept { return num_threads_; }
+
+private:
+    void execute_worker_slice(uint32_t tid,
+                              const std::function<void(uint32_t, size_t, AlignedBuffer&)>& fn) {
+        auto& buf = staging_[tid];
+        while (true) {
+            const size_t idx = next_task_.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= task_count_) break;
+            fn(tid, idx, buf);
+        }
+    }
+
+    void worker_loop(uint32_t tid) {
+        uint64_t seen_epoch = 0;
+        while (true) {
+            const std::function<void(uint32_t, size_t, AlignedBuffer&)>* fn = nullptr;
+            bool participate = false;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || epoch_ != seen_epoch; });
+                if (stop_) return;
+                seen_epoch = epoch_;
+                if (tid <= active_pool_workers_) {
+                    fn = current_fn_;
+                    participate = true;
+                }
+            }
+            if (participate && fn != nullptr) {
+                execute_worker_slice(tid, *fn);
+                std::lock_guard<std::mutex> lk(mu_);
+                if (--remaining_pool_workers_ == 0) {
+                    done_cv_.notify_one();
+                }
+            }
+        }
+    }
+
+    uint32_t num_threads_ = 1;
+    std::mutex call_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    bool stop_ = false;
+    uint64_t epoch_ = 0;
+    size_t task_count_ = 0;
+    std::atomic<size_t> next_task_{0};
+    uint32_t active_pool_workers_ = 0;
+    uint32_t remaining_pool_workers_ = 0;
+    const std::function<void(uint32_t, size_t, AlignedBuffer&)>* current_fn_ = nullptr;
+    std::vector<AlignedBuffer> staging_;
+    std::vector<std::thread> workers_;
+};
+
+} // namespace
+
+// -----------------------------------------------------------------------------
+// Domain BLAKE3 Key Derivations
+// -----------------------------------------------------------------------------
+
+Hash256 compute_page_hash(const Hash256& parent_hash,
+                          std::span<const int32_t> page_tokens,
+                          uint32_t token_offset,
+                          std::span<const VisionSpan> vision_spans) noexcept {
+    Blake3Hasher h;
+    h.update(parent_hash.bytes.data(), parent_hash.bytes.size());
+
+    // Hash the 64 token IDs in canonical little-endian order.
+    const size_t n_tok = std::min<size_t>(page_tokens.size(), kKvPageTokens);
+    uint8_t tok_bytes[kKvPageTokens * sizeof(int32_t)]{};
+    for (size_t i = 0; i < n_tok; ++i) {
+        const uint32_t u = static_cast<uint32_t>(page_tokens[i]);
+        tok_bytes[i * 4 + 0] = static_cast<uint8_t>(u);
+        tok_bytes[i * 4 + 1] = static_cast<uint8_t>(u >> 8);
+        tok_bytes[i * 4 + 2] = static_cast<uint8_t>(u >> 16);
+        tok_bytes[i * 4 + 3] = static_cast<uint8_t>(u >> 24);
+    }
+    h.update(tok_bytes, n_tok * sizeof(int32_t));
+
+    // Mix any multimodal VisionSpans overlapping [token_offset, token_offset + kKvPageTokens).
+    if (!vision_spans.empty()) {
+        const uint64_t page_start = token_offset;
+        const uint64_t page_end = page_start + kKvPageTokens;
+
+        struct OverlapRec {
+            uint32_t rel_start;
+            uint32_t overlap_len;
+            uint32_t image_token_offset;
+            Hash256 image_hash;
+        };
+        std::array<OverlapRec, 16> stack_overlaps{};
+        size_t stack_count = 0;
+        std::vector<OverlapRec> heap_overlaps;
+
+        for (const auto& sp : vision_spans) {
+            if (sp.token_count == 0) continue;
+            const uint64_t s0 = sp.token_start;
+            const uint64_t s1 = s0 + sp.token_count;
+            const uint64_t ov0 = std::max(page_start, s0);
+            const uint64_t ov1 = std::min(page_end, s1);
+            if (ov0 < ov1) {
+                OverlapRec rec{
+                    static_cast<uint32_t>(ov0 - page_start),
+                    static_cast<uint32_t>(ov1 - ov0),
+                    static_cast<uint32_t>(ov0 - s0),
+                    sp.image_hash,
+                };
+                if (heap_overlaps.empty() && stack_count < stack_overlaps.size()) {
+                    stack_overlaps[stack_count++] = rec;
+                } else {
+                    if (heap_overlaps.empty()) {
+                        heap_overlaps.assign(stack_overlaps.begin(),
+                                             stack_overlaps.begin() + stack_count);
+                    }
+                    heap_overlaps.push_back(rec);
+                }
+            }
+        }
+
+        auto feed_sorted = [&](OverlapRec* begin, OverlapRec* end) {
+            if (begin == end) return;
+            std::sort(begin, end, [](const OverlapRec& a, const OverlapRec& b) {
+                if (a.rel_start != b.rel_start) return a.rel_start < b.rel_start;
+                if (a.overlap_len != b.overlap_len) return a.overlap_len < b.overlap_len;
+                if (a.image_token_offset != b.image_token_offset) {
+                    return a.image_token_offset < b.image_token_offset;
+                }
+                return a.image_hash < b.image_hash;
+            });
+            h.update_u32_le(static_cast<uint32_t>(end - begin));
+            for (const OverlapRec* it = begin; it != end; ++it) {
+                h.update_u32_le(it->rel_start);
+                h.update_u32_le(it->overlap_len);
+                h.update_u32_le(it->image_token_offset);
+                h.update(it->image_hash.bytes.data(), it->image_hash.bytes.size());
+            }
+        };
+
+        if (!heap_overlaps.empty()) {
+            feed_sorted(heap_overlaps.data(), heap_overlaps.data() + heap_overlaps.size());
+        } else if (stack_count > 0) {
+            feed_sorted(stack_overlaps.data(), stack_overlaps.data() + stack_count);
+        }
+    }
+
+    return h.finalize();
+}
+
+Hash256 compute_gdn_anchor_key(const Hash256& page_hash, uint32_t seq_len) noexcept {
+    Blake3Hasher h;
+    h.update("GDN_ANCHOR");
+    h.update(page_hash.bytes.data(), page_hash.bytes.size());
+    h.update_u32_le(seq_len);
+    return h.finalize();
+}
+
+Hash256 compute_image_hash(const void* image_bytes, size_t byte_len,
+                           uint32_t width, uint32_t height) noexcept {
+    Blake3Hasher h;
+    if (byte_len > 0 && image_bytes != nullptr) {
+        h.update(image_bytes, byte_len);
+    }
+    h.update_u32_le(width);
+    h.update_u32_le(height);
+    return h.finalize();
+}
+
+Hash256 compute_image_hash(std::span<const uint8_t> image_bytes,
+                           uint32_t width, uint32_t height) noexcept {
+    return compute_image_hash(image_bytes.data(), image_bytes.size(), width, height);
+}
+
+// -----------------------------------------------------------------------------
+// MemoryKvPageStorage
+// -----------------------------------------------------------------------------
+
+MemoryKvPageStorage::MemoryKvPageStorage(uint32_t num_pages, size_t page_bytes)
+    : num_pages_(num_pages),
+      page_bytes_(page_bytes),
+      page_stride_(align_up(page_bytes, kPageSize)) {
+    if (num_pages_ == 0 || page_bytes_ == 0) {
+        throw std::invalid_argument("MemoryKvPageStorage requires num_pages > 0 and page_bytes > 0");
+    }
+    const size_t total = static_cast<size_t>(num_pages_) * page_stride_;
+    void* p = nullptr;
+    if (posix_memalign(&p, kPageSize, total) != 0 || p == nullptr) {
+        throw std::bad_alloc();
+    }
+    base_ = static_cast<uint8_t*>(p);
+    std::memset(base_, 0, total);
+}
+
+MemoryKvPageStorage::~MemoryKvPageStorage() {
+    if (base_ != nullptr) {
+        std::free(base_);
+        base_ = nullptr;
+    }
+}
+
+void MemoryKvPageStorage::read_page_bytes(uint32_t page_id, void* dst, size_t byte_len) {
+    if (page_id >= num_pages_ || byte_len > page_bytes_) {
+        throw std::out_of_range("MemoryKvPageStorage::read_page_bytes out of range");
+    }
+    std::memcpy(dst, base_ + static_cast<size_t>(page_id) * page_stride_, byte_len);
+}
+
+void MemoryKvPageStorage::write_page_bytes(uint32_t page_id, const void* src, size_t byte_len) {
+    if (page_id >= num_pages_ || byte_len > page_bytes_) {
+        throw std::out_of_range("MemoryKvPageStorage::write_page_bytes out of range");
+    }
+    std::memcpy(base_ + static_cast<size_t>(page_id) * page_stride_, src, byte_len);
+}
+
+uint8_t* MemoryKvPageStorage::direct_page_ptr(uint32_t page_id) noexcept {
+    if (page_id >= num_pages_) return nullptr;
+    return base_ + static_cast<size_t>(page_id) * page_stride_;
+}
+
+const uint8_t* MemoryKvPageStorage::direct_page_ptr(uint32_t page_id) const noexcept {
+    if (page_id >= num_pages_) return nullptr;
+    return base_ + static_cast<size_t>(page_id) * page_stride_;
+}
+
+// -----------------------------------------------------------------------------
+// GdnAnchorLayout
+// -----------------------------------------------------------------------------
+
+size_t GdnAnchorLayout::gdn_state_bytes() const noexcept {
+    return static_cast<size_t>(num_gdn_layers) * num_value_heads * key_head_dim *
+           value_head_dim * state_elem_bytes;
+}
+
+size_t GdnAnchorLayout::gdn_conv_bytes() const noexcept {
+    return static_cast<size_t>(num_gdn_layers) * gdn_conv_dim * gdn_conv_state_len *
+           sizeof(bf16_t);
+}
+
+size_t GdnAnchorLayout::ple_state_bytes() const noexcept {
+    return static_cast<size_t>(ple_conv_dim) * ple_conv_state_len * sizeof(bf16_t) +
+           2u * sizeof(int32_t); // last-2-tokens for 3-gram PLE
+}
+
+size_t GdnAnchorLayout::qsa_tail_bytes() const noexcept {
+    return static_cast<size_t>(num_qsa_layers) * qsa_tail_bytes_per_layer;
+}
+
+size_t GdnAnchorLayout::total_bytes() const noexcept {
+    return gdn_state_bytes() + gdn_conv_bytes() + ple_state_bytes() + qsa_tail_bytes();
+}
+
+// -----------------------------------------------------------------------------
+// L2 Persistent NVMe Store (internal implementation)
+// -----------------------------------------------------------------------------
+
+struct L2KvEntry {
+    Hash256 page_hash{};
+    Hash256 parent_hash{};
+    uint32_t token_offset = 0;
+    uint32_t segment_id = 0;
+    uint64_t file_offset = 0;
+    uint32_t payload_bytes = 0;
+    uint32_t slot_bytes = 0;
+    uint64_t last_access_tick = 0;
+    uint32_t crc32c = 0;
+    bool pinned = false;
+};
+
+struct L2AnchorEntry {
+    Hash256 anchor_hash{};
+    Hash256 page_hash{};
+    uint32_t seq_len = 0;
+    uint64_t payload_bytes = 0;
+    uint64_t file_bytes = 0;
+    uint64_t last_access_tick = 0;
+    uint32_t crc32c = 0;
+    bool pinned = false;
+};
+
+struct L2ImageEntry {
+    Hash256 image_hash{};
+    uint64_t payload_bytes = 0;
+    uint64_t file_bytes = 0;
+    uint64_t last_access_tick = 0;
+    uint32_t crc32c = 0;
+};
+
+struct L2SegmentInfo {
+    uint32_t segment_id = 0;
+    uint64_t file_bytes = 0;
+    uint64_t live_bytes = 0;
+    uint32_t live_entries = 0;
+    uint64_t max_access_tick = 0;
+};
+
+struct PrefixCache::L2Store {
+    enum class WriteKind : uint8_t {
+        KvPage = 0,
+        GdnAnchor = 1,
+        ImageEmbedding = 2,
+    };
+
+    struct WriteTask {
+        WriteKind kind = WriteKind::KvPage;
+        uint32_t page_id = 0;
+        Hash256 key_hash{};
+        Hash256 parent_or_page_hash{};
+        uint32_t token_offset_or_seq_len = 0;
+        bool pinned = false;
+        uint64_t tick = 0;
+        std::shared_ptr<const std::vector<uint8_t>> blob;
+    };
+
+    struct RestoreKvTask {
+        uint32_t match_idx = 0;
+        uint32_t page_id = 0;
+        L2KvEntry entry{};
+    };
+
+    PrefixCache& owner;
+    std::filesystem::path root_dir;
+    std::filesystem::path segments_dir;
+    std::filesystem::path anchors_dir;
+    std::filesystem::path images_dir;
+    size_t kv_slot_bytes = 0;
+    uint64_t effective_segment_bytes = 0;
+
+    // L2 metadata index (protected by owner.mu_)
+    std::unordered_map<Hash256, L2KvEntry> pages;
+    std::unordered_map<Hash256, L2AnchorEntry> anchors;
+    std::unordered_map<Hash256, L2ImageEntry> images;
+    std::unordered_map<uint32_t, L2SegmentInfo> segments;
+    uint32_t next_segment_id = 0;
+    uint64_t physical_bytes = 0;
+
+    // Telemetry counters (protected by owner.mu_)
+    uint64_t evictions = 0;
+    uint64_t pages_written = 0;
+    uint64_t anchors_written = 0;
+    uint64_t write_dropped = 0;
+    uint64_t pages_restored = 0;
+    uint64_t anchors_restored = 0;
+    uint64_t corruption_events = 0;
+    double index_load_ms = 0.0;
+
+    // Writer state (only touched by the single background writer thread)
+    uint32_t active_seg_id = UINT32_MAX;
+    int active_seg_fd = -1;
+    uint64_t active_seg_offset = 0;
+    AlignedBuffer write_staging;
+    std::atomic<bool> index_dirty{false};
+    uint64_t writes_since_index_save = 0;
+
+    // Bounded async write-through queue (protected by queue_mu_)
+    std::mutex queue_mu;
+    std::condition_variable writer_cv;
+    std::condition_variable flush_cv;
+    std::deque<WriteTask> queue;
+    bool stop_writer = false;
+    bool writer_busy = false;
+    uint64_t flush_req_id = 0;
+    uint64_t flush_done_id = 0;
+    std::thread writer_thread;
+
+    // Cached read fds with F_NOCACHE (leaf lock: fd_mu)
+    std::mutex fd_mu;
+    struct CachedFd {
+        std::shared_ptr<SharedFd> fd;
+        uint64_t last_use = 0;
+    };
+    std::unordered_map<uint32_t, CachedFd> read_fds;
+    uint64_t fd_clock = 0;
+
+    // Parallel F_NOCACHE pread worker pool
+    ParallelIoPool io_pool;
+
+    L2Store(PrefixCache& owner_ref, const PrefixCacheConfig& cfg)
+        : owner(owner_ref),
+          root_dir(expand_cache_dir(cfg.cache_dir)),
+          segments_dir(root_dir / "segments"),
+          anchors_dir(root_dir / "anchors"),
+          images_dir(root_dir / "images"),
+          kv_slot_bytes(align_up(cfg.kv_page_bytes + sizeof(KvPackFooter), kDiskBlockAlign)),
+          io_pool(cfg.l2_read_threads) {
+        const uint64_t min_seg = std::max<uint64_t>(4u * kv_slot_bytes, 4ULL * 1024 * 1024);
+        const uint64_t budget_quarter = std::max<uint64_t>(min_seg, cfg.max_l2_bytes / 4);
+        effective_segment_bytes = std::min<uint64_t>(cfg.l2_segment_bytes, budget_quarter);
+        effective_segment_bytes = align_up(effective_segment_bytes, kDiskBlockAlign);
+
+        std::filesystem::create_directories(segments_dir);
+        std::filesystem::create_directories(anchors_dir);
+        std::filesystem::create_directories(images_dir);
+
+        load_and_recover_index();
+        writer_thread = std::thread([this] { writer_loop(); });
+    }
+
+    ~L2Store() {
+        flush_and_stop();
+        if (active_seg_fd >= 0) {
+            ::close(active_seg_fd);
+            active_seg_fd = -1;
+        }
+        std::lock_guard<std::mutex> lk(fd_mu);
+        read_fds.clear();
+    }
+
+    std::filesystem::path segment_path(uint32_t seg_id) const {
+        return segments_dir / format_segment_filename(seg_id);
+    }
+
+    std::filesystem::path anchor_path(const Hash256& anchor_hash) const {
+        return anchors_dir / (anchor_hash.to_hex() + ".gdn");
+    }
+
+    std::filesystem::path image_path(const Hash256& image_hash) const {
+        return images_dir / (image_hash.to_hex() + ".emb");
+    }
+
+    std::shared_ptr<SharedFd> get_segment_read_fd(uint32_t seg_id) {
+        {
+            std::lock_guard<std::mutex> lk(fd_mu);
+            auto it = read_fds.find(seg_id);
+            if (it != read_fds.end()) {
+                it->second.last_use = ++fd_clock;
+                return it->second.fd;
+            }
+        }
+        const auto p = segment_path(seg_id);
+        const int raw = ::open(p.c_str(), O_RDONLY);
+        if (raw < 0) return nullptr;
+        configure_fd_nocache(raw, owner.config_.use_f_nocache);
+        auto shared = std::make_shared<SharedFd>(raw);
+
+        std::lock_guard<std::mutex> lk(fd_mu);
+        auto it = read_fds.find(seg_id);
+        if (it != read_fds.end()) {
+            it->second.last_use = ++fd_clock;
+            return it->second.fd;
+        }
+        if (read_fds.size() >= kMaxCachedReadFds) {
+            auto victim = read_fds.begin();
+            for (auto cur = read_fds.begin(); cur != read_fds.end(); ++cur) {
+                if (cur->second.last_use < victim->second.last_use) victim = cur;
+            }
+            read_fds.erase(victim);
+        }
+        read_fds.emplace(seg_id, CachedFd{shared, ++fd_clock});
+        return shared;
+    }
+
+    void drop_segment_read_fd(uint32_t seg_id) {
+        std::lock_guard<std::mutex> lk(fd_mu);
+        read_fds.erase(seg_id);
+    }
+
+    bool enqueue_task_under_owner_lock(WriteTask task) {
+        std::lock_guard<std::mutex> qlk(queue_mu);
+        if (stop_writer) return false;
+        if (queue.size() >= owner.config_.l2_write_queue_capacity) {
+            if (owner.config_.drop_l2_writes_when_queue_full) {
+                ++write_dropped;
+                return false;
+            }
+        }
+        queue.push_back(std::move(task));
+        writer_cv.notify_one();
+        return true;
+    }
+
+    void flush_only() {
+        std::unique_lock<std::mutex> qlk(queue_mu);
+        if (stop_writer) return;
+        const uint64_t target = ++flush_req_id;
+        writer_cv.notify_one();
+        flush_cv.wait(qlk, [&] { return flush_done_id >= target || stop_writer; });
+    }
+
+    void flush_and_stop() {
+        flush_only();
+        {
+            std::lock_guard<std::mutex> qlk(queue_mu);
+            stop_writer = true;
+        }
+        writer_cv.notify_all();
+        if (writer_thread.joinable()) {
+            writer_thread.join();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Startup index load & crash recovery
+    // -------------------------------------------------------------------------
+
+    void cleanup_tmp_files(const std::filesystem::path& dir) {
+        std::error_code ec;
+        for (const auto& ent : std::filesystem::directory_iterator(dir, ec)) {
+            if (!ent.is_regular_file()) continue;
+            const std::string name = ent.path().filename().string();
+            if (name.starts_with(".tmp_") || name.ends_with(".tmp")) {
+                std::filesystem::remove(ent.path(), ec);
+            }
+        }
+    }
+
+    void load_and_recover_index() {
+        const auto t0 = std::chrono::steady_clock::now();
+
+        cleanup_tmp_files(root_dir);
+        cleanup_tmp_files(segments_dir);
+        cleanup_tmp_files(anchors_dir);
+        cleanup_tmp_files(images_dir);
+
+        bool loaded_index = try_load_index_bin();
+
+        // Track highest verified byte offset per segment from index.bin for fast tail recovery.
+        std::unordered_map<uint32_t, uint64_t> indexed_seg_tail;
+        for (const auto& [h, e] : pages) {
+            const uint64_t end_off = e.file_offset + e.slot_bytes;
+            auto& cur = indexed_seg_tail[e.segment_id];
+            if (end_off > cur) cur = end_off;
+        }
+
+        // Scan segments directory for any unindexed tail records (crash recovery) or full rebuild.
+        std::error_code ec;
+        for (const auto& ent : std::filesystem::directory_iterator(segments_dir, ec)) {
+            if (!ent.is_regular_file()) continue;
+            uint32_t seg_id = 0;
+            if (!parse_segment_filename(ent.path().filename().string(), seg_id)) continue;
+            if (seg_id >= next_segment_id) next_segment_id = seg_id + 1;
+
+            const uint64_t fsize = ent.file_size(ec);
+            if (ec) continue;
+            const uint64_t start_off = loaded_index ? indexed_seg_tail[seg_id] : 0;
+            if (start_off + kv_slot_bytes <= fsize) {
+                recover_segment_tail(seg_id, ent.path(), start_off, fsize);
+            }
+            if (segments.find(seg_id) != segments.end()) {
+                segments[seg_id].file_bytes = fsize;
+            } else if (fsize == 0) {
+                std::filesystem::remove(ent.path(), ec);
+            }
+        }
+
+        // Scan anchors directory for any committed anchor files missing from index.bin.
+        for (const auto& ent : std::filesystem::directory_iterator(anchors_dir, ec)) {
+            if (!ent.is_regular_file()) continue;
+            const std::string fname = ent.path().filename().string();
+            if (fname.size() != 68 || !fname.ends_with(".gdn")) continue;
+            Hash256 ahash{};
+            if (!Hash256::from_hex(std::string_view(fname).substr(0, 64), ahash)) continue;
+            if (anchors.find(ahash) != anchors.end()) continue;
+            recover_anchor_file(ahash, ent.path());
+        }
+
+        // Scan images directory for any committed image files missing from index.bin.
+        for (const auto& ent : std::filesystem::directory_iterator(images_dir, ec)) {
+            if (!ent.is_regular_file()) continue;
+            const std::string fname = ent.path().filename().string();
+            if (fname.size() != 68 || !fname.ends_with(".emb")) continue;
+            Hash256 ihash{};
+            if (!Hash256::from_hex(std::string_view(fname).substr(0, 64), ihash)) continue;
+            if (images.find(ihash) != images.end()) continue;
+            recover_image_file(ihash, ent.path());
+        }
+
+        // Recompute exact physical_bytes and segment live statistics.
+        recompute_segment_and_disk_stats();
+
+        const auto t1 = std::chrono::steady_clock::now();
+        index_load_ms = elapsed_ms(t0, t1);
+    }
+
+    bool try_load_index_bin() {
+        const auto idx_path = root_dir / "index.bin";
+        std::error_code ec;
+        if (!std::filesystem::exists(idx_path, ec)) return false;
+
+        const uint64_t fsize = std::filesystem::file_size(idx_path, ec);
+        if (ec || fsize < sizeof(L2IndexHeader) + 32) return false;
+
+        const int fd = ::open(idx_path.c_str(), O_RDONLY);
+        if (fd < 0) return false;
+        std::vector<uint8_t> raw(static_cast<size_t>(fsize));
+        const bool read_ok = pread_full(fd, raw.data(), raw.size(), 0);
+        ::close(fd);
+        if (!read_ok) return false;
+
+        // Verify trailing 32-byte BLAKE3 checksum of index.bin.
+        const size_t body_len = raw.size() - 32;
+        const Hash256 computed = blake3(raw.data(), body_len);
+        if (std::memcmp(computed.bytes.data(), raw.data() + body_len, 32) != 0) {
+            ++corruption_events;
+            return false;
+        }
+
+        L2IndexHeader hdr{};
+        std::memcpy(&hdr, raw.data(), sizeof(hdr));
+        if (std::memcmp(hdr.magic, kL2IndexMagic, 8) != 0 || hdr.version != kL2FormatVersion) {
+            return false;
+        }
+
+        const size_t expected_bytes =
+            sizeof(L2IndexHeader) +
+            static_cast<size_t>(hdr.num_segments) * sizeof(L2IndexSegmentRecord) +
+            static_cast<size_t>(hdr.num_kv_entries) * sizeof(L2IndexKvRecord) +
+            static_cast<size_t>(hdr.num_anchor_entries) * sizeof(L2IndexAnchorRecord) +
+            static_cast<size_t>(hdr.num_image_entries) * sizeof(L2IndexImageRecord);
+        if (expected_bytes != body_len) return false;
+
+        if (hdr.next_tick > owner.tick_) owner.tick_ = hdr.next_tick;
+        next_segment_id = hdr.next_segment_id;
+
+        size_t pos = sizeof(L2IndexHeader);
+
+        // Read segment records and check actual file sizes on disk.
+        std::unordered_map<uint32_t, uint64_t> seg_disk_sizes;
+        for (uint32_t i = 0; i < hdr.num_segments; ++i) {
+            L2IndexSegmentRecord r{};
+            std::memcpy(&r, raw.data() + pos, sizeof(r));
+            pos += sizeof(r);
+            const auto sp = segment_path(r.segment_id);
+            const uint64_t actual_sz = std::filesystem::file_size(sp, ec);
+            if (ec) continue;
+            seg_disk_sizes[r.segment_id] = actual_sz;
+            segments[r.segment_id] = L2SegmentInfo{
+                r.segment_id, actual_sz, 0, 0, r.max_access_tick
+            };
+            if (r.segment_id >= next_segment_id) next_segment_id = r.segment_id + 1;
+        }
+
+        // Read KV entries (skipping any whose payload_bytes != current config or whose segment is truncated).
+        const bool page_size_matches = (hdr.kv_page_bytes == owner.config_.kv_page_bytes);
+        pages.reserve(static_cast<size_t>(hdr.num_kv_entries));
+        for (uint64_t i = 0; i < hdr.num_kv_entries; ++i) {
+            L2IndexKvRecord r{};
+            std::memcpy(&r, raw.data() + pos, sizeof(r));
+            pos += sizeof(r);
+            if (!page_size_matches || r.payload_bytes != owner.config_.kv_page_bytes) continue;
+            auto sit = seg_disk_sizes.find(r.segment_id);
+            if (sit == seg_disk_sizes.end()) continue;
+            if (r.file_offset + r.slot_bytes > sit->second) continue;
+
+            L2KvEntry e{};
+            std::memcpy(e.page_hash.bytes.data(), r.page_hash, 32);
+            std::memcpy(e.parent_hash.bytes.data(), r.parent_hash, 32);
+            e.token_offset = r.token_offset;
+            e.segment_id = r.segment_id;
+            e.file_offset = r.file_offset;
+            e.payload_bytes = r.payload_bytes;
+            e.slot_bytes = r.slot_bytes;
+            e.last_access_tick = r.last_access_tick;
+            e.crc32c = r.crc32c;
+            e.pinned = (r.flags & kFlagPinned) != 0;
+            pages[e.page_hash] = e;
+        }
+
+        // Read GDN anchor entries (verifying backing file exists and has expected size).
+        anchors.reserve(static_cast<size_t>(hdr.num_anchor_entries));
+        for (uint64_t i = 0; i < hdr.num_anchor_entries; ++i) {
+            L2IndexAnchorRecord r{};
+            std::memcpy(&r, raw.data() + pos, sizeof(r));
+            pos += sizeof(r);
+            L2AnchorEntry e{};
+            std::memcpy(e.anchor_hash.bytes.data(), r.anchor_hash, 32);
+            std::memcpy(e.page_hash.bytes.data(), r.page_hash, 32);
+            e.seq_len = r.seq_len;
+            e.payload_bytes = r.payload_bytes;
+            e.file_bytes = r.file_bytes;
+            e.last_access_tick = r.last_access_tick;
+            e.crc32c = r.crc32c;
+            e.pinned = (r.flags & kFlagPinned) != 0;
+
+            const auto ap = anchor_path(e.anchor_hash);
+            const uint64_t actual_sz = std::filesystem::file_size(ap, ec);
+            if (ec || actual_sz < kDiskBlockAlign + e.payload_bytes) continue;
+            e.file_bytes = actual_sz;
+            anchors[e.anchor_hash] = e;
+        }
+
+        // Read Image entries.
+        images.reserve(static_cast<size_t>(hdr.num_image_entries));
+        for (uint64_t i = 0; i < hdr.num_image_entries; ++i) {
+            L2IndexImageRecord r{};
+            std::memcpy(&r, raw.data() + pos, sizeof(r));
+            pos += sizeof(r);
+            L2ImageEntry e{};
+            std::memcpy(e.image_hash.bytes.data(), r.image_hash, 32);
+            e.payload_bytes = r.payload_bytes;
+            e.file_bytes = r.file_bytes;
+            e.last_access_tick = r.last_access_tick;
+            e.crc32c = r.crc32c;
+            const auto ip = image_path(e.image_hash);
+            const uint64_t actual_sz = std::filesystem::file_size(ip, ec);
+            if (ec || actual_sz < kDiskBlockAlign + e.payload_bytes) continue;
+            e.file_bytes = actual_sz;
+            images[e.image_hash] = e;
+        }
+
+        return true;
+    }
+
+    void recover_segment_tail(uint32_t seg_id, const std::filesystem::path& path,
+                              uint64_t start_off, uint64_t file_size) {
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) return;
+        configure_fd_nocache(fd, owner.config_.use_f_nocache);
+
+        AlignedBuffer slot_buf(kv_slot_bytes);
+        uint64_t off = align_up(start_off, kDiskBlockAlign);
+        while (off + kv_slot_bytes <= file_size) {
+            if (!pread_full(fd, slot_buf.data(), kv_slot_bytes, off)) break;
+            KvPackFooter ftr{};
+            std::memcpy(&ftr, slot_buf.data() + owner.config_.kv_page_bytes, sizeof(ftr));
+            if (std::memcmp(ftr.magic, kKvPackMagic, 8) != 0 ||
+                ftr.payload_bytes != owner.config_.kv_page_bytes) {
+                break;
+            }
+            const uint32_t calc_crc = crc32c(slot_buf.data(), ftr.payload_bytes);
+            if (calc_crc != ftr.payload_crc32c) break;
+
+            L2KvEntry e{};
+            std::memcpy(e.page_hash.bytes.data(), ftr.page_hash, 32);
+            std::memcpy(e.parent_hash.bytes.data(), ftr.parent_hash, 32);
+            e.token_offset = ftr.token_offset;
+            e.segment_id = seg_id;
+            e.file_offset = off;
+            e.payload_bytes = ftr.payload_bytes;
+            e.slot_bytes = static_cast<uint32_t>(kv_slot_bytes);
+            e.last_access_tick = ftr.created_tick;
+            e.crc32c = ftr.payload_crc32c;
+            e.pinned = (ftr.flags & kFlagPinned) != 0;
+            if (ftr.created_tick > owner.tick_) owner.tick_ = ftr.created_tick;
+            pages[e.page_hash] = e;
+
+            if (segments.find(seg_id) == segments.end()) {
+                segments[seg_id] = L2SegmentInfo{seg_id, file_size, 0, 0, ftr.created_tick};
+            }
+            index_dirty = true;
+            off += kv_slot_bytes;
+        }
+        ::close(fd);
+    }
+
+    void recover_anchor_file(const Hash256& expected_hash, const std::filesystem::path& path) {
+        std::error_code ec;
+        const uint64_t fsize = std::filesystem::file_size(path, ec);
+        if (ec || fsize < kDiskBlockAlign) return;
+
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) return;
+        GdnFileHeader hdr{};
+        const bool ok = pread_full(fd, &hdr, sizeof(hdr), 0);
+        ::close(fd);
+        if (!ok || std::memcmp(hdr.magic, kGdnFileMagic, 8) != 0 ||
+            hdr.header_version != kL2FormatVersion) {
+            return;
+        }
+        if (kDiskBlockAlign + hdr.payload_bytes > fsize) return;
+
+        Hash256 ah{};
+        std::memcpy(ah.bytes.data(), hdr.anchor_hash, 32);
+        if (ah != expected_hash) return;
+
+        L2AnchorEntry e{};
+        e.anchor_hash = ah;
+        std::memcpy(e.page_hash.bytes.data(), hdr.page_hash, 32);
+        e.seq_len = hdr.seq_len;
+        e.payload_bytes = hdr.payload_bytes;
+        e.file_bytes = fsize;
+        e.last_access_tick = hdr.created_tick;
+        e.crc32c = hdr.payload_crc32c;
+        e.pinned = (hdr.flags & kFlagPinned) != 0;
+        if (hdr.created_tick > owner.tick_) owner.tick_ = hdr.created_tick;
+        anchors[e.anchor_hash] = e;
+        index_dirty = true;
+    }
+
+    void recover_image_file(const Hash256& expected_hash, const std::filesystem::path& path) {
+        std::error_code ec;
+        const uint64_t fsize = std::filesystem::file_size(path, ec);
+        if (ec || fsize < kDiskBlockAlign) return;
+
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) return;
+        ImgFileHeader hdr{};
+        const bool ok = pread_full(fd, &hdr, sizeof(hdr), 0);
+        ::close(fd);
+        if (!ok || std::memcmp(hdr.magic, kImgFileMagic, 8) != 0 ||
+            hdr.header_version != kL2FormatVersion) {
+            return;
+        }
+        if (kDiskBlockAlign + hdr.payload_bytes > fsize) return;
+
+        Hash256 ih{};
+        std::memcpy(ih.bytes.data(), hdr.image_hash, 32);
+        if (ih != expected_hash) return;
+
+        L2ImageEntry e{};
+        e.image_hash = ih;
+        e.payload_bytes = hdr.payload_bytes;
+        e.file_bytes = fsize;
+        e.last_access_tick = hdr.created_tick;
+        e.crc32c = hdr.payload_crc32c;
+        if (hdr.created_tick > owner.tick_) owner.tick_ = hdr.created_tick;
+        images[e.image_hash] = e;
+        index_dirty = true;
+    }
+
+    void recompute_segment_and_disk_stats() {
+        for (auto& [id, seg] : segments) {
+            seg.live_bytes = 0;
+            seg.live_entries = 0;
+            seg.max_access_tick = 0;
+        }
+        for (const auto& [h, e] : pages) {
+            auto it = segments.find(e.segment_id);
+            if (it == segments.end()) continue;
+            it->second.live_bytes += e.slot_bytes;
+            it->second.live_entries += 1;
+            if (e.last_access_tick > it->second.max_access_tick) {
+                it->second.max_access_tick = e.last_access_tick;
+            }
+        }
+        physical_bytes = 0;
+        for (const auto& [id, seg] : segments) physical_bytes += seg.file_bytes;
+        for (const auto& [h, a] : anchors) physical_bytes += a.file_bytes;
+        for (const auto& [h, im] : images) physical_bytes += im.file_bytes;
+    }
+
+    // -------------------------------------------------------------------------
+    // Atomic Index Snapshot & Persistence
+    // -------------------------------------------------------------------------
+
+    void persist_index_snapshot() {
+        std::vector<L2IndexSegmentRecord> seg_recs;
+        std::vector<L2IndexKvRecord> kv_recs;
+        std::vector<L2IndexAnchorRecord> anc_recs;
+        std::vector<L2IndexImageRecord> img_recs;
+        L2IndexHeader hdr{};
+        uint64_t bytes_used = 0;
+
+        {
+            std::lock_guard<std::mutex> lk(owner.mu_);
+            std::memcpy(hdr.magic, kL2IndexMagic, 8);
+            hdr.version = kL2FormatVersion;
+            hdr.flags = 0;
+            hdr.kv_page_bytes = owner.config_.kv_page_bytes;
+            hdr.next_tick = owner.tick_;
+            hdr.next_segment_id = next_segment_id;
+            hdr.num_segments = static_cast<uint32_t>(segments.size());
+            hdr.num_kv_entries = pages.size();
+            hdr.num_anchor_entries = anchors.size();
+            hdr.num_image_entries = images.size();
+            bytes_used = physical_bytes;
+
+            seg_recs.reserve(segments.size());
+            for (const auto& [id, s] : segments) {
+                seg_recs.push_back(L2IndexSegmentRecord{
+                    s.segment_id, s.live_entries, s.file_bytes, s.live_bytes, s.max_access_tick
+                });
+            }
+
+            kv_recs.reserve(pages.size());
+            for (const auto& [h, e] : pages) {
+                L2IndexKvRecord r{};
+                std::memcpy(r.page_hash, e.page_hash.bytes.data(), 32);
+                std::memcpy(r.parent_hash, e.parent_hash.bytes.data(), 32);
+                r.token_offset = e.token_offset;
+                r.segment_id = e.segment_id;
+                r.file_offset = e.file_offset;
+                r.payload_bytes = e.payload_bytes;
+                r.slot_bytes = e.slot_bytes;
+                r.last_access_tick = e.last_access_tick;
+                r.crc32c = e.crc32c;
+                r.flags = e.pinned ? kFlagPinned : 0u;
+                kv_recs.push_back(r);
+            }
+
+            anc_recs.reserve(anchors.size());
+            for (const auto& [h, a] : anchors) {
+                L2IndexAnchorRecord r{};
+                std::memcpy(r.anchor_hash, a.anchor_hash.bytes.data(), 32);
+                std::memcpy(r.page_hash, a.page_hash.bytes.data(), 32);
+                r.seq_len = a.seq_len;
+                r.flags = a.pinned ? kFlagPinned : 0u;
+                r.payload_bytes = a.payload_bytes;
+                r.file_bytes = a.file_bytes;
+                r.last_access_tick = a.last_access_tick;
+                r.crc32c = a.crc32c;
+                anc_recs.push_back(r);
+            }
+
+            img_recs.reserve(images.size());
+            for (const auto& [h, im] : images) {
+                L2IndexImageRecord r{};
+                std::memcpy(r.image_hash, im.image_hash.bytes.data(), 32);
+                r.payload_bytes = im.payload_bytes;
+                r.file_bytes = im.file_bytes;
+                r.last_access_tick = im.last_access_tick;
+                r.crc32c = im.crc32c;
+                img_recs.push_back(r);
+            }
+        }
+
+        const size_t body_bytes =
+            sizeof(L2IndexHeader) +
+            seg_recs.size() * sizeof(L2IndexSegmentRecord) +
+            kv_recs.size() * sizeof(L2IndexKvRecord) +
+            anc_recs.size() * sizeof(L2IndexAnchorRecord) +
+            img_recs.size() * sizeof(L2IndexImageRecord);
+        std::vector<uint8_t> buf(body_bytes + 32);
+
+        size_t pos = 0;
+        std::memcpy(buf.data() + pos, &hdr, sizeof(hdr));
+        pos += sizeof(hdr);
+        if (!seg_recs.empty()) {
+            const size_t nb = seg_recs.size() * sizeof(L2IndexSegmentRecord);
+            std::memcpy(buf.data() + pos, seg_recs.data(), nb);
+            pos += nb;
+        }
+        if (!kv_recs.empty()) {
+            const size_t nb = kv_recs.size() * sizeof(L2IndexKvRecord);
+            std::memcpy(buf.data() + pos, kv_recs.data(), nb);
+            pos += nb;
+        }
+        if (!anc_recs.empty()) {
+            const size_t nb = anc_recs.size() * sizeof(L2IndexAnchorRecord);
+            std::memcpy(buf.data() + pos, anc_recs.data(), nb);
+            pos += nb;
+        }
+        if (!img_recs.empty()) {
+            const size_t nb = img_recs.size() * sizeof(L2IndexImageRecord);
+            std::memcpy(buf.data() + pos, img_recs.data(), nb);
+            pos += nb;
+        }
+
+        const Hash256 digest = blake3(buf.data(), body_bytes);
+        std::memcpy(buf.data() + body_bytes, digest.bytes.data(), 32);
+
+        (void)atomic_write_bytes(root_dir / "index.bin", buf.data(), buf.size(), false, false);
+
+        // Emit lightweight human-readable metadata summary using hm::JsonValue.
+        JsonValue meta = JsonValue::object();
+        meta.set("format_version", static_cast<int64_t>(kL2FormatVersion));
+        meta.set("kv_page_tokens", static_cast<int64_t>(kKvPageTokens));
+        meta.set("kv_page_bytes", static_cast<int64_t>(hdr.kv_page_bytes));
+        meta.set("kv_pages_indexed", static_cast<int64_t>(hdr.num_kv_entries));
+        meta.set("gdn_anchors_indexed", static_cast<int64_t>(hdr.num_anchor_entries));
+        meta.set("images_indexed", static_cast<int64_t>(hdr.num_image_entries));
+        meta.set("segments_count", static_cast<int64_t>(hdr.num_segments));
+        meta.set("l2_bytes_used", static_cast<int64_t>(bytes_used));
+        const std::string meta_str = meta.dump(2);
+        (void)atomic_write_bytes(root_dir / "meta.json", meta_str.data(), meta_str.size(),
+                                 false, false);
+
+        index_dirty = false;
+        writes_since_index_save = 0;
+    }
+
+    // -------------------------------------------------------------------------
+    // Background Async Write-Through Thread
+    // -------------------------------------------------------------------------
+
+    bool ensure_active_segment_open(size_t bytes_needed) {
+        if (active_seg_fd >= 0 &&
+            active_seg_offset + bytes_needed <= effective_segment_bytes) {
+            return true;
+        }
+        if (active_seg_fd >= 0) {
+            ::close(active_seg_fd);
+            active_seg_fd = -1;
+        }
+
+        uint32_t new_id = 0;
+        {
+            std::lock_guard<std::mutex> lk(owner.mu_);
+            new_id = next_segment_id++;
+            segments[new_id] = L2SegmentInfo{new_id, 0, 0, 0, 0};
+        }
+        const auto p = segment_path(new_id);
+        const int fd = ::open(p.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) return false;
+        configure_fd_nocache(fd, owner.config_.use_f_nocache);
+        active_seg_id = new_id;
+        active_seg_fd = fd;
+        active_seg_offset = 0;
+        return true;
+    }
+
+    void process_kv_batch(const std::vector<WriteTask>& batch) {
+        if (batch.empty()) return;
+
+        // Filter out pages already present in L2 (avoid duplicate SSD writes).
+        std::vector<const WriteTask*> to_write;
+        to_write.reserve(batch.size());
+        {
+            std::lock_guard<std::mutex> lk(owner.mu_);
+            for (const auto& t : batch) {
+                if (pages.find(t.key_hash) == pages.end()) {
+                    to_write.push_back(&t);
+                }
+            }
+        }
+
+        std::vector<L2KvEntry> committed_entries;
+        committed_entries.reserve(to_write.size());
+
+        if (!to_write.empty() && owner.storage_ != nullptr) {
+            const size_t total_bytes = to_write.size() * kv_slot_bytes;
+            if (ensure_active_segment_open(total_bytes)) {
+                write_staging.ensure(total_bytes);
+                const size_t payload_bytes = owner.config_.kv_page_bytes;
+                const uint64_t base_offset = active_seg_offset;
+
+                for (size_t i = 0; i < to_write.size(); ++i) {
+                    const WriteTask& t = *to_write[i];
+                    uint8_t* slot = write_staging.data() + i * kv_slot_bytes;
+                    if (const uint8_t* direct = owner.storage_->direct_page_ptr(t.page_id)) {
+                        std::memcpy(slot, direct, payload_bytes);
+                    } else {
+                        owner.storage_->read_page_bytes(t.page_id, slot, payload_bytes);
+                    }
+
+                    const uint32_t c = crc32c(slot, payload_bytes);
+
+                    KvPackFooter ftr{};
+                    std::memcpy(ftr.magic, kKvPackMagic, 8);
+                    std::memcpy(ftr.page_hash, t.key_hash.bytes.data(), 32);
+                    std::memcpy(ftr.parent_hash, t.parent_or_page_hash.bytes.data(), 32);
+                    ftr.token_offset = t.token_offset_or_seq_len;
+                    ftr.payload_bytes = static_cast<uint32_t>(payload_bytes);
+                    ftr.created_tick = t.tick;
+                    ftr.payload_crc32c = c;
+                    ftr.flags = t.pinned ? kFlagPinned : 0u;
+                    std::memcpy(slot + payload_bytes, &ftr, sizeof(ftr));
+
+                    const size_t tail_pad = kv_slot_bytes - (payload_bytes + sizeof(ftr));
+                    if (tail_pad > 0) {
+                        std::memset(slot + payload_bytes + sizeof(ftr), 0, tail_pad);
+                    }
+
+                    L2KvEntry e{};
+                    e.page_hash = t.key_hash;
+                    e.parent_hash = t.parent_or_page_hash;
+                    e.token_offset = t.token_offset_or_seq_len;
+                    e.segment_id = active_seg_id;
+                    e.file_offset = base_offset + static_cast<uint64_t>(i) * kv_slot_bytes;
+                    e.payload_bytes = static_cast<uint32_t>(payload_bytes);
+                    e.slot_bytes = static_cast<uint32_t>(kv_slot_bytes);
+                    e.last_access_tick = t.tick;
+                    e.crc32c = c;
+                    e.pinned = t.pinned;
+                    committed_entries.push_back(e);
+                }
+
+                if (pwrite_full(active_seg_fd, write_staging.data(), total_bytes, base_offset)) {
+                    active_seg_offset += total_bytes;
+                } else {
+                    committed_entries.clear();
+                }
+            }
+        }
+
+        // Update L2 index & release L1 write-through refs atomically.
+        std::vector<std::filesystem::path> files_to_unlink;
+        {
+            std::lock_guard<std::mutex> lk(owner.mu_);
+            if (!committed_entries.empty()) {
+                auto& seg = segments[active_seg_id];
+                const uint64_t added_bytes =
+                    static_cast<uint64_t>(committed_entries.size()) * kv_slot_bytes;
+                seg.file_bytes += added_bytes;
+                physical_bytes += added_bytes;
+
+                for (const auto& e : committed_entries) {
+                    auto [it, inserted] = pages.emplace(e.page_hash, e);
+                    if (inserted) {
+                        seg.live_bytes += e.slot_bytes;
+                        seg.live_entries += 1;
+                        if (e.last_access_tick > seg.max_access_tick) {
+                            seg.max_access_tick = e.last_access_tick;
+                        }
+                        ++pages_written;
+                    }
+                }
+                index_dirty = true;
+                writes_since_index_save += committed_entries.size();
+            }
+
+            // Release the L1 ref_count held for every page in this batch.
+            for (const auto& t : batch) {
+                owner.release_page_hash_locked(t.key_hash);
+                if (owner.inflight_l2_page_writes_ > 0) {
+                    --owner.inflight_l2_page_writes_;
+                }
+            }
+
+            enforce_l2_budget_locked(files_to_unlink);
+        }
+        owner.l1_page_released_cv_.notify_all();
+
+        for (const auto& p : files_to_unlink) {
+            ::unlink(p.c_str());
+        }
+    }
+
+    void process_anchor_write(const WriteTask& t) {
+        if (!t.blob) return;
+        {
+            std::lock_guard<std::mutex> lk(owner.mu_);
+            if (anchors.find(t.key_hash) != anchors.end()) return;
+        }
+
+        const size_t payload_bytes = t.blob->size();
+        const size_t padded_payload = align_up(payload_bytes, kDiskBlockAlign);
+        const size_t total_file_bytes = kDiskBlockAlign + padded_payload;
+        const uint32_t c = crc32c(t.blob->data(), payload_bytes);
+
+        GdnFileHeader hdr{};
+        std::memcpy(hdr.magic, kGdnFileMagic, 8);
+        std::memcpy(hdr.anchor_hash, t.key_hash.bytes.data(), 32);
+        std::memcpy(hdr.page_hash, t.parent_or_page_hash.bytes.data(), 32);
+        hdr.seq_len = t.token_offset_or_seq_len;
+        hdr.flags = t.pinned ? kFlagPinned : 0u;
+        hdr.payload_bytes = payload_bytes;
+        hdr.created_tick = t.tick;
+        hdr.payload_crc32c = c;
+        hdr.header_version = kL2FormatVersion;
+
+        const auto target = anchor_path(t.key_hash);
+        const auto tmp = anchors_dir / (".tmp_" + t.key_hash.to_hex() + ".gdn");
+
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) return;
+        configure_fd_nocache(fd, owner.config_.use_f_nocache);
+
+        AlignedBuffer hdr_block(kDiskBlockAlign);
+        std::memset(hdr_block.data(), 0, kDiskBlockAlign);
+        std::memcpy(hdr_block.data(), &hdr, sizeof(hdr));
+
+        bool ok = pwrite_full(fd, hdr_block.data(), kDiskBlockAlign, 0);
+        if (ok && padded_payload > 0) {
+            // Write in 4 MiB aligned chunks to keep write_staging bounded even for 128 MiB anchors.
+            const size_t chunk_cap = kMaxReadRunBytes;
+            write_staging.ensure(std::min(padded_payload, chunk_cap));
+            size_t off = 0;
+            while (ok && off < padded_payload) {
+                const size_t this_chunk = std::min(chunk_cap, padded_payload - off);
+                const size_t copy_len =
+                    (off < payload_bytes) ? std::min(this_chunk, payload_bytes - off) : 0;
+                if (copy_len > 0) {
+                    std::memcpy(write_staging.data(), t.blob->data() + off, copy_len);
+                }
+                if (copy_len < this_chunk) {
+                    std::memset(write_staging.data() + copy_len, 0, this_chunk - copy_len);
+                }
+                ok = pwrite_full(fd, write_staging.data(), this_chunk, kDiskBlockAlign + off);
+                off += this_chunk;
+            }
+        }
+        ::close(fd);
+
+        if (!ok || ::rename(tmp.c_str(), target.c_str()) != 0) {
+            ::unlink(tmp.c_str());
+            return;
+        }
+
+        std::vector<std::filesystem::path> files_to_unlink;
+        {
+            std::lock_guard<std::mutex> lk(owner.mu_);
+            L2AnchorEntry e{};
+            e.anchor_hash = t.key_hash;
+            e.page_hash = t.parent_or_page_hash;
+            e.seq_len = t.token_offset_or_seq_len;
+            e.payload_bytes = payload_bytes;
+            e.file_bytes = total_file_bytes;
+            e.last_access_tick = t.tick;
+            e.crc32c = c;
+            e.pinned = t.pinned;
+            auto [it, inserted] = anchors.emplace(e.anchor_hash, e);
+            if (inserted) {
+                physical_bytes += total_file_bytes;
+                ++anchors_written;
+                index_dirty = true;
+                ++writes_since_index_save;
+            }
+            enforce_l2_budget_locked(files_to_unlink);
+        }
+        for (const auto& p : files_to_unlink) {
+            ::unlink(p.c_str());
+        }
+    }
+
+    void process_image_write(const WriteTask& t) {
+        if (!t.blob) return;
+        {
+            std::lock_guard<std::mutex> lk(owner.mu_);
+            if (images.find(t.key_hash) != images.end()) return;
+        }
+
+        const size_t payload_bytes = t.blob->size();
+        const size_t padded_payload = align_up(payload_bytes, kDiskBlockAlign);
+        const size_t total_file_bytes = kDiskBlockAlign + padded_payload;
+        const uint32_t c = crc32c(t.blob->data(), payload_bytes);
+
+        ImgFileHeader hdr{};
+        std::memcpy(hdr.magic, kImgFileMagic, 8);
+        std::memcpy(hdr.image_hash, t.key_hash.bytes.data(), 32);
+        hdr.payload_bytes = payload_bytes;
+        hdr.created_tick = t.tick;
+        hdr.payload_crc32c = c;
+        hdr.header_version = kL2FormatVersion;
+
+        const auto target = image_path(t.key_hash);
+        const auto tmp = images_dir / (".tmp_" + t.key_hash.to_hex() + ".emb");
+
+        const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd < 0) return;
+        configure_fd_nocache(fd, owner.config_.use_f_nocache);
+
+        AlignedBuffer buf(total_file_bytes);
+        std::memset(buf.data(), 0, kDiskBlockAlign);
+        std::memcpy(buf.data(), &hdr, sizeof(hdr));
+        if (payload_bytes > 0) {
+            std::memcpy(buf.data() + kDiskBlockAlign, t.blob->data(), payload_bytes);
+        }
+        if (padded_payload > payload_bytes) {
+            std::memset(buf.data() + kDiskBlockAlign + payload_bytes, 0,
+                        padded_payload - payload_bytes);
+        }
+        const bool ok = pwrite_full(fd, buf.data(), total_file_bytes, 0);
+        ::close(fd);
+
+        if (!ok || ::rename(tmp.c_str(), target.c_str()) != 0) {
+            ::unlink(tmp.c_str());
+            return;
+        }
+
+        std::vector<std::filesystem::path> files_to_unlink;
+        {
+            std::lock_guard<std::mutex> lk(owner.mu_);
+            L2ImageEntry e{};
+            e.image_hash = t.key_hash;
+            e.payload_bytes = payload_bytes;
+            e.file_bytes = total_file_bytes;
+            e.last_access_tick = t.tick;
+            e.crc32c = c;
+            auto [it, inserted] = images.emplace(e.image_hash, e);
+            if (inserted) {
+                physical_bytes += total_file_bytes;
+                index_dirty = true;
+                ++writes_since_index_save;
+            }
+            enforce_l2_budget_locked(files_to_unlink);
+        }
+        for (const auto& p : files_to_unlink) {
+            ::unlink(p.c_str());
+        }
+    }
+
+    // Evict oldest L2 entries/segments to keep physical_bytes <= max_l2_bytes.
+    void enforce_l2_budget_locked(std::vector<std::filesystem::path>& files_to_unlink) {
+        while (physical_bytes > owner.config_.max_l2_bytes) {
+            // Find oldest unpinned anchor, oldest image, and oldest sealed segment.
+            uint64_t oldest_anc_tick = UINT64_MAX;
+            Hash256 oldest_anc_key{};
+            bool has_anc = false;
+            for (const auto& [h, a] : anchors) {
+                if (!a.pinned && a.last_access_tick < oldest_anc_tick) {
+                    oldest_anc_tick = a.last_access_tick;
+                    oldest_anc_key = h;
+                    has_anc = true;
+                }
+            }
+
+            uint64_t oldest_img_tick = UINT64_MAX;
+            Hash256 oldest_img_key{};
+            bool has_img = false;
+            for (const auto& [h, im] : images) {
+                if (im.last_access_tick < oldest_img_tick) {
+                    oldest_img_tick = im.last_access_tick;
+                    oldest_img_key = h;
+                    has_img = true;
+                }
+            }
+
+            uint64_t oldest_seg_tick = UINT64_MAX;
+            uint32_t oldest_seg_id = UINT32_MAX;
+            bool has_seg = false;
+            for (const auto& [sid, seg] : segments) {
+                if (sid == active_seg_id) continue; // Never retire currently open write segment
+                if (seg.max_access_tick < oldest_seg_tick) {
+                    oldest_seg_tick = seg.max_access_tick;
+                    oldest_seg_id = sid;
+                    has_seg = true;
+                }
+            }
+
+            if (!has_anc && !has_img && !has_seg) break;
+
+            if (has_anc && (!has_seg || oldest_anc_tick <= oldest_seg_tick) &&
+                (!has_img || oldest_anc_tick <= oldest_img_tick)) {
+                auto it = anchors.find(oldest_anc_key);
+                if (it != anchors.end()) {
+                    physical_bytes =
+                        (physical_bytes >= it->second.file_bytes)
+                            ? (physical_bytes - it->second.file_bytes)
+                            : 0;
+                    files_to_unlink.push_back(anchor_path(oldest_anc_key));
+                    anchors.erase(it);
+                    ++evictions;
+                    index_dirty = true;
+                }
+            } else if (has_img && (!has_seg || oldest_img_tick <= oldest_seg_tick)) {
+                auto it = images.find(oldest_img_key);
+                if (it != images.end()) {
+                    physical_bytes =
+                        (physical_bytes >= it->second.file_bytes)
+                            ? (physical_bytes - it->second.file_bytes)
+                            : 0;
+                    files_to_unlink.push_back(image_path(oldest_img_key));
+                    images.erase(it);
+                    ++evictions;
+                    index_dirty = true;
+                }
+            } else if (has_seg) {
+                // Retire the oldest sealed segment and remove all its KV entries from L2 index.
+                auto sit = segments.find(oldest_seg_id);
+                if (sit != segments.end()) {
+                    for (auto it = pages.begin(); it != pages.end();) {
+                        if (it->second.segment_id == oldest_seg_id) {
+                            it = pages.erase(it);
+                            ++evictions;
+                        } else {
+                            ++it;
+                        }
+                    }
+                    physical_bytes =
+                        (physical_bytes >= sit->second.file_bytes)
+                            ? (physical_bytes - sit->second.file_bytes)
+                            : 0;
+                    drop_segment_read_fd(oldest_seg_id);
+                    files_to_unlink.push_back(segment_path(oldest_seg_id));
+                    segments.erase(sit);
+                    index_dirty = true;
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    void writer_loop() {
+        std::vector<WriteTask> kv_batch;
+        kv_batch.reserve(kMaxWriteBatchPages);
+
+        while (true) {
+            kv_batch.clear();
+            std::optional<WriteTask> single_task;
+            uint64_t pending_flush_req = 0;
+
+            {
+                std::unique_lock<std::mutex> qlk(queue_mu);
+                writer_cv.wait(qlk, [&] {
+                    return stop_writer || !queue.empty() || flush_done_id < flush_req_id;
+                });
+
+                if (!queue.empty()) {
+                    writer_busy = true;
+                    if (queue.front().kind == WriteKind::KvPage) {
+                        while (!queue.empty() &&
+                               queue.front().kind == WriteKind::KvPage &&
+                               kv_batch.size() < kMaxWriteBatchPages) {
+                            kv_batch.push_back(std::move(queue.front()));
+                            queue.pop_front();
+                        }
+                    } else {
+                        single_task = std::move(queue.front());
+                        queue.pop_front();
+                    }
+                } else {
+                    if (flush_done_id < flush_req_id) {
+                        pending_flush_req = flush_req_id;
+                        writer_busy = true;
+                    } else if (stop_writer) {
+                        break;
+                    }
+                }
+            }
+
+            if (!kv_batch.empty()) {
+                process_kv_batch(kv_batch);
+            } else if (single_task.has_value()) {
+                if (single_task->kind == WriteKind::GdnAnchor) {
+                    process_anchor_write(*single_task);
+                } else if (single_task->kind == WriteKind::ImageEmbedding) {
+                    process_image_write(*single_task);
+                }
+            }
+
+            bool need_index_save = false;
+            {
+                std::lock_guard<std::mutex> qlk(queue_mu);
+                const bool dirty = index_dirty.load(std::memory_order_relaxed);
+                if (pending_flush_req > 0) {
+                    need_index_save = dirty;
+                } else if (queue.empty() && dirty && writes_since_index_save >= 64) {
+                    need_index_save = true;
+                }
+            }
+
+            if (need_index_save) {
+                persist_index_snapshot();
+            }
+
+            {
+                std::unique_lock<std::mutex> qlk(queue_mu);
+                writer_busy = false;
+                if (pending_flush_req > 0 && flush_done_id < pending_flush_req) {
+                    flush_done_id = pending_flush_req;
+                    flush_cv.notify_all();
+                }
+                if (stop_writer && queue.empty()) {
+                    if (index_dirty.load(std::memory_order_relaxed)) {
+                        qlk.unlock();
+                        persist_index_snapshot();
+                        qlk.lock();
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Parallel Coalesced F_NOCACHE Cold Restore (KV pages + GDN anchor)
+    // -------------------------------------------------------------------------
+
+    bool restore_kv_pages(const std::vector<RestoreKvTask>& tasks,
+                          std::vector<uint8_t>& failed_flags) {
+        if (tasks.empty() || owner.storage_ == nullptr) return true;
+
+        // Sort task indices by (segment_id, file_offset) to coalesce contiguous runs.
+        std::vector<size_t> order(tasks.size());
+        for (size_t i = 0; i < tasks.size(); ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            const auto& ea = tasks[a].entry;
+            const auto& eb = tasks[b].entry;
+            if (ea.segment_id != eb.segment_id) return ea.segment_id < eb.segment_id;
+            return ea.file_offset < eb.file_offset;
+        });
+
+        struct CoalescedRun {
+            uint32_t segment_id = 0;
+            uint64_t start_offset = 0;
+            size_t total_bytes = 0;
+            size_t order_begin = 0;
+            size_t order_end = 0;
+            std::shared_ptr<SharedFd> fd;
+        };
+
+        const size_t max_run = std::max<size_t>(kMaxReadRunBytes, kv_slot_bytes);
+        std::vector<CoalescedRun> runs;
+        runs.reserve(tasks.size() / 8 + 1);
+
+        size_t i = 0;
+        while (i < order.size()) {
+            const auto& first = tasks[order[i]].entry;
+            CoalescedRun run{};
+            run.segment_id = first.segment_id;
+            run.start_offset = first.file_offset;
+            run.total_bytes = first.slot_bytes;
+            run.order_begin = i;
+            size_t j = i + 1;
+            while (j < order.size()) {
+                const auto& next = tasks[order[j]].entry;
+                if (next.segment_id != run.segment_id) break;
+                if (next.file_offset != run.start_offset + run.total_bytes) break;
+                if (run.total_bytes + next.slot_bytes > max_run) break;
+                run.total_bytes += next.slot_bytes;
+                ++j;
+            }
+            run.order_end = j;
+            run.fd = get_segment_read_fd(run.segment_id);
+            runs.push_back(std::move(run));
+            i = j;
+        }
+
+        std::atomic<bool> any_error{false};
+        const size_t expected_payload = owner.config_.kv_page_bytes;
+        const bool verify_crc = owner.config_.verify_l2_checksums;
+
+        io_pool.run(runs.size(), [&](uint32_t /*tid*/, size_t run_idx, AlignedBuffer& buf) {
+            const auto& run = runs[run_idx];
+            if (!run.fd || run.fd->fd < 0) {
+                any_error.store(true, std::memory_order_relaxed);
+                for (size_t k = run.order_begin; k < run.order_end; ++k) {
+                    failed_flags[order[k]] = 1;
+                }
+                return;
+            }
+
+            buf.ensure(run.total_bytes);
+            if (!pread_full(run.fd->fd, buf.data(), run.total_bytes, run.start_offset)) {
+                any_error.store(true, std::memory_order_relaxed);
+                for (size_t k = run.order_begin; k < run.order_end; ++k) {
+                    failed_flags[order[k]] = 1;
+                }
+                return;
+            }
+
+            for (size_t k = run.order_begin; k < run.order_end; ++k) {
+                const size_t task_idx = order[k];
+                const auto& task = tasks[task_idx];
+                const uint8_t* slot = buf.data() + (task.entry.file_offset - run.start_offset);
+
+                KvPackFooter ftr{};
+                std::memcpy(&ftr, slot + expected_payload, sizeof(ftr));
+                bool valid = (std::memcmp(ftr.magic, kKvPackMagic, 8) == 0 &&
+                              ftr.payload_bytes == expected_payload &&
+                              std::memcmp(ftr.page_hash, task.entry.page_hash.bytes.data(), 32) == 0);
+                if (valid && verify_crc) {
+                    const uint32_t c = crc32c(slot, expected_payload);
+                    if (c != ftr.payload_crc32c) valid = false;
+                }
+                if (!valid) {
+                    failed_flags[task_idx] = 1;
+                    any_error.store(true, std::memory_order_relaxed);
+                    continue;
+                }
+
+                if (uint8_t* direct = owner.storage_->direct_page_ptr(task.page_id)) {
+                    std::memcpy(direct, slot, expected_payload);
+                } else {
+                    owner.storage_->write_page_bytes(task.page_id, slot, expected_payload);
+                }
+            }
+        });
+
+        return !any_error.load(std::memory_order_relaxed);
+    }
+
+    std::shared_ptr<const std::vector<uint8_t>> restore_anchor_blob(const L2AnchorEntry& entry) {
+        const auto p = anchor_path(entry.anchor_hash);
+        const int fd = ::open(p.c_str(), O_RDONLY);
+        if (fd < 0) return nullptr;
+        configure_fd_nocache(fd, owner.config_.use_f_nocache);
+        auto shared_fd = std::make_shared<SharedFd>(fd);
+
+        AlignedBuffer hdr_buf(kDiskBlockAlign);
+        if (!pread_full(shared_fd->fd, hdr_buf.data(), kDiskBlockAlign, 0)) {
+            return nullptr;
+        }
+        GdnFileHeader hdr{};
+        std::memcpy(&hdr, hdr_buf.data(), sizeof(hdr));
+        if (std::memcmp(hdr.magic, kGdnFileMagic, 8) != 0 ||
+            hdr.header_version != kL2FormatVersion ||
+            hdr.payload_bytes != entry.payload_bytes ||
+            std::memcmp(hdr.anchor_hash, entry.anchor_hash.bytes.data(), 32) != 0) {
+            return nullptr;
+        }
+
+        auto out = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(hdr.payload_bytes));
+        if (hdr.payload_bytes == 0) {
+            return out;
+        }
+
+        const size_t padded_payload = align_up(static_cast<size_t>(hdr.payload_bytes), kDiskBlockAlign);
+        const size_t chunk_size = kMaxReadRunBytes;
+        const size_t num_chunks = (padded_payload + chunk_size - 1) / chunk_size;
+
+        std::atomic<bool> io_ok{true};
+        io_pool.run(num_chunks, [&](uint32_t /*tid*/, size_t chunk_idx, AlignedBuffer& buf) {
+            const size_t off = chunk_idx * chunk_size;
+            const size_t read_len = std::min(chunk_size, padded_payload - off);
+            buf.ensure(read_len);
+            if (!pread_full(shared_fd->fd, buf.data(), read_len, kDiskBlockAlign + off)) {
+                io_ok.store(false, std::memory_order_relaxed);
+                return;
+            }
+            if (off < hdr.payload_bytes) {
+                const size_t copy_len =
+                    std::min<size_t>(read_len, static_cast<size_t>(hdr.payload_bytes) - off);
+                std::memcpy(out->data() + off, buf.data(), copy_len);
+            }
+        });
+
+        if (!io_ok.load(std::memory_order_relaxed)) return nullptr;
+
+        if (owner.config_.verify_l2_checksums) {
+            const uint32_t c = crc32c(out->data(), out->size());
+            if (c != hdr.payload_crc32c) return nullptr;
+        }
+        return out;
+    }
+
+    std::shared_ptr<const std::vector<uint8_t>> restore_image_blob(const L2ImageEntry& entry) {
+        const auto p = image_path(entry.image_hash);
+        const int fd = ::open(p.c_str(), O_RDONLY);
+        if (fd < 0) return nullptr;
+        configure_fd_nocache(fd, owner.config_.use_f_nocache);
+        auto shared_fd = std::make_shared<SharedFd>(fd);
+
+        const size_t total = kDiskBlockAlign + align_up(static_cast<size_t>(entry.payload_bytes), kDiskBlockAlign);
+        AlignedBuffer buf(total);
+        if (!pread_full(shared_fd->fd, buf.data(), total, 0)) return nullptr;
+
+        ImgFileHeader hdr{};
+        std::memcpy(&hdr, buf.data(), sizeof(hdr));
+        if (std::memcmp(hdr.magic, kImgFileMagic, 8) != 0 ||
+            hdr.payload_bytes != entry.payload_bytes ||
+            std::memcmp(hdr.image_hash, entry.image_hash.bytes.data(), 32) != 0) {
+            return nullptr;
+        }
+        if (owner.config_.verify_l2_checksums) {
+            const uint32_t c = crc32c(buf.data() + kDiskBlockAlign, static_cast<size_t>(hdr.payload_bytes));
+            if (c != hdr.payload_crc32c) return nullptr;
+        }
+        auto out = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(hdr.payload_bytes));
+        if (hdr.payload_bytes > 0) {
+            std::memcpy(out->data(), buf.data() + kDiskBlockAlign, static_cast<size_t>(hdr.payload_bytes));
+        }
+        return out;
+    }
+};
+
+// -----------------------------------------------------------------------------
+// PrefixCache Implementation
+// -----------------------------------------------------------------------------
+
+PrefixCache::PrefixCache(PrefixCacheConfig config, KvPageStorageAdapter* storage)
+    : config_(std::move(config)), storage_(storage) {
+    if (config_.max_l1_pages == 0) {
+        throw std::invalid_argument("PrefixCacheConfig::max_l1_pages must be > 0");
+    }
+    if (config_.kv_page_bytes == 0) {
+        throw std::invalid_argument("PrefixCacheConfig::kv_page_bytes must be > 0");
+    }
+    if (config_.anchor_interval > 0 && (config_.anchor_interval % kKvPageTokens) != 0) {
+        throw std::invalid_argument("PrefixCacheConfig::anchor_interval must be a multiple of 64");
+    }
+
+    free_page_ids_.reserve(config_.max_l1_pages);
+    for (uint32_t i = config_.max_l1_pages; i > 0; --i) {
+        free_page_ids_.push_back(i - 1);
+    }
+    l1_id_to_hash_.resize(config_.max_l1_pages);
+    l1_pages_.reserve(config_.max_l1_pages);
+
+    if (config_.enable_l2) {
+        l2_ = std::make_unique<L2Store>(*this, config_);
+    }
+}
+
+PrefixCache::~PrefixCache() {
+    // Destroy L2Store first (flushes pending writes & joins background thread cleanly).
+    l2_.reset();
+}
+
+void PrefixCache::insert_evictable_leaf_locked(const L1PageNode& node) {
+    if (is_evictable_leaf(node)) {
+        evictable_leaves_.emplace(node.last_access_tick, node.page_hash);
+    }
+}
+
+void PrefixCache::erase_evictable_leaf_locked(const L1PageNode& node) {
+    if (is_evictable_leaf(node)) {
+        evictable_leaves_.erase({node.last_access_tick, node.page_hash});
+    }
+}
+
+bool PrefixCache::evict_one_l1_page_locked() {
+    if (evictable_leaves_.empty()) return false;
+
+    const auto [tick_val, victim_hash] = *evictable_leaves_.begin();
+    (void)tick_val;
+    evictable_leaves_.erase(evictable_leaves_.begin());
+
+    auto it = l1_pages_.find(victim_hash);
+    if (it == l1_pages_.end()) return false;
+
+    const uint32_t freed_id = it->second.page_id;
+    const Hash256 parent_hash = it->second.parent_hash;
+
+    l1_pages_.erase(it);
+    if (freed_id < l1_id_to_hash_.size()) {
+        l1_id_to_hash_[freed_id].reset();
+    }
+    free_page_ids_.push_back(freed_id);
+    ++l1_evictions_;
+
+    // Decrement parent's child_count; if parent becomes an unpinned zero-ref leaf, mark evictable.
+    if (!parent_hash.is_zero()) {
+        auto pit = l1_pages_.find(parent_hash);
+        if (pit != l1_pages_.end() && pit->second.child_count > 0) {
+            --pit->second.child_count;
+            insert_evictable_leaf_locked(pit->second);
+        }
+    }
+    return true;
+}
+
+void PrefixCache::evict_l1_anchors_if_needed_locked() {
+    while (l1_anchors_.size() > config_.gdn_snapshot_budget && !evictable_anchors_.empty()) {
+        const auto [t, victim_hash] = *evictable_anchors_.begin();
+        (void)t;
+        evictable_anchors_.erase(evictable_anchors_.begin());
+        l1_anchors_.erase(victim_hash);
+        ++l1_anchor_evictions_;
+    }
+}
+
+std::optional<uint32_t> PrefixCache::acquire_page_id_locked(std::unique_lock<std::mutex>& lk) {
+    while (true) {
+        if (!free_page_ids_.empty()) {
+            const uint32_t id = free_page_ids_.back();
+            free_page_ids_.pop_back();
+            return id;
+        }
+        if (evict_one_l1_page_locked()) {
+            const uint32_t id = free_page_ids_.back();
+            free_page_ids_.pop_back();
+            return id;
+        }
+        // If background L2 write-through is temporarily holding refs on unpinned pages, wait briefly.
+        if (inflight_l2_page_writes_ > 0) {
+            l1_page_released_cv_.wait(lk, [&] {
+                return !free_page_ids_.empty() ||
+                       !evictable_leaves_.empty() ||
+                       inflight_l2_page_writes_ == 0;
+            });
+            continue;
+        }
+        return std::nullopt;
+    }
+}
+
+void PrefixCache::release_page_hash_locked(const Hash256& page_hash) {
+    auto it = l1_pages_.find(page_hash);
+    if (it == l1_pages_.end()) return;
+    if (it->second.ref_count > 0) {
+        --it->second.ref_count;
+        insert_evictable_leaf_locked(it->second);
+    }
+}
+
+std::optional<uint32_t> PrefixCache::allocate_page() {
+    std::unique_lock<std::mutex> lk(mu_);
+    return acquire_page_id_locked(lk);
+}
+
+std::vector<uint32_t> PrefixCache::allocate_pages(uint32_t count) {
+    std::vector<uint32_t> ids;
+    if (count == 0) return ids;
+    ids.reserve(count);
+
+    std::unique_lock<std::mutex> lk(mu_);
+    for (uint32_t i = 0; i < count; ++i) {
+        auto id = acquire_page_id_locked(lk);
+        if (!id.has_value()) {
+            // Roll back partial allocation so no page_ids leak.
+            for (uint32_t acquired : ids) {
+                free_page_ids_.push_back(acquired);
+            }
+            return {};
+        }
+        ids.push_back(*id);
+    }
+    return ids;
+}
+
+void PrefixCache::free_uncommitted_page(uint32_t page_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (page_id >= config_.max_l1_pages) return;
+    if (l1_id_to_hash_[page_id].has_value()) return; // Already committed; use release_page instead
+    free_page_ids_.push_back(page_id);
+    l1_page_released_cv_.notify_one();
+}
+
+void PrefixCache::free_uncommitted_pages(std::span<const uint32_t> page_ids) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (uint32_t page_id : page_ids) {
+        if (page_id < config_.max_l1_pages && !l1_id_to_hash_[page_id].has_value()) {
+            free_page_ids_.push_back(page_id);
+        }
+    }
+    l1_page_released_cv_.notify_all();
+}
+
+void PrefixCache::release_page(uint32_t page_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (page_id >= l1_id_to_hash_.size() || !l1_id_to_hash_[page_id].has_value()) return;
+    release_page_hash_locked(*l1_id_to_hash_[page_id]);
+    l1_page_released_cv_.notify_one();
+}
+
+void PrefixCache::release_pages(std::span<const uint32_t> page_ids) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (uint32_t page_id : page_ids) {
+        if (page_id < l1_id_to_hash_.size() && l1_id_to_hash_[page_id].has_value()) {
+            release_page_hash_locked(*l1_id_to_hash_[page_id]);
+        }
+    }
+    l1_page_released_cv_.notify_all();
+}
+
+CommitPagesResult PrefixCache::commit_pages(const Hash256& parent_hash,
+                                            uint32_t start_token_offset,
+                                            std::span<const int32_t> tokens,
+                                            std::span<const uint32_t> page_ids,
+                                            std::span<const VisionSpan> vision_spans,
+                                            bool keep_ref,
+                                            bool pin) {
+    const auto t0 = std::chrono::steady_clock::now();
+
+    if ((start_token_offset % kKvPageTokens) != 0) {
+        throw std::invalid_argument("commit_pages: start_token_offset must be a multiple of 64");
+    }
+    const size_t n_pages = page_ids.size();
+    if (n_pages == 0) return {};
+    if (tokens.size() < n_pages * kKvPageTokens) {
+        throw std::invalid_argument("commit_pages: tokens.size() < page_ids.size() * 64");
+    }
+
+    // Compute all chained BLAKE3 page hashes lock-free before acquiring mutex.
+    CommitPagesResult res;
+    res.page_ids.resize(n_pages);
+    res.page_hashes.resize(n_pages);
+
+    Hash256 prev = parent_hash;
+    for (size_t i = 0; i < n_pages; ++i) {
+        const uint32_t tok_off = start_token_offset + static_cast<uint32_t>(i) * kKvPageTokens;
+        const auto slice = tokens.subspan(i * kKvPageTokens, kKvPageTokens);
+        const Hash256 h = compute_page_hash(prev, slice, tok_off, vision_spans);
+        res.page_hashes[i] = h;
+        prev = h;
+    }
+    res.last_page_hash = prev;
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        Hash256 cur_parent = parent_hash;
+        for (size_t i = 0; i < n_pages; ++i) {
+            const uint32_t pid = page_ids[i];
+            if (pid >= config_.max_l1_pages) {
+                throw std::out_of_range("commit_pages: page_id out of range");
+            }
+            const uint32_t tok_off = start_token_offset + static_cast<uint32_t>(i) * kKvPageTokens;
+            const Hash256& ph = res.page_hashes[i];
+            const uint64_t now_tick = next_tick_locked();
+
+            auto existing = l1_pages_.find(ph);
+            if (existing != l1_pages_.end()) {
+                // Concurrent deduplication: merge onto canonical L1 page and recycle duplicate pid.
+                L1PageNode& node = existing->second;
+                erase_evictable_leaf_locked(node);
+                if (keep_ref) ++node.ref_count;
+                if (pin) node.pinned = true;
+                node.last_access_tick = now_tick;
+                insert_evictable_leaf_locked(node);
+
+                if (pid != node.page_id && !l1_id_to_hash_[pid].has_value()) {
+                    free_page_ids_.push_back(pid);
+                }
+                res.page_ids[i] = node.page_id;
+                ++res.deduplicated_count;
+            } else {
+                L1PageNode node{};
+                node.page_id = pid;
+                node.page_hash = ph;
+                node.parent_hash = cur_parent;
+                node.token_offset = tok_off;
+                node.ref_count = keep_ref ? 1 : 0;
+                node.pinned = pin;
+                node.last_access_tick = now_tick;
+                node.child_count = 0;
+
+                // Link to parent in L1 Radix tree (parent ceases to be a leaf).
+                if (!cur_parent.is_zero()) {
+                    auto pit = l1_pages_.find(cur_parent);
+                    if (pit != l1_pages_.end()) {
+                        erase_evictable_leaf_locked(pit->second);
+                        ++pit->second.child_count;
+                    }
+                }
+
+                // Async zero-copy L2 write-through: temporarily hold +1 ref_count until written.
+                bool enqueued = false;
+                if (l2_ && storage_ != nullptr && l2_->pages.find(ph) == l2_->pages.end()) {
+                    L2Store::WriteTask task{};
+                    task.kind = L2Store::WriteKind::KvPage;
+                    task.page_id = pid;
+                    task.key_hash = ph;
+                    task.parent_or_page_hash = cur_parent;
+                    task.token_offset_or_seq_len = tok_off;
+                    task.pinned = pin;
+                    task.tick = now_tick;
+                    enqueued = l2_->enqueue_task_under_owner_lock(std::move(task));
+                    if (enqueued) {
+                        ++node.ref_count;
+                        ++inflight_l2_page_writes_;
+                        ++res.enqueued_l2_count;
+                    }
+                }
+
+                auto [it, inserted] = l1_pages_.emplace(ph, node);
+                (void)inserted;
+                l1_id_to_hash_[pid] = ph;
+                insert_evictable_leaf_locked(it->second);
+                res.page_ids[i] = pid;
+            }
+
+            cur_parent = ph;
+        }
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    res.commit_ms = elapsed_ms(t0, t1);
+    return res;
+}
+
+Hash256 PrefixCache::commit_page(const Hash256& parent_hash,
+                                 uint32_t token_offset,
+                                 std::span<const int32_t> page_tokens,
+                                 uint32_t page_id,
+                                 std::span<const VisionSpan> vision_spans,
+                                 bool keep_ref,
+                                 bool pin) {
+    const uint32_t ids[1] = {page_id};
+    auto res = commit_pages(parent_hash, token_offset, page_tokens, ids, vision_spans, keep_ref, pin);
+    return res.last_page_hash;
+}
+
+// -----------------------------------------------------------------------------
+// GDN Recurrent State Anchors
+// -----------------------------------------------------------------------------
+
+bool PrefixCache::should_anchor(uint32_t seq_len, bool is_turn_or_tool_boundary) const noexcept {
+    if (seq_len == 0 || (seq_len % kKvPageTokens) != 0) return false;
+    if (is_turn_or_tool_boundary) return true;
+    return config_.anchor_interval > 0 && (seq_len % config_.anchor_interval) == 0;
+}
+
+Hash256 PrefixCache::save_anchor(const Hash256& page_hash,
+                                 uint32_t seq_len,
+                                 std::shared_ptr<const std::vector<uint8_t>> state_blob,
+                                 bool pin) {
+    if (seq_len == 0 || (seq_len % kKvPageTokens) != 0) {
+        throw std::invalid_argument("save_anchor: seq_len must be > 0 and a multiple of 64");
+    }
+    if (!state_blob) {
+        throw std::invalid_argument("save_anchor: state_blob must not be null");
+    }
+
+    const Hash256 ahash = compute_gdn_anchor_key(page_hash, seq_len);
+
+    std::lock_guard<std::mutex> lk(mu_);
+    const uint64_t now_tick = next_tick_locked();
+
+    auto it = l1_anchors_.find(ahash);
+    if (it != l1_anchors_.end()) {
+        if (!it->second.pinned && it->second.ref_count == 0) {
+            evictable_anchors_.erase({it->second.last_access_tick, ahash});
+        }
+        it->second.state_blob = state_blob;
+        it->second.pinned = it->second.pinned || pin;
+        it->second.last_access_tick = now_tick;
+        if (!it->second.pinned && it->second.ref_count == 0) {
+            evictable_anchors_.emplace(now_tick, ahash);
+        }
+    } else if (config_.gdn_snapshot_budget > 0 || pin) {
+        GdnAnchor anc{};
+        anc.anchor_hash = ahash;
+        anc.page_hash = page_hash;
+        anc.seq_len = seq_len;
+        anc.state_blob = state_blob;
+        anc.ref_count = 0;
+        anc.pinned = pin;
+        anc.last_access_tick = now_tick;
+        l1_anchors_.emplace(ahash, anc);
+        if (!pin) {
+            evictable_anchors_.emplace(now_tick, ahash);
+        }
+        evict_l1_anchors_if_needed_locked();
+    }
+
+    if (l2_ && l2_->anchors.find(ahash) == l2_->anchors.end()) {
+        L2Store::WriteTask task{};
+        task.kind = L2Store::WriteKind::GdnAnchor;
+        task.key_hash = ahash;
+        task.parent_or_page_hash = page_hash;
+        task.token_offset_or_seq_len = seq_len;
+        task.pinned = pin;
+        task.tick = now_tick;
+        task.blob = std::move(state_blob);
+        (void)l2_->enqueue_task_under_owner_lock(std::move(task));
+    }
+
+    return ahash;
+}
+
+Hash256 PrefixCache::save_anchor(const Hash256& page_hash,
+                                 uint32_t seq_len,
+                                 std::vector<uint8_t>&& state_blob,
+                                 bool pin) {
+    auto shared = std::make_shared<const std::vector<uint8_t>>(std::move(state_blob));
+    return save_anchor(page_hash, seq_len, std::move(shared), pin);
+}
+
+Hash256 PrefixCache::save_anchor(const Hash256& page_hash,
+                                 uint32_t seq_len,
+                                 std::span<const uint8_t> state_blob,
+                                 bool pin) {
+    auto vec = std::make_shared<std::vector<uint8_t>>(state_blob.begin(), state_blob.end());
+    return save_anchor(page_hash, seq_len,
+                       std::shared_ptr<const std::vector<uint8_t>>(std::move(vec)), pin);
+}
+
+std::shared_ptr<const std::vector<uint8_t>> PrefixCache::get_anchor(const Hash256& anchor_hash) {
+    L2AnchorEntry l2_entry{};
+    bool found_l2 = false;
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = l1_anchors_.find(anchor_hash);
+        if (it != l1_anchors_.end()) {
+            const uint64_t now_tick = next_tick_locked();
+            if (!it->second.pinned && it->second.ref_count == 0) {
+                evictable_anchors_.erase({it->second.last_access_tick, anchor_hash});
+                it->second.last_access_tick = now_tick;
+                evictable_anchors_.emplace(now_tick, anchor_hash);
+            } else {
+                it->second.last_access_tick = now_tick;
+            }
+            return it->second.state_blob;
+        }
+        if (l2_) {
+            auto l2_it = l2_->anchors.find(anchor_hash);
+            if (l2_it != l2_->anchors.end()) {
+                l2_entry = l2_it->second;
+                found_l2 = true;
+            }
+        }
+    }
+
+    if (!found_l2 || !l2_) return nullptr;
+
+    auto blob = l2_->restore_anchor_blob(l2_entry);
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!blob) {
+        ++l2_->corruption_events;
+        l2_->anchors.erase(anchor_hash);
+        return nullptr;
+    }
+
+    const uint64_t now_tick = next_tick_locked();
+    ++l2_->anchors_restored;
+    auto l2_it = l2_->anchors.find(anchor_hash);
+    if (l2_it != l2_->anchors.end()) {
+        l2_it->second.last_access_tick = now_tick;
+    }
+
+    if (config_.gdn_snapshot_budget > 0 && l1_anchors_.find(anchor_hash) == l1_anchors_.end()) {
+        GdnAnchor anc{};
+        anc.anchor_hash = l2_entry.anchor_hash;
+        anc.page_hash = l2_entry.page_hash;
+        anc.seq_len = l2_entry.seq_len;
+        anc.state_blob = blob;
+        anc.pinned = l2_entry.pinned;
+        anc.last_access_tick = now_tick;
+        l1_anchors_.emplace(anchor_hash, anc);
+        if (!anc.pinned) {
+            evictable_anchors_.emplace(now_tick, anchor_hash);
+        }
+        evict_l1_anchors_if_needed_locked();
+    }
+
+    return blob;
+}
+
+bool PrefixCache::has_anchor(const Hash256& anchor_hash) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (l1_anchors_.find(anchor_hash) != l1_anchors_.end()) return true;
+    if (l2_ && l2_->anchors.find(anchor_hash) != l2_->anchors.end()) return true;
+    return false;
+}
+
+bool PrefixCache::pin_anchor(const Hash256& anchor_hash) {
+    std::lock_guard<std::mutex> lk(mu_);
+    bool found = false;
+    auto it = l1_anchors_.find(anchor_hash);
+    if (it != l1_anchors_.end()) {
+        if (!it->second.pinned && it->second.ref_count == 0) {
+            evictable_anchors_.erase({it->second.last_access_tick, anchor_hash});
+        }
+        it->second.pinned = true;
+        found = true;
+    }
+    if (l2_) {
+        auto l2_it = l2_->anchors.find(anchor_hash);
+        if (l2_it != l2_->anchors.end()) {
+            l2_it->second.pinned = true;
+            l2_->index_dirty.store(true, std::memory_order_relaxed);
+            found = true;
+        }
+    }
+    return found;
+}
+
+bool PrefixCache::unpin_anchor(const Hash256& anchor_hash) {
+    std::lock_guard<std::mutex> lk(mu_);
+    bool found = false;
+    auto it = l1_anchors_.find(anchor_hash);
+    if (it != l1_anchors_.end()) {
+        if (it->second.pinned) {
+            it->second.pinned = false;
+            if (it->second.ref_count == 0) {
+                evictable_anchors_.emplace(it->second.last_access_tick, anchor_hash);
+            }
+        }
+        found = true;
+    }
+    if (l2_) {
+        auto l2_it = l2_->anchors.find(anchor_hash);
+        if (l2_it != l2_->anchors.end()) {
+            l2_it->second.pinned = false;
+            l2_->index_dirty.store(true, std::memory_order_relaxed);
+            found = true;
+        }
+    }
+    return found;
+}
+
+// -----------------------------------------------------------------------------
+// Prefix Match with Hybrid GDN Anchor Rollback & Transparent L2 -> L1 Promotion
+// -----------------------------------------------------------------------------
+
+PrefixMatchResult PrefixCache::match_prefix(std::span<const int32_t> tokens,
+                                            std::span<const VisionSpan> vision_spans) {
+    const uint32_t num_full_pages = static_cast<uint32_t>(tokens.size() / kKvPageTokens);
+    if (num_full_pages == 0) return {};
+
+    // Precompute chained page hashes lock-free.
+    std::vector<Hash256> chain_hashes(num_full_pages);
+    Hash256 prev = Hash256::zero();
+    for (uint32_t p = 0; p < num_full_pages; ++p) {
+        const auto slice = tokens.subspan(static_cast<size_t>(p) * kKvPageTokens, kKvPageTokens);
+        prev = compute_page_hash(prev, slice, p * kKvPageTokens, vision_spans);
+        chain_hashes[p] = prev;
+    }
+
+    struct AnchorCandidate {
+        uint32_t page_idx = 0;
+        Hash256 anchor_hash{};
+    };
+
+    // Candidate anchors discovered in L1 or L2 along the longest KV prefix match.
+    uint32_t raw_kv_pages = 0;
+    std::vector<AnchorCandidate> candidates;
+
+    // Loop trying candidates from longest valid GDN anchor downward (rollback on L1 capacity or L2 error).
+    size_t attempt_limit = SIZE_MAX;
+
+    while (true) {
+        std::vector<uint32_t> resolved_page_ids;
+        std::vector<Hash256> tentative_l1_refs;
+        std::vector<Hash256> my_inflight_keys;
+        std::vector<L2Store::RestoreKvTask> l2_kv_tasks;
+        std::shared_ptr<const std::vector<uint8_t>> l1_anchor_blob;
+        std::optional<L2AnchorEntry> l2_anchor_loc;
+        Hash256 target_anchor_hash{};
+        uint32_t target_pages = 0;
+        uint32_t l1_hits = 0;
+        bool anchor_from_l1 = false;
+        bool waited_for_inflight = false;
+
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+
+            // Walk Radix chain to find longest KV match in (L1 union L2).
+            raw_kv_pages = 0;
+            candidates.clear();
+            for (uint32_t p = 0; p < num_full_pages; ++p) {
+                const Hash256& ph = chain_hashes[p];
+                const bool in_l1 = (l1_pages_.find(ph) != l1_pages_.end());
+                const bool in_l2 = (l2_ && storage_ != nullptr &&
+                                    l2_->pages.find(ph) != l2_->pages.end());
+                if (!in_l1 && !in_l2) break;
+                raw_kv_pages = p + 1;
+
+                const uint32_t seq_len = (p + 1) * kKvPageTokens;
+                const Hash256 ah = compute_gdn_anchor_key(ph, seq_len);
+                const bool anc_l1 = (l1_anchors_.find(ah) != l1_anchors_.end());
+                const bool anc_l2 = (l2_ && l2_->anchors.find(ah) != l2_->anchors.end());
+                if (anc_l1 || anc_l2) {
+                    candidates.push_back(AnchorCandidate{p, ah});
+                }
+            }
+
+            if (raw_kv_pages == 0 || candidates.empty()) {
+                PrefixMatchResult empty_res{};
+                empty_res.kv_matched_tokens = raw_kv_pages * kKvPageTokens;
+                return empty_res;
+            }
+
+            // Pick the longest candidate anchor within `attempt_limit`.
+            size_t chosen_idx = candidates.size();
+            for (size_t idx = candidates.size(); idx > 0; --idx) {
+                if (candidates[idx - 1].page_idx < attempt_limit) {
+                    chosen_idx = idx - 1;
+                    break;
+                }
+            }
+            if (chosen_idx == candidates.size()) {
+                PrefixMatchResult empty_res{};
+                empty_res.kv_matched_tokens = raw_kv_pages * kKvPageTokens;
+                return empty_res;
+            }
+
+            const AnchorCandidate cand = candidates[chosen_idx];
+            target_pages = cand.page_idx + 1;
+            target_anchor_hash = cand.anchor_hash;
+
+            // Singleflight coalescing: if another thread is already promoting any page or the
+            // anchor needed by this prefix from L2 -> L1, wait before reserving any resources
+            // so concurrent agents (C=1..8) share one NVMe read and zero duplicate L1 pages!
+            auto any_inflight = [&]() {
+                if (l2_inflight_promotions_.find(target_anchor_hash) != l2_inflight_promotions_.end()) {
+                    return true;
+                }
+                for (uint32_t p = 0; p < target_pages; ++p) {
+                    if (l2_inflight_promotions_.find(chain_hashes[p]) != l2_inflight_promotions_.end()) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            if (!l2_inflight_promotions_.empty() && any_inflight()) {
+                l2_promotion_cv_.wait(lk, [&] { return !any_inflight(); });
+                waited_for_inflight = true;
+            }
+
+            if (!waited_for_inflight) {
+                resolved_page_ids.assign(target_pages, UINT32_MAX);
+
+                // Step A: Atomically increment ref_count on all already-resident L1 pages in [0..target_pages-1]
+                // so L1 eviction while reserving slots for L2 promotions cannot touch them.
+                std::vector<uint32_t> missing_l2_indices;
+                for (uint32_t p = 0; p < target_pages; ++p) {
+                    const Hash256& ph = chain_hashes[p];
+                    auto it = l1_pages_.find(ph);
+                    if (it != l1_pages_.end()) {
+                        L1PageNode& node = it->second;
+                        erase_evictable_leaf_locked(node);
+                        ++node.ref_count;
+                        node.last_access_tick = next_tick_locked();
+                        resolved_page_ids[p] = node.page_id;
+                        tentative_l1_refs.push_back(ph);
+                        ++l1_hits;
+                    } else {
+                        missing_l2_indices.push_back(p);
+                    }
+                }
+
+                // Step B: Reserve L1 page_ids for any pages that must be promoted from L2 -> L1.
+                bool reservation_ok = true;
+                std::vector<uint32_t> reserved_pids;
+                reserved_pids.reserve(missing_l2_indices.size());
+
+                for (uint32_t p : missing_l2_indices) {
+                    if (!l2_) {
+                        reservation_ok = false;
+                        break;
+                    }
+                    auto l2_it = l2_->pages.find(chain_hashes[p]);
+                    if (l2_it == l2_->pages.end()) {
+                        reservation_ok = false;
+                        break;
+                    }
+                    auto pid = acquire_page_id_locked(lk);
+                    if (!pid.has_value()) {
+                        reservation_ok = false;
+                        break;
+                    }
+                    reserved_pids.push_back(*pid);
+                    resolved_page_ids[p] = *pid;
+                    l2_kv_tasks.push_back(L2Store::RestoreKvTask{p, *pid, l2_it->second});
+                }
+
+                // Step C: Resolve GDN anchor in L1 or locate it in L2.
+                if (reservation_ok) {
+                    auto ait = l1_anchors_.find(target_anchor_hash);
+                    if (ait != l1_anchors_.end()) {
+                        const uint64_t now_tick = next_tick_locked();
+                        if (!ait->second.pinned && ait->second.ref_count == 0) {
+                            evictable_anchors_.erase({ait->second.last_access_tick, target_anchor_hash});
+                            ait->second.last_access_tick = now_tick;
+                            evictable_anchors_.emplace(now_tick, target_anchor_hash);
+                        } else {
+                            ait->second.last_access_tick = now_tick;
+                        }
+                        l1_anchor_blob = ait->second.state_blob;
+                        anchor_from_l1 = true;
+                    } else if (l2_) {
+                        auto l2_ait = l2_->anchors.find(target_anchor_hash);
+                        if (l2_ait != l2_->anchors.end()) {
+                            l2_anchor_loc = l2_ait->second;
+                        } else {
+                            reservation_ok = false;
+                        }
+                    } else {
+                        reservation_ok = false;
+                    }
+                }
+
+                if (!reservation_ok) {
+                    // Roll back tentative refs and reserved page_ids, then try shorter anchor candidate.
+                    for (const Hash256& h : tentative_l1_refs) {
+                        release_page_hash_locked(h);
+                    }
+                    for (uint32_t pid : reserved_pids) {
+                        free_page_ids_.push_back(pid);
+                    }
+                    l1_page_released_cv_.notify_all();
+                    attempt_limit = cand.page_idx;
+                    continue;
+                }
+
+                // Fast path: 100% L1 hit (zero disk I/O)!
+                if (l2_kv_tasks.empty() && anchor_from_l1) {
+                    PrefixMatchResult res{};
+                    res.matched_tokens = target_pages * kKvPageTokens;
+                    res.kv_page_ids = std::move(resolved_page_ids);
+                    res.anchor_hash = target_anchor_hash;
+                    res.hit_l1 = true;
+                    res.hit_l2 = false;
+                    res.restore_ms = 0.0;
+                    res.kv_matched_tokens = raw_kv_pages * kKvPageTokens;
+                    res.l1_pages_hit = l1_hits;
+                    res.l2_pages_promoted = 0;
+                    res.matched_page_hash = chain_hashes[target_pages - 1];
+                    res.anchor_state = std::move(l1_anchor_blob);
+                    return res;
+                }
+
+                // Register singleflight promotion keys before dropping mu_.
+                my_inflight_keys.reserve(l2_kv_tasks.size() + (anchor_from_l1 ? 0 : 1));
+                for (const auto& t : l2_kv_tasks) {
+                    l2_inflight_promotions_.insert(t.entry.page_hash);
+                    my_inflight_keys.push_back(t.entry.page_hash);
+                }
+                if (!anchor_from_l1) {
+                    l2_inflight_promotions_.insert(target_anchor_hash);
+                    my_inflight_keys.push_back(target_anchor_hash);
+                }
+            }
+        } // Unlock mu_ before performing parallel F_NOCACHE NVMe reads!
+
+        if (waited_for_inflight) {
+            continue;
+        }
+
+        const auto t_restore0 = std::chrono::steady_clock::now();
+
+        std::vector<uint8_t> failed_kv(l2_kv_tasks.size(), 0);
+        bool kv_ok = false;
+        std::shared_ptr<const std::vector<uint8_t>> restored_anchor = l1_anchor_blob;
+        bool anc_ok = anchor_from_l1;
+        try {
+            kv_ok = l2_->restore_kv_pages(l2_kv_tasks, failed_kv);
+            if (!anc_ok && l2_anchor_loc.has_value()) {
+                restored_anchor = l2_->restore_anchor_blob(*l2_anchor_loc);
+                anc_ok = (restored_anchor != nullptr);
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& t : l2_kv_tasks) free_page_ids_.push_back(t.page_id);
+            for (const Hash256& h : tentative_l1_refs) release_page_hash_locked(h);
+            for (const Hash256& k : my_inflight_keys) l2_inflight_promotions_.erase(k);
+            l1_page_released_cv_.notify_all();
+            l2_promotion_cv_.notify_all();
+            throw;
+        }
+
+        const auto t_restore1 = std::chrono::steady_clock::now();
+        const double restore_elapsed_ms = elapsed_ms(t_restore0, t_restore1);
+
+        // Re-acquire mu_ to finalize L2 -> L1 promotion or roll back on error.
+        std::lock_guard<std::mutex> lk(mu_);
+
+        if (!kv_ok || !anc_ok) {
+            // Prune corrupted L2 entries and release all tentative refs & reserved page_ids.
+            for (size_t i = 0; i < l2_kv_tasks.size(); ++i) {
+                free_page_ids_.push_back(l2_kv_tasks[i].page_id);
+                if (failed_kv[i]) {
+                    ++l2_->corruption_events;
+                    l2_->pages.erase(l2_kv_tasks[i].entry.page_hash);
+                }
+            }
+            if (!anc_ok && l2_anchor_loc.has_value()) {
+                ++l2_->corruption_events;
+                l2_->anchors.erase(l2_anchor_loc->anchor_hash);
+            }
+            for (const Hash256& h : tentative_l1_refs) {
+                release_page_hash_locked(h);
+            }
+            for (const Hash256& k : my_inflight_keys) {
+                l2_inflight_promotions_.erase(k);
+            }
+            l1_page_released_cv_.notify_all();
+            l2_promotion_cv_.notify_all();
+            attempt_limit = target_pages - 1;
+            continue;
+        }
+
+        // Insert promoted L2 KV pages into L1 in ascending token_offset order so parent links stay exact.
+        uint32_t promoted_count = 0;
+        for (const auto& task : l2_kv_tasks) {
+            const uint64_t now_tick = next_tick_locked();
+            const Hash256& ph = task.entry.page_hash;
+            auto existing = l1_pages_.find(ph);
+            if (existing != l1_pages_.end()) {
+                // Another thread promoted the same page concurrently: dedup!
+                L1PageNode& node = existing->second;
+                erase_evictable_leaf_locked(node);
+                ++node.ref_count;
+                node.last_access_tick = now_tick;
+                resolved_page_ids[task.match_idx] = node.page_id;
+                free_page_ids_.push_back(task.page_id);
+            } else {
+                L1PageNode node{};
+                node.page_id = task.page_id;
+                node.page_hash = ph;
+                node.parent_hash = task.entry.parent_hash;
+                node.token_offset = task.entry.token_offset;
+                node.ref_count = 1; // Active ref for this match_prefix caller
+                node.pinned = task.entry.pinned;
+                node.last_access_tick = now_tick;
+                node.child_count = 0;
+
+                if (!node.parent_hash.is_zero()) {
+                    auto pit = l1_pages_.find(node.parent_hash);
+                    if (pit != l1_pages_.end()) {
+                        erase_evictable_leaf_locked(pit->second);
+                        ++pit->second.child_count;
+                    }
+                }
+                l1_pages_.emplace(ph, node);
+                l1_id_to_hash_[task.page_id] = ph;
+                resolved_page_ids[task.match_idx] = task.page_id;
+            }
+
+            // Update L2 LRU timestamp on promoted entry & segment.
+            auto l2_it = l2_->pages.find(ph);
+            if (l2_it != l2_->pages.end()) {
+                l2_it->second.last_access_tick = now_tick;
+                auto sit = l2_->segments.find(l2_it->second.segment_id);
+                if (sit != l2_->segments.end() && now_tick > sit->second.max_access_tick) {
+                    sit->second.max_access_tick = now_tick;
+                }
+            }
+            ++promoted_count;
+            ++l2_->pages_restored;
+        }
+
+        // Insert promoted GDN anchor into L1 RAM cache.
+        if (!anchor_from_l1 && l2_anchor_loc.has_value()) {
+            const uint64_t now_tick = next_tick_locked();
+            ++l2_->anchors_restored;
+            auto l2_ait = l2_->anchors.find(target_anchor_hash);
+            if (l2_ait != l2_->anchors.end()) {
+                l2_ait->second.last_access_tick = now_tick;
+            }
+            if ((config_.gdn_snapshot_budget > 0 || l2_anchor_loc->pinned) &&
+                l1_anchors_.find(target_anchor_hash) == l1_anchors_.end()) {
+                GdnAnchor anc{};
+                anc.anchor_hash = target_anchor_hash;
+                anc.page_hash = l2_anchor_loc->page_hash;
+                anc.seq_len = l2_anchor_loc->seq_len;
+                anc.state_blob = restored_anchor;
+                anc.pinned = l2_anchor_loc->pinned;
+                anc.last_access_tick = now_tick;
+                l1_anchors_.emplace(target_anchor_hash, anc);
+                if (!anc.pinned) {
+                    evictable_anchors_.emplace(now_tick, target_anchor_hash);
+                }
+                evict_l1_anchors_if_needed_locked();
+            }
+        }
+
+        // Clear singleflight keys and wake any coalesced waiters now that L1 is populated!
+        for (const Hash256& k : my_inflight_keys) {
+            l2_inflight_promotions_.erase(k);
+        }
+        l2_promotion_cv_.notify_all();
+
+        PrefixMatchResult res{};
+        res.matched_tokens = target_pages * kKvPageTokens;
+        res.kv_page_ids = std::move(resolved_page_ids);
+        res.anchor_hash = target_anchor_hash;
+        res.hit_l1 = (l1_hits > 0 || anchor_from_l1);
+        res.hit_l2 = (promoted_count > 0 || !anchor_from_l1);
+        res.restore_ms = restore_elapsed_ms;
+        res.kv_matched_tokens = raw_kv_pages * kKvPageTokens;
+        res.l1_pages_hit = l1_hits;
+        res.l2_pages_promoted = promoted_count;
+        res.matched_page_hash = chain_hashes[target_pages - 1];
+        res.anchor_state = std::move(restored_anchor);
+        return res;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pinning / Unpinning Pages & Prefixes
+// -----------------------------------------------------------------------------
+
+bool PrefixCache::pin_page(const Hash256& page_hash) {
+    std::lock_guard<std::mutex> lk(mu_);
+    bool found = false;
+    auto it = l1_pages_.find(page_hash);
+    if (it != l1_pages_.end()) {
+        erase_evictable_leaf_locked(it->second);
+        it->second.pinned = true;
+        found = true;
+    }
+    if (l2_) {
+        auto l2_it = l2_->pages.find(page_hash);
+        if (l2_it != l2_->pages.end()) {
+            l2_it->second.pinned = true;
+            l2_->index_dirty.store(true, std::memory_order_relaxed);
+            found = true;
+        }
+    }
+    return found;
+}
+
+bool PrefixCache::unpin_page(const Hash256& page_hash) {
+    std::lock_guard<std::mutex> lk(mu_);
+    bool found = false;
+    auto it = l1_pages_.find(page_hash);
+    if (it != l1_pages_.end()) {
+        it->second.pinned = false;
+        insert_evictable_leaf_locked(it->second);
+        found = true;
+    }
+    if (l2_) {
+        auto l2_it = l2_->pages.find(page_hash);
+        if (l2_it != l2_->pages.end()) {
+            l2_it->second.pinned = false;
+            l2_->index_dirty.store(true, std::memory_order_relaxed);
+            found = true;
+        }
+    }
+    return found;
+}
+
+uint32_t PrefixCache::pin_prefix(std::span<const int32_t> tokens,
+                                 std::span<const VisionSpan> vision_spans) {
+    const uint32_t num_pages = static_cast<uint32_t>(tokens.size() / kKvPageTokens);
+    if (num_pages == 0) return 0;
+
+    std::vector<Hash256> hashes(num_pages);
+    Hash256 prev = Hash256::zero();
+    for (uint32_t p = 0; p < num_pages; ++p) {
+        prev = compute_page_hash(prev, tokens.subspan(static_cast<size_t>(p) * kKvPageTokens, kKvPageTokens),
+                                 p * kKvPageTokens, vision_spans);
+        hashes[p] = prev;
+    }
+
+    uint32_t pinned_count = 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (uint32_t p = 0; p < num_pages; ++p) {
+        const Hash256& ph = hashes[p];
+        auto it = l1_pages_.find(ph);
+        if (it != l1_pages_.end()) {
+            erase_evictable_leaf_locked(it->second);
+            it->second.pinned = true;
+            ++pinned_count;
+        }
+        if (l2_) {
+            auto l2_it = l2_->pages.find(ph);
+            if (l2_it != l2_->pages.end()) {
+                l2_it->second.pinned = true;
+                l2_->index_dirty.store(true, std::memory_order_relaxed);
+            }
+        }
+        const Hash256 ah = compute_gdn_anchor_key(ph, (p + 1) * kKvPageTokens);
+        auto ait = l1_anchors_.find(ah);
+        if (ait != l1_anchors_.end()) {
+            if (!ait->second.pinned && ait->second.ref_count == 0) {
+                evictable_anchors_.erase({ait->second.last_access_tick, ah});
+            }
+            ait->second.pinned = true;
+        }
+        if (l2_) {
+            auto l2_ait = l2_->anchors.find(ah);
+            if (l2_ait != l2_->anchors.end()) {
+                l2_ait->second.pinned = true;
+                l2_->index_dirty.store(true, std::memory_order_relaxed);
+            }
+        }
+    }
+    return pinned_count;
+}
+
+uint32_t PrefixCache::unpin_prefix(std::span<const int32_t> tokens,
+                                   std::span<const VisionSpan> vision_spans) {
+    const uint32_t num_pages = static_cast<uint32_t>(tokens.size() / kKvPageTokens);
+    if (num_pages == 0) return 0;
+
+    std::vector<Hash256> hashes(num_pages);
+    Hash256 prev = Hash256::zero();
+    for (uint32_t p = 0; p < num_pages; ++p) {
+        prev = compute_page_hash(prev, tokens.subspan(static_cast<size_t>(p) * kKvPageTokens, kKvPageTokens),
+                                 p * kKvPageTokens, vision_spans);
+        hashes[p] = prev;
+    }
+
+    uint32_t unpinned_count = 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (uint32_t p = 0; p < num_pages; ++p) {
+        const Hash256& ph = hashes[p];
+        auto it = l1_pages_.find(ph);
+        if (it != l1_pages_.end()) {
+            if (it->second.pinned) {
+                it->second.pinned = false;
+                insert_evictable_leaf_locked(it->second);
+            }
+            ++unpinned_count;
+        }
+        if (l2_) {
+            auto l2_it = l2_->pages.find(ph);
+            if (l2_it != l2_->pages.end()) {
+                l2_it->second.pinned = false;
+                l2_->index_dirty.store(true, std::memory_order_relaxed);
+            }
+        }
+        const Hash256 ah = compute_gdn_anchor_key(ph, (p + 1) * kKvPageTokens);
+        auto ait = l1_anchors_.find(ah);
+        if (ait != l1_anchors_.end()) {
+            if (ait->second.pinned) {
+                ait->second.pinned = false;
+                if (ait->second.ref_count == 0) {
+                    evictable_anchors_.emplace(ait->second.last_access_tick, ah);
+                }
+            }
+        }
+        if (l2_) {
+            auto l2_ait = l2_->anchors.find(ah);
+            if (l2_ait != l2_->anchors.end()) {
+                l2_ait->second.pinned = false;
+                l2_->index_dirty.store(true, std::memory_order_relaxed);
+            }
+        }
+    }
+    return unpinned_count;
+}
+
+// -----------------------------------------------------------------------------
+// Content-Addressed Vision Image Embedding Cache
+// -----------------------------------------------------------------------------
+
+void PrefixCache::put_image_embedding(const Hash256& image_hash,
+                                      std::shared_ptr<const std::vector<uint8_t>> embedding_blob) {
+    if (!embedding_blob) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    const uint64_t now_tick = next_tick_locked();
+
+    auto it = l1_images_.find(image_hash);
+    if (it != l1_images_.end()) {
+        l1_image_lru_.erase({it->second.last_access_tick, image_hash});
+        it->second.data = embedding_blob;
+        it->second.last_access_tick = now_tick;
+        l1_image_lru_.emplace(now_tick, image_hash);
+    } else if (config_.image_cache_budget > 0) {
+        while (l1_images_.size() >= config_.image_cache_budget && !l1_image_lru_.empty()) {
+            const auto [t, victim] = *l1_image_lru_.begin();
+            (void)t;
+            l1_image_lru_.erase(l1_image_lru_.begin());
+            l1_images_.erase(victim);
+        }
+        l1_images_.emplace(image_hash, L1ImageEntry{image_hash, embedding_blob, now_tick});
+        l1_image_lru_.emplace(now_tick, image_hash);
+    }
+
+    if (l2_ && l2_->images.find(image_hash) == l2_->images.end()) {
+        L2Store::WriteTask task{};
+        task.kind = L2Store::WriteKind::ImageEmbedding;
+        task.key_hash = image_hash;
+        task.tick = now_tick;
+        task.blob = std::move(embedding_blob);
+        (void)l2_->enqueue_task_under_owner_lock(std::move(task));
+    }
+}
+
+std::shared_ptr<const std::vector<uint8_t>> PrefixCache::get_image_embedding(
+    const Hash256& image_hash) {
+    L2ImageEntry l2_entry{};
+    bool found_l2 = false;
+
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = l1_images_.find(image_hash);
+        if (it != l1_images_.end()) {
+            const uint64_t now_tick = next_tick_locked();
+            l1_image_lru_.erase({it->second.last_access_tick, image_hash});
+            it->second.last_access_tick = now_tick;
+            l1_image_lru_.emplace(now_tick, image_hash);
+            return it->second.data;
+        }
+        if (l2_) {
+            auto l2_it = l2_->images.find(image_hash);
+            if (l2_it != l2_->images.end()) {
+                l2_entry = l2_it->second;
+                found_l2 = true;
+            }
+        }
+    }
+
+    if (!found_l2 || !l2_) return nullptr;
+    auto blob = l2_->restore_image_blob(l2_entry);
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!blob) {
+        ++l2_->corruption_events;
+        l2_->images.erase(image_hash);
+        return nullptr;
+    }
+
+    const uint64_t now_tick = next_tick_locked();
+    auto l2_it = l2_->images.find(image_hash);
+    if (l2_it != l2_->images.end()) l2_it->second.last_access_tick = now_tick;
+
+    if (config_.image_cache_budget > 0 && l1_images_.find(image_hash) == l1_images_.end()) {
+        while (l1_images_.size() >= config_.image_cache_budget && !l1_image_lru_.empty()) {
+            const auto [t, victim] = *l1_image_lru_.begin();
+            (void)t;
+            l1_image_lru_.erase(l1_image_lru_.begin());
+            l1_images_.erase(victim);
+        }
+        l1_images_.emplace(image_hash, L1ImageEntry{image_hash, blob, now_tick});
+        l1_image_lru_.emplace(now_tick, image_hash);
+    }
+    return blob;
+}
+
+// -----------------------------------------------------------------------------
+// Durability, Inspection & Diagnostics
+// -----------------------------------------------------------------------------
+
+void PrefixCache::flush() {
+    if (l2_) l2_->flush_only();
+}
+
+void PrefixCache::clear_l1() {
+    std::lock_guard<std::mutex> lk(mu_);
+    while (evict_one_l1_page_locked()) {
+        // Evict leaves iteratively until all unpinned zero-ref subtrees are cleared.
+    }
+    while (!evictable_anchors_.empty()) {
+        const auto [t, ah] = *evictable_anchors_.begin();
+        (void)t;
+        evictable_anchors_.erase(evictable_anchors_.begin());
+        l1_anchors_.erase(ah);
+        ++l1_anchor_evictions_;
+    }
+    l1_images_.clear();
+    l1_image_lru_.clear();
+}
+
+std::optional<KvPageInfo> PrefixCache::inspect_page(const Hash256& page_hash) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = l1_pages_.find(page_hash);
+    if (it == l1_pages_.end()) return std::nullopt;
+    const auto& n = it->second;
+    return KvPageInfo{
+        n.page_id, n.page_hash, n.parent_hash, n.token_offset,
+        n.ref_count, n.pinned, n.last_access_tick, n.child_count
+    };
+}
+
+std::optional<KvPageInfo> PrefixCache::inspect_page_by_id(uint32_t page_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (page_id >= l1_id_to_hash_.size() || !l1_id_to_hash_[page_id].has_value()) {
+        return std::nullopt;
+    }
+    auto it = l1_pages_.find(*l1_id_to_hash_[page_id]);
+    if (it == l1_pages_.end()) return std::nullopt;
+    const auto& n = it->second;
+    return KvPageInfo{
+        n.page_id, n.page_hash, n.parent_hash, n.token_offset,
+        n.ref_count, n.pinned, n.last_access_tick, n.child_count
+    };
+}
+
+PrefixCacheStats PrefixCache::stats() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    PrefixCacheStats s{};
+    s.l1_pages_total = config_.max_l1_pages;
+    s.l1_pages_free = static_cast<uint32_t>(free_page_ids_.size());
+    s.l1_pages_cached = static_cast<uint32_t>(l1_pages_.size());
+    for (const auto& [h, n] : l1_pages_) {
+        if (n.pinned) ++s.l1_pages_pinned;
+        if (n.ref_count > 0) ++s.l1_pages_in_use;
+    }
+    s.l1_anchors_cached = static_cast<uint32_t>(l1_anchors_.size());
+    for (const auto& [h, a] : l1_anchors_) {
+        if (a.pinned) ++s.l1_anchors_pinned;
+    }
+    s.l1_evictions = l1_evictions_;
+    s.l1_anchor_evictions = l1_anchor_evictions_;
+
+    if (l2_) {
+        s.l2_pages_indexed = l2_->pages.size();
+        s.l2_anchors_indexed = l2_->anchors.size();
+        s.l2_bytes_used = l2_->physical_bytes;
+        s.l2_bytes_budget = config_.max_l2_bytes;
+        s.l2_evictions = l2_->evictions;
+        s.l2_pages_written = l2_->pages_written;
+        s.l2_anchors_written = l2_->anchors_written;
+        s.l2_write_dropped = l2_->write_dropped;
+        s.l2_pages_restored = l2_->pages_restored;
+        s.l2_anchors_restored = l2_->anchors_restored;
+        s.l2_corruption_events = l2_->corruption_events;
+        s.index_load_ms = l2_->index_load_ms;
+    }
+    return s;
+}
+
+} // namespace hm

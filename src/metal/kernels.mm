@@ -54,8 +54,11 @@ void KernelDispatcher::encode_affine8_linear(
     const uint64_t yf_off = y_f32_buf ? y_f32_off : 0;
     DenseArgs args{M, N, K, out_is_f32 ? 1u : 0u};
 
-    if (M <= 4u) {
-        [enc setComputePipelineState:pso(ctx_, (M == 1u) ? "hm_affine8_gemv_m1" : "hm_affine8_gemv_m4")];
+    if (M <= 8u) {
+        const char* kname = (M == 1u) ? "hm_affine8_gemv_m1"
+                          : (M <= 4u) ? "hm_affine8_gemv_m4"
+                                      : "hm_affine8_gemv_m8";
+        [enc setComputePipelineState:pso(ctx_, kname)];
         [enc setBuffer:bX offset:x_off atIndex:0];
         [enc setBuffer:bW offset:weight.data_offset atIndex:1];
         [enc setBuffer:bW offset:weight.sb_offset atIndex:2];
@@ -66,18 +69,44 @@ void KernelDispatcher::encode_affine8_linear(
         return;
     }
 
-    if (M <= 32u || !scratch) {
-        const bool use_m16 = (M <= 32u);
-        [enc setComputePipelineState:pso(ctx_, use_m16 ? "hm_affine8_nax_bf16_m16" : "hm_affine8_nax_bf16_m64")];
-        [enc setBuffer:bX offset:x_off atIndex:0];
-        [enc setBuffer:bW offset:weight.data_offset atIndex:1];
-        [enc setBuffer:bW offset:weight.sb_offset atIndex:2];
-        [enc setBuffer:bYbf offset:yb_off atIndex:3];
-        [enc setBuffer:bYf offset:yf_off atIndex:4];
-        [enc setBytes:&args length:sizeof(args) atIndex:5];
-        const uint32_t bm = use_m16 ? 16u : 64u;
-        [enc dispatchThreadgroups:MTLSizeMake((N + 63u) / 64u, (M + bm - 1u) / bm, 1)
-            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    if (!scratch) {
+        // Large-N matrix without dequant scratch (e.g. lm_head [248320, 2048] at M > 8):
+        // slice in 8-token coalesced GEMV waves (540 GB/s, 12x faster than 32-barrier NAX loop!)
+        [enc setComputePipelineState:pso(ctx_, "hm_affine8_gemv_m8")];
+        for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
+            const uint32_t mc = std::min<uint32_t>(8u, M - m0);
+            DenseArgs sargs{mc, N, K, out_is_f32 ? 1u : 0u};
+            const uint64_t sx_off = x_off + uint64_t(m0) * uint64_t(K) * 2ull;
+            const uint64_t syb_off = y_bf16_buf ? (yb_off + uint64_t(m0) * uint64_t(N) * 2ull) : 0ull;
+            const uint64_t syf_off = y_f32_buf ? (yf_off + uint64_t(m0) * uint64_t(N) * 4ull) : 0ull;
+            [enc setBuffer:bX offset:sx_off atIndex:0];
+            [enc setBuffer:bW offset:weight.data_offset atIndex:1];
+            [enc setBuffer:bW offset:weight.sb_offset atIndex:2];
+            [enc setBuffer:bYbf offset:syb_off atIndex:3];
+            [enc setBuffer:bYf offset:syf_off atIndex:4];
+            [enc setBytes:&sargs length:sizeof(sargs) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
+        return;
+    }
+
+    if (M < 16u) {
+        // M in [9, 15]: two 8-token GEMV waves avoid dequant scratch overhead while staying at 540 GB/s
+        [enc setComputePipelineState:pso(ctx_, "hm_affine8_gemv_m8")];
+        for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
+            const uint32_t mc = std::min<uint32_t>(8u, M - m0);
+            DenseArgs sargs{mc, N, K, out_is_f32 ? 1u : 0u};
+            const uint64_t sx_off = x_off + uint64_t(m0) * uint64_t(K) * 2ull;
+            const uint64_t syb_off = y_bf16_buf ? (yb_off + uint64_t(m0) * uint64_t(N) * 2ull) : 0ull;
+            const uint64_t syf_off = y_f32_buf ? (yf_off + uint64_t(m0) * uint64_t(N) * 4ull) : 0ull;
+            [enc setBuffer:bX offset:sx_off atIndex:0];
+            [enc setBuffer:bW offset:weight.data_offset atIndex:1];
+            [enc setBuffer:bW offset:weight.sb_offset atIndex:2];
+            [enc setBuffer:bYbf offset:syb_off atIndex:3];
+            [enc setBuffer:bYf offset:syf_off atIndex:4];
+            [enc setBytes:&sargs length:sizeof(sargs) atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake((N + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
         return;
     }
 
@@ -380,6 +409,23 @@ void KernelDispatcher::encode_hc_inject_residual(
     [enc setBuffer:(__bridge id<MTLBuffer>)inject_w_buf offset:iw_off atIndex:2];
     [enc setBytes:&hca length:sizeof(hca) atIndex:3];
     [enc dispatchThreads:MTLSizeMake(hidden, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+}
+
+void KernelDispatcher::encode_swiglu_split(
+    void* mtl_encoder_raw,
+    void* gate_up_buf, uint64_t gate_up_off,
+    void* out_buf, uint64_t out_off,
+    uint32_t M,
+    uint32_t inter
+) const {
+    struct SwigluArgs { uint32_t M, inter, _p0, _p1; };
+    SwigluArgs args{M, inter, 0u, 0u};
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
+    [enc setComputePipelineState:pso(ctx_, "hm_swiglu_split_bf16")];
+    [enc setBuffer:(__bridge id<MTLBuffer>)gate_up_buf offset:gate_up_off atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)out_buf offset:out_off atIndex:1];
+    [enc setBytes:&args length:sizeof(args) atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(inter, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
 
 void KernelDispatcher::encode_gdn_core(

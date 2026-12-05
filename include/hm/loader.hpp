@@ -30,8 +30,15 @@ public:
     HmqModelLoader(const HmqModelLoader&) = delete;
     HmqModelLoader& operator=(const HmqModelLoader&) = delete;
 
-    // Maps weights.hmq and ple.bin into unified memory and wraps them as zero-copy MTLBuffers.
-    void load(const MetalContext& ctx, const std::filesystem::path& model_dir, bool load_ple = true);
+    // Maps weights.hmq into unified memory as zero-copy MTLBuffer.
+    // Maps ple.bin with mmap; if `ple_gpu_nocopy` is false (recommended for Qwen4Engine),
+    // ple.bin stays pure CPU mmap (saving 38.15 GiB GPU working set and ~19 s GPU IOMMU wiring!).
+    void load(
+        const MetalContext& ctx,
+        const std::filesystem::path& model_dir,
+        bool load_ple = true,
+        bool ple_gpu_nocopy = true
+    );
     void unload();
 
     const HmqManifest& manifest() const noexcept;
@@ -47,6 +54,7 @@ public:
 
     double last_load_ms() const noexcept;
     bool ple_gpu_mapped() const noexcept;
+    bool ple_cpu_mapped() const noexcept;
 
 private:
     struct Impl;

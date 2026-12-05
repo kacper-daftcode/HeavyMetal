@@ -198,6 +198,20 @@ kernel void hm_affine8_gemv_m4(
     affine8_gemv_impl<4u, true>(X, W_q4, W_sb, Y_bf16, Y_f32, a, tgid, sgid, lane);
 }
 
+kernel void hm_affine8_gemv_m8(
+    const device bfloat* X [[buffer(0)]],
+    const device uint4* W_q4 [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    device bfloat* Y_bf16 [[buffer(3)]],
+    device float* Y_f32 [[buffer(4)]],
+    constant DenseArgs& a [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    affine8_gemv_impl<8u, true>(X, W_q4, W_sb, Y_bf16, Y_f32, a, tgid, sgid, lane);
+}
+
 // ----------------------------------------------------------------------------
 // 2. Metal 4.1 NAX bf16 x uint8 -> f32 (BM=16 or 64, BN=64, BK=64)
 //    Reads uint8 weights DIRECTLY from zero-copy device buffer (zero TG-SRAM for B!)

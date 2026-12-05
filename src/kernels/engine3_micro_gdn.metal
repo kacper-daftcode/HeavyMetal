@@ -436,8 +436,10 @@ kernel void hm_gdn_delta_recurrent(
 
     threadgroup float q_smem[128];
     threadgroup float k_smem[128];
-    threadgroup float sg_norm[4];
-    threadgroup float red_buf[4][32];
+    threadgroup float sg_q_norm[4];
+    threadgroup float sg_k_norm[4];
+    threadgroup float red_kv[4][32];
+    threadgroup float red_out[4][32];
 
     const uint q_off_base = hk * 128u;
     const uint k_off_base = a.num_k_heads * 128u + hk * 128u; // 2048 + hk*128
@@ -451,13 +453,13 @@ kernel void hm_gdn_delta_recurrent(
         const float kv = float(qkv_t[k_off_base + tid]);
         float q_sq = simd_sum(qv * qv);
         float k_sq = simd_sum(kv * kv);
-        if (lane == 0u) sg_norm[sgid] = q_sq;
+        if (lane == 0u) {
+            sg_q_norm[sgid] = q_sq;
+            sg_k_norm[sgid] = k_sq;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float q_inv = rsqrt(sg_norm[0] + sg_norm[1] + sg_norm[2] + sg_norm[3] + a.eps) * inv_sqrt_d;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (lane == 0u) sg_norm[sgid] = k_sq;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float k_inv = rsqrt(sg_norm[0] + sg_norm[1] + sg_norm[2] + sg_norm[3] + a.eps);
+        float q_inv = rsqrt(sg_q_norm[0] + sg_q_norm[1] + sg_q_norm[2] + sg_q_norm[3] + a.eps) * inv_sqrt_d;
+        float k_inv = rsqrt(sg_k_norm[0] + sg_k_norm[1] + sg_k_norm[2] + sg_k_norm[3] + a.eps);
 
         q_smem[tid] = qv * q_inv;
         k_smem[tid] = kv * k_inv;
@@ -478,10 +480,10 @@ kernel void hm_gdn_delta_recurrent(
             s_reg[i] *= decay;
             kv_part = fma(s_reg[i], k_smem[k_base + i], kv_part);
         }
-        red_buf[sgid][lane] = kv_part;
+        red_kv[sgid][lane] = kv_part;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const float kv_mem = red_buf[0][lane] + red_buf[1][lane] + red_buf[2][lane] + red_buf[3][lane];
+        const float kv_mem = red_kv[0][lane] + red_kv[1][lane] + red_kv[2][lane] + red_kv[3][lane];
         const float v_val = float(qkv_t[v_off_base + v_col]);
         const float delta = (v_val - kv_mem) * beta;
 
@@ -492,11 +494,11 @@ kernel void hm_gdn_delta_recurrent(
             s_reg[i] = fma(k_smem[k_base + i], delta, s_reg[i]);
             out_part = fma(s_reg[i], q_smem[k_base + i], out_part);
         }
-        red_buf[sgid][lane] = out_part;
+        red_out[sgid][lane] = out_part;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (sgid == 0u) {
-            const float out_v = red_buf[0][lane] + red_buf[1][lane] + red_buf[2][lane] + red_buf[3][lane];
+            const float out_v = red_out[0][lane] + red_out[1][lane] + red_out[2][lane] + red_out[3][lane];
             core_out[size_t(t) * (a.num_v_heads * 128u) + size_t(hv) * 128u + v_col] = bfloat(out_v);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -568,4 +570,25 @@ kernel void hm_gdn_rmsnorm_gated(
         float gate = (a.use_silu != 0u) ? hm_e3_silu(zv) : hm_e3_sigmoid(zv);
         y_ptr[d] = bfloat(float(bfloat(wv * normed_bf)) * gate);
     }
+}
+
+// ----------------------------------------------------------------------------
+// 6. SwiGLU split activation for Shared Expert: [M, 2*inter] -> [M, inter]
+//    out[m, r] = silu(in[m, r]) * in[m, inter + r]
+// ----------------------------------------------------------------------------
+struct SwigluArgs { uint M; uint inter; uint _p0; uint _p1; };
+
+kernel void hm_swiglu_split_bf16(
+    const device bfloat* gate_up [[buffer(0)]],
+    device bfloat* out [[buffer(1)]],
+    constant SwigluArgs& a [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint r = gid.x;
+    const uint m = gid.y;
+    if (r >= a.inter || m >= a.M) return;
+    const size_t in_base = size_t(m) * size_t(2u * a.inter);
+    const float g = float(gate_up[in_base + r]);
+    const float u = float(gate_up[in_base + a.inter + r]);
+    out[size_t(m) * size_t(a.inter) + r] = bfloat(hm_e3_silu(g) * u);
 }

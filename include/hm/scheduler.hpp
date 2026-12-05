@@ -1,0 +1,385 @@
+#pragma once
+
+#include "hm/mtp3.hpp"
+#include "hm/prefix_cache.hpp"
+#include "hm/sampler.hpp"
+#include "hm/types.hpp"
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <random>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace hm {
+
+// ============================================================================
+// 1. Request, Priority, Slot State, and Metrics Types
+// ============================================================================
+
+inline constexpr uint32_t kMaxBatchSlots = 8;
+inline constexpr uint32_t kDefaultMaxBatchTokens = 32; // C=8 x (1 + K_mtp=3) = 32 (Metal 4.1 NAX sweet spot)
+
+enum class RequestPriority : uint8_t {
+    Background = 0,  // Multi-agent / subagent / offline batch request
+    Normal = 1,      // Standard API request
+    Interactive = 2, // Live user streaming slot (keeps prefill chunks small so streaming never stutters)
+};
+
+enum class FinishReason : uint8_t {
+    None = 0,
+    Stop = 1,      // Hit stop_token_id
+    Length = 2,    // Hit max_tokens or max_seq_len
+    Cancelled = 3, // Cancelled via cancel_request()
+    Error = 4,     // Invalid prompt or backend failure
+};
+
+enum class SlotPhase : uint8_t {
+    Empty = 0,
+    Prefilling = 1,
+    Decoding = 2,
+    Finished = 3,
+};
+
+using TokenDeltaCallback = std::function<void(int32_t token_id, bool finished, FinishReason reason)>;
+
+struct InferenceRequest {
+    uint64_t request_id = 0; // Auto-assigned monotonically if 0
+    RequestPriority priority = RequestPriority::Normal;
+    std::vector<int32_t> prompt_ids;
+    std::vector<VisionSpan> vision_spans;
+    SamplingParams sampling_params{};
+    bool mtp_enabled = true;
+    uint32_t mtp_draft_k = 3;
+    bool is_turn_boundary = true; // Anchor GDN state at end of prompt prefill / completion
+    TokenDeltaCallback on_delta;
+};
+
+// Public read-only snapshot of an active (or recently inspected) batch slot.
+struct SlotSnapshot {
+    uint32_t slot_id = 0;
+    uint64_t request_id = 0;
+    RequestPriority priority = RequestPriority::Normal;
+    SlotPhase phase = SlotPhase::Empty;
+
+    uint32_t prompt_len = 0;
+    uint32_t prefill_pos = 0;
+    uint32_t seq_len = 0;
+    uint32_t generated_tokens = 0;
+    uint32_t prefix_matched_tokens = 0;
+    bool prefix_hit_l1 = false;
+    bool prefix_hit_l2 = false;
+    bool mtp_enabled = true;
+
+    std::vector<uint32_t> kv_pages;
+    std::vector<int32_t> generated_ids;
+
+    double ttft_ms = 0.0;
+    double decode_tok_s = 0.0;
+    uint64_t mtp_accepted = 0;
+    uint64_t mtp_drafted = 0;
+    FinishReason finish_reason = FinishReason::None;
+};
+
+struct SchedulerConfig {
+    uint32_t max_slots = kMaxBatchSlots;           // C in [1, 8]
+    uint32_t max_batch_tokens = kDefaultMaxBatchTokens; // M = sum(1 + K_mtp) <= 32
+    uint32_t prefill_chunk = 4096;                 // Full NAX prefill chunk when no interactive decoder active
+    uint32_t adaptive_tail_chunk = 1024;           // Adaptive tail / balanced prefill budget
+    uint32_t interactive_prefill_chunk = 512;      // Small chunk when another slot is decoding interactively
+    uint32_t decode_steps_per_prefill = 1;         // Interleave decode steps before background prefill chunk
+    uint32_t max_seq_len = 1048576;                // Context window limit (up to 1M with Trellis-KV)
+    bool commit_generated_pages = true;            // Commit newly completed 64-tok pages during/after decode
+    uint32_t mtp_max_active_slots = 8;             // Adaptive MTP3 concurrency threshold (e.g. 2 for server: K=3 at C<=2, pure batched decode at C>=3)
+};
+
+struct SchedulerMetrics {
+    uint32_t active_slots = 0;
+    uint32_t decoding_slots = 0;
+    uint32_t prefilling_slots = 0;
+    uint32_t queued_requests = 0;
+
+    uint64_t total_requests_submitted = 0;
+    uint64_t total_requests_completed = 0;
+    uint64_t total_requests_cancelled = 0;
+
+    uint64_t total_prompt_tokens = 0;
+    uint64_t total_gen_tokens = 0;
+
+    uint64_t prefix_cache_hits = 0;
+    uint64_t prefix_cache_tokens_saved = 0;
+
+    uint64_t total_mtp_drafted = 0;
+    uint64_t total_mtp_accepted = 0;
+    double mtp_accept_rate = 0.0;
+
+    double avg_decode_tok_s = 0.0;
+    double avg_ttft_ms = 0.0;
+};
+
+struct StepSummary {
+    bool did_work = false;
+    bool ran_prefill = false;
+    bool ran_decode_batch = false;
+    uint32_t prefill_slot_id = 0;
+    uint32_t prefill_tokens = 0;
+    uint32_t decode_batch_slots = 0;
+    uint32_t decode_batch_input_tokens = 0; // M = sum(1 + K_i) passed to backend
+    uint32_t tokens_emitted = 0;
+    uint32_t requests_completed = 0;
+};
+
+// ============================================================================
+// 2. Abstract GPU/Engine Backend Interface (Pure C++20 — Decoupled from Metal)
+// ============================================================================
+
+struct PrefillChunkRequest {
+    uint32_t slot_id = 0;
+    uint64_t request_id = 0;
+    uint32_t past_len = 0;
+    std::span<const int32_t> tokens;
+    std::span<const uint32_t> kv_page_ids;
+    bool need_last_logits = false;
+    bool need_last_hidden = false;
+};
+
+struct PrefillChunkOutput {
+    std::vector<float> last_logits;     // [vocab_size] FP32 when need_last_logits == true
+    std::vector<bf16_t> last_hidden_4s; // Optional [8192] BF16 when need_last_hidden == true
+};
+
+struct DecodeVerifySlotInput {
+    uint32_t slot_id = 0;
+    uint32_t past_len = 0;
+    int32_t committed_token = 0;
+    std::span<const int32_t> draft_tokens; // Length K in [0, 3]
+    std::span<const uint32_t> kv_page_ids;
+};
+
+struct DecodeVerifySlotOutput {
+    uint32_t slot_id = 0;
+    // [(1 + K) * vocab_size] FP32 target logits for [committed_token, draft_0, ..., draft_{K-1}]
+    std::vector<float> target_logits;
+};
+
+struct DraftMtp3Request {
+    uint32_t slot_id = 0;
+    uint32_t pos = 0;               // MTP KV position (seq_len - 1)
+    int32_t committed_token = 0;
+    uint32_t k = 3;
+    bool need_logits = false;       // True when temperature > 0 (stochastic verify requires draft logits)
+    const SamplingParams* sampling = nullptr;
+    std::mt19937_64* rng = nullptr;
+    const std::unordered_map<int32_t, int32_t>* seen_counts = nullptr;
+};
+
+class BatchStepBackend {
+public:
+    virtual ~BatchStepBackend() = default;
+
+    virtual size_t vocab_size() const noexcept = 0;
+
+    // Initialize or clear a slot's KV/GDN/PLE/MTP state on admission.
+    virtual void reset_slot(uint32_t slot_id) = 0;
+
+    // Optional hook called when a slot completes or is cancelled.
+    virtual void release_slot(uint32_t slot_id) { (void)slot_id; }
+
+    // Prefill a chunk of prompt tokens for one slot.
+    virtual PrefillChunkOutput prefill_slot(const PrefillChunkRequest& req) = 0;
+
+    // Run unified batched decode + speculative verify across C <= 8 active slots
+    // with total tokens M = sum(1 + K_i) <= 32 in ONE backend dispatch.
+    virtual std::vector<DecodeVerifySlotOutput> decode_verify_batch(
+        std::span<const DecodeVerifySlotInput> slots
+    ) = 0;
+
+    // Notify backend of verified sequence length for `slot_id` so it commits the
+    // accepted prefix [past_len .. new_seq_len) and rolls back rejected draft tokens.
+    virtual void commit_slot_verify(
+        uint32_t slot_id,
+        uint32_t new_seq_len,
+        uint32_t num_drafted,
+        uint32_t num_accepted
+    ) {
+        (void)slot_id;
+        (void)new_seq_len;
+        (void)num_drafted;
+        (void)num_accepted;
+    }
+
+    // Draft up to K=3 tokens via MTP3 for `slot_id`.
+    virtual MtpDraftResult draft_mtp3(const DraftMtp3Request& req) = 0;
+
+    // Restore a PrefixCache GDN recurrent state anchor (+ KV page bindings) into `slot_id`.
+    virtual bool restore_gdn_anchor(
+        uint32_t slot_id,
+        uint32_t seq_len,
+        std::span<const uint32_t> kv_page_ids,
+        const std::vector<uint8_t>& anchor_blob
+    ) = 0;
+
+    // Capture a GDN recurrent state anchor blob for `slot_id` at `seq_len` (multiple of 64).
+    virtual std::vector<uint8_t> capture_gdn_anchor(
+        uint32_t slot_id,
+        uint32_t seq_len
+    ) = 0;
+};
+
+// ============================================================================
+// 3. Continuous Batching Scheduler (C = 1..8, MTP3, Chunked Prefill, PrefixCache)
+// ============================================================================
+
+class ContinuousBatchScheduler {
+public:
+    ContinuousBatchScheduler(
+        BatchStepBackend* backend,
+        PrefixCache* prefix_cache = nullptr,
+        SchedulerConfig config = {}
+    );
+    ~ContinuousBatchScheduler();
+
+    ContinuousBatchScheduler(const ContinuousBatchScheduler&) = delete;
+    ContinuousBatchScheduler& operator=(const ContinuousBatchScheduler&) = delete;
+
+    // Thread-safe request submission. Returns assigned request_id.
+    uint64_t submit(InferenceRequest request);
+
+    // Thread-safe cancellation (works for queued, prefilling, and decoding requests).
+    // Returns true if the request was found and cancelled.
+    bool cancel_request(uint64_t request_id);
+
+    // Execute one scheduling tick (admission + either 1 chunked prefill or 1 unified decode+MTP3 batch).
+    StepSummary step();
+
+    // Convenience loop: run step() until all queued and active requests finish.
+    uint64_t run_until_idle();
+
+    bool has_work() const;
+    SchedulerMetrics metrics() const;
+    std::vector<SlotSnapshot> active_slot_snapshots() const;
+    std::optional<SlotSnapshot> get_slot_snapshot(uint64_t request_id) const;
+    const SchedulerConfig& config() const noexcept { return config_; }
+
+private:
+    struct PendingItem {
+        uint64_t submit_seq = 0;
+        InferenceRequest req;
+    };
+
+    struct Slot {
+        uint32_t slot_id = 0;
+        uint64_t request_id = 0;
+        RequestPriority priority = RequestPriority::Normal;
+        SlotPhase phase = SlotPhase::Empty;
+        bool cancel_requested = false;
+        bool delta_finished_sent = false;
+
+        std::vector<int32_t> prompt_ids;
+        std::vector<VisionSpan> vision_spans;
+        std::vector<int32_t> generated_ids;
+        uint32_t prefill_pos = 0;
+        uint32_t seq_len = 0;
+
+        // PrefixCache ownership:
+        //   - kv_pages: committed L1 page IDs with +1 ref_count owned by this slot
+        //   - uncommitted_pages: newly allocated L1 page IDs not yet committed to Radix tree
+        std::vector<uint32_t> kv_pages;
+        std::vector<uint32_t> uncommitted_pages;
+        uint32_t committed_prefix_tokens = 0;
+        Hash256 last_committed_page_hash{};
+        uint32_t last_anchor_seq_len = 0;
+
+        SamplingParams sampling_params{};
+        bool mtp_enabled = true;
+        uint32_t mtp_draft_k = 3;
+        bool is_turn_boundary = true;
+
+        uint32_t prefix_matched_tokens = 0;
+        bool prefix_hit_l1 = false;
+        bool prefix_hit_l2 = false;
+        TokenDeltaCallback on_delta;
+
+        // Decode / MTP3 speculative state
+        int32_t pending_committed_token = -1;
+        std::vector<int32_t> pending_draft_tokens;
+        std::vector<float> pending_draft_logits;
+        std::unordered_map<int32_t, int32_t> seen_counts;
+        std::mt19937_64 rng{42};
+
+        // Per-slot latency & acceptance telemetry
+        std::chrono::steady_clock::time_point submitted_at{};
+        std::chrono::steady_clock::time_point admitted_at{};
+        std::chrono::steady_clock::time_point first_token_at{};
+        bool has_first_token = false;
+        double ttft_ms = 0.0;
+        double decode_tok_s = 0.0;
+        uint64_t mtp_accepted = 0;
+        uint64_t mtp_drafted = 0;
+        FinishReason finish_reason = FinishReason::None;
+
+        void clear_for_reuse(uint32_t id);
+        std::vector<uint32_t> all_page_ids() const;
+        int32_t token_at(uint32_t idx) const;
+    };
+
+    struct DeferredCallback {
+        TokenDeltaCallback cb;
+        int32_t token_id = -1;
+        bool finished = false;
+        FinishReason reason = FinishReason::None;
+    };
+
+    static bool is_stop_token(const SamplingParams& p, int32_t tok) noexcept;
+    static SlotSnapshot make_snapshot(const Slot& s);
+
+    void admit_pending_locked(std::vector<DeferredCallback>& callbacks);
+    bool ensure_slot_pages(Slot& slot, uint32_t target_seq_len);
+    void commit_completed_pages_and_anchors(Slot& slot, bool at_turn_boundary);
+    uint32_t compute_prefill_chunk_len(const Slot& slot, bool has_interactive_decoder, bool has_any_decoder) const;
+    void finalize_slot_locked(Slot& slot, FinishReason reason, bool emit_terminal_callback,
+                              std::vector<DeferredCallback>& callbacks);
+    void run_prefill_step(uint32_t slot_id, bool has_interactive_decoder, bool has_any_decoder,
+                          StepSummary& summary, std::vector<DeferredCallback>& callbacks);
+    void run_decode_batch_step(const std::vector<uint32_t>& batch_slot_ids,
+                               StepSummary& summary, std::vector<DeferredCallback>& callbacks);
+
+    BatchStepBackend* backend_ = nullptr;
+    PrefixCache* prefix_cache_ = nullptr;
+    SchedulerConfig config_{};
+
+    mutable std::mutex mu_;
+    bool stepping_ = false;
+    uint64_t next_request_id_ = 1;
+    uint64_t next_submit_seq_ = 1;
+    uint32_t decode_rr_cursor_ = 0;
+    uint32_t prefill_rr_cursor_ = 0;
+    uint32_t consecutive_decode_steps_ = 0;
+
+    std::vector<PendingItem> pending_queue_;
+    std::vector<Slot> slots_;
+
+    // Cumulative scheduler metrics
+    uint64_t total_requests_submitted_ = 0;
+    uint64_t total_requests_completed_ = 0;
+    uint64_t total_requests_cancelled_ = 0;
+    uint64_t total_prompt_tokens_ = 0;
+    uint64_t total_gen_tokens_ = 0;
+    uint64_t prefix_cache_hits_ = 0;
+    uint64_t prefix_cache_tokens_saved_ = 0;
+    uint64_t total_mtp_drafted_ = 0;
+    uint64_t total_mtp_accepted_ = 0;
+    double sum_completed_decode_tok_s_ = 0.0;
+    uint64_t count_completed_decode_rates_ = 0;
+    double sum_ttft_ms_ = 0.0;
+    uint64_t count_ttft_samples_ = 0;
+};
+
+} // namespace hm

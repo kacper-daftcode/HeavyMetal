@@ -44,6 +44,7 @@ void map_file_nocopy(
     id<MTLDevice> device,
     const std::filesystem::path& path,
     uint64_t expected_size,
+    bool create_gpu_buffer,
     bool require_gpu_buffer,
     MappedRegion& out
 ) {
@@ -70,11 +71,16 @@ void map_file_nocopy(
         throw std::runtime_error("Model file is not 16 KiB page-aligned: " + path.string());
     }
 
-    // MAP_PRIVATE + PROT_READ|PROT_WRITE on an O_RDONLY fd allows Metal NoCopy without touching disk
-    void* addr = ::mmap(nullptr, file_size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    // MAP_PRIVATE + PROT_READ|PROT_WRITE on an O_RDONLY fd allows Metal NoCopy without touching disk;
+    // when CPU-only (create_gpu_buffer == false), pure PROT_READ avoids any GPU IOMMU wiring!
+    const int prot = create_gpu_buffer ? (PROT_READ | PROT_WRITE) : PROT_READ;
+    void* addr = ::mmap(nullptr, file_size, prot, MAP_PRIVATE, fd, 0);
     if (addr == MAP_FAILED) {
         ::close(fd);
         throw std::runtime_error("mmap failed on: " + path.string());
+    }
+    if (!create_gpu_buffer) {
+        ::madvise(addr, file_size, MADV_RANDOM);
     }
 
     out.fd = fd;
@@ -82,7 +88,7 @@ void map_file_nocopy(
     out.size = file_size;
 
     // Check against Metal maxBufferLength (on M5 Max 128 GB this is >= 64 GiB)
-    if (file_size <= [device maxBufferLength]) {
+    if (create_gpu_buffer && file_size <= [device maxBufferLength]) {
         out.mtl_buf = [device newBufferWithBytesNoCopy:addr
                                                 length:file_size
                                                options:MTLResourceStorageModeShared
@@ -120,7 +126,8 @@ void HmqModelLoader::unload() {
 void HmqModelLoader::load(
     const MetalContext& ctx,
     const std::filesystem::path& model_dir,
-    bool load_ple
+    bool load_ple,
+    bool ple_gpu_nocopy
 ) {
     unload();
     const auto t0 = std::chrono::steady_clock::now();
@@ -131,7 +138,7 @@ void HmqModelLoader::load(
 
         // Map weights.hmq as zero-copy MTLBuffer
         map_file_nocopy(device, model_dir / "weights.hmq",
-                        impl_->manifest.weights_file_bytes, true, impl_->weights_region);
+                        impl_->manifest.weights_file_bytes, true, true, impl_->weights_region);
 
         // Validate 64-byte HMQ header
         const auto* hdr = static_cast<const HmqFileHeader*>(impl_->weights_region.addr);
@@ -141,11 +148,11 @@ void HmqModelLoader::load(
             throw std::runtime_error("Invalid HMQ magic/version header in weights.hmq");
         }
 
-        // Map ple.bin as zero-copy MTLBuffer (if present and requested)
+        // Map ple.bin (pure CPU mmap when ple_gpu_nocopy == false, or GPU NoCopy when true)
         const auto ple_path = model_dir / "ple.bin";
         if (load_ple && impl_->manifest.ple_file_bytes > 0 && std::filesystem::exists(ple_path)) {
             map_file_nocopy(device, ple_path,
-                            impl_->manifest.ple_file_bytes, false, impl_->ple_region);
+                            impl_->manifest.ple_file_bytes, ple_gpu_nocopy, false, impl_->ple_region);
         }
     }
 
@@ -163,6 +170,10 @@ double HmqModelLoader::last_load_ms() const noexcept {
 
 bool HmqModelLoader::ple_gpu_mapped() const noexcept {
     return impl_->ple_region.mtl_buf != nil;
+}
+
+bool HmqModelLoader::ple_cpu_mapped() const noexcept {
+    return impl_->ple_region.addr != nullptr;
 }
 
 LoadedTensor HmqModelLoader::get_tensor(const std::string& name) const {

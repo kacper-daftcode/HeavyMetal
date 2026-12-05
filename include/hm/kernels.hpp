@@ -128,6 +128,15 @@ public:
         uint32_t hc_count = 4
     ) const;
 
+    // Engine 3: SwiGLU split activation for Shared Expert ([M, 2*inter] -> [M, inter])
+    void encode_swiglu_split(
+        void* mtl_encoder_raw,
+        void* gate_up_buf, uint64_t gate_up_off,
+        void* out_buf, uint64_t out_off,
+        uint32_t M,
+        uint32_t inter = 512
+    ) const;
+
     // Engine 3: Full GDN core (conv1d+SiLU -> register-resident delta recurrence -> RMSNormGated)
     void encode_gdn_core(
         void* mtl_encoder_raw,
