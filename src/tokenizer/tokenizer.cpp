@@ -54,6 +54,8 @@ void decode_base64(std::string_view b64, std::vector<uint8_t>& out) {
 }
 
 // Decode one UTF-8 codepoint starting at `pos`; advances `next_pos`.
+// Validates continuation bytes, rejects overlong encodings, UTF-16 surrogates,
+// and codepoints > U+10FFFF; invalid sequences consume 1 byte and return U+FFFD.
 inline uint32_t decode_utf8(std::string_view s, size_t pos, size_t& next_pos) noexcept {
     const unsigned char c0 = static_cast<unsigned char>(s[pos]);
     if (c0 < 0x80u) {
@@ -61,21 +63,44 @@ inline uint32_t decode_utf8(std::string_view s, size_t pos, size_t& next_pos) no
         return c0;
     }
     if ((c0 & 0xE0u) == 0xC0u && pos + 1 < s.size()) {
-        next_pos = pos + 2;
-        return ((c0 & 0x1Fu) << 6) | (static_cast<unsigned char>(s[pos + 1]) & 0x3Fu);
+        const unsigned char c1 = static_cast<unsigned char>(s[pos + 1]);
+        if ((c1 & 0xC0u) == 0x80u) {
+            const uint32_t cp = ((c0 & 0x1Fu) << 6) | (c1 & 0x3Fu);
+            if (cp >= 0x80u) {
+                next_pos = pos + 2;
+                return cp;
+            }
+        }
+        next_pos = pos + 1;
+        return 0xFFFDu;
     }
     if ((c0 & 0xF0u) == 0xE0u && pos + 2 < s.size()) {
-        next_pos = pos + 3;
-        return ((c0 & 0x0Fu) << 12) |
-               ((static_cast<unsigned char>(s[pos + 1]) & 0x3Fu) << 6) |
-               (static_cast<unsigned char>(s[pos + 2]) & 0x3Fu);
+        const unsigned char c1 = static_cast<unsigned char>(s[pos + 1]);
+        const unsigned char c2 = static_cast<unsigned char>(s[pos + 2]);
+        if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u) {
+            const uint32_t cp = ((c0 & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
+            if (cp >= 0x800u && (cp < 0xD800u || cp > 0xDFFFu)) {
+                next_pos = pos + 3;
+                return cp;
+            }
+        }
+        next_pos = pos + 1;
+        return 0xFFFDu;
     }
     if ((c0 & 0xF8u) == 0xF0u && pos + 3 < s.size()) {
-        next_pos = pos + 4;
-        return ((c0 & 0x07u) << 18) |
-               ((static_cast<unsigned char>(s[pos + 1]) & 0x3Fu) << 12) |
-               ((static_cast<unsigned char>(s[pos + 2]) & 0x3Fu) << 6) |
-               (static_cast<unsigned char>(s[pos + 3]) & 0x3Fu);
+        const unsigned char c1 = static_cast<unsigned char>(s[pos + 1]);
+        const unsigned char c2 = static_cast<unsigned char>(s[pos + 2]);
+        const unsigned char c3 = static_cast<unsigned char>(s[pos + 3]);
+        if ((c1 & 0xC0u) == 0x80u && (c2 & 0xC0u) == 0x80u && (c3 & 0xC0u) == 0x80u) {
+            const uint32_t cp = ((c0 & 0x07u) << 18) | ((c1 & 0x3Fu) << 12) |
+                                ((c2 & 0x3Fu) << 6) | (c3 & 0x3Fu);
+            if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                next_pos = pos + 4;
+                return cp;
+            }
+        }
+        next_pos = pos + 1;
+        return 0xFFFDu;
     }
     next_pos = pos + 1;
     return 0xFFFDu;
@@ -210,30 +235,42 @@ size_t next_qwen4_piece_end(std::string_view s, size_t pos) noexcept {
 } // namespace
 
 void Qwen4Tokenizer::insert_rank(std::string_view bytes, int32_t rank) {
+    if (hash_table_.empty() || rank < 0) {
+        throw std::runtime_error("Qwen4Tokenizer::insert_rank invalid table state or negative rank");
+    }
     const uint64_t h = hash_bytes(bytes);
     uint32_t idx = static_cast<uint32_t>(h) & hash_mask_;
-    while (hash_table_[idx].rank >= 0) {
+    const size_t cap = hash_table_.size();
+    for (size_t probes = 0; probes < cap; ++probes) {
+        if (hash_table_[idx].rank < 0) {
+            hash_table_[idx].hash = h;
+            hash_table_[idx].rank = rank;
+            return;
+        }
         idx = (idx + 1u) & hash_mask_;
     }
-    hash_table_[idx].hash = h;
-    hash_table_[idx].rank = rank;
+    throw std::runtime_error("Qwen4Tokenizer hash table capacity exceeded");
 }
 
 int32_t Qwen4Tokenizer::lookup_rank(std::string_view bytes) const noexcept {
+    if (hash_table_.empty()) return -1;
     const uint64_t h = hash_bytes(bytes);
     uint32_t idx = static_cast<uint32_t>(h) & hash_mask_;
-    while (true) {
+    const size_t cap = hash_table_.size();
+    for (size_t probes = 0; probes < cap; ++probes) {
         const auto& slot = hash_table_[idx];
         if (slot.rank < 0) return -1;
         if (slot.hash == h) {
             const auto& sl = id_to_slice_[static_cast<size_t>(slot.rank)];
             if (sl.length == bytes.size() &&
-                std::memcmp(byte_pool_.data() + sl.offset, bytes.data(), sl.length) == 0) {
+                (sl.length == 0 ||
+                 std::memcmp(byte_pool_.data() + sl.offset, bytes.data(), sl.length) == 0)) {
                 return slot.rank;
             }
         }
         idx = (idx + 1u) & hash_mask_;
     }
+    return -1;
 }
 
 void Qwen4Tokenizer::load(const std::filesystem::path& model_dir) {
@@ -251,102 +288,165 @@ void Qwen4Tokenizer::load(const std::filesystem::path& model_dir) {
     id_to_slice_.clear();
     id_to_slice_.reserve(kExpectedVocabSize);
 
-    // 1M-slot open-addressing hash table (load factor ~0.24 for 248k tokens -> ~1.15 probes)
-    constexpr uint32_t kTableSize = 1u << 20;
-    hash_table_.assign(kTableSize, HashSlot{0, -1});
-    hash_mask_ = kTableSize - 1u;
+    // 1M-slot open-addressing hash table (load factor ~0.24 for 248k tokens -> ~1.15 probes).
+    // Dynamically doubles if load factor would exceed 0.50 so open-addressing never saturates.
+    constexpr uint32_t kInitialTableSize = 1u << 20;
+    constexpr uint32_t kMaxTableSize = 1u << 25;     // Up to 16M tokens at <= 0.50 load factor
+    constexpr int32_t kMaxSupportedRank = (1 << 24) - kNumReservedSpecial - 1;
+    hash_table_.assign(kInitialTableSize, HashSlot{0, -1});
+    hash_mask_ = kInitialTableSize - 1u;
 
-    std::vector<uint8_t> tmp_bytes;
-    tmp_bytes.reserve(64);
-    size_t pos = 0;
-    const size_t len = content.size();
-    int32_t max_rank = -1;
-
-    while (pos < len) {
-        size_t eol = content.find('\n', pos);
-        if (eol == std::string::npos) eol = len;
-        size_t line_end = eol;
-        if (line_end > pos && content[line_end - 1] == '\r') --line_end;
-        if (line_end > pos) {
-            std::string_view line(content.data() + pos, line_end - pos);
-            size_t sp = line.find(' ');
-            if (sp == std::string_view::npos) {
-                throw std::runtime_error("Malformed line in tiktoken.model");
-            }
-            std::string_view b64 = line.substr(0, sp);
-            int32_t rank = std::stoi(std::string(line.substr(sp + 1)));
-            decode_base64(b64, tmp_bytes);
-
-            if (static_cast<size_t>(rank) >= id_to_slice_.size()) {
-                id_to_slice_.resize(static_cast<size_t>(rank) + 1);
-            }
-            const uint32_t off = static_cast<uint32_t>(byte_pool_.size());
-            const uint32_t blen = static_cast<uint32_t>(tmp_bytes.size());
-            byte_pool_.insert(byte_pool_.end(), tmp_bytes.begin(), tmp_bytes.end());
-            id_to_slice_[static_cast<size_t>(rank)] = ByteSlice{off, blen};
-            insert_rank(std::string_view(reinterpret_cast<const char*>(byte_pool_.data() + off), blen), rank);
-            if (rank > max_rank) max_rank = rank;
+    auto grow_hash_table = [&]() {
+        const size_t old_size = hash_table_.size();
+        if (old_size >= kMaxTableSize) {
+            throw std::runtime_error("tiktoken.model exceeds maximum supported vocabulary size");
         }
-        pos = eol + 1;
-    }
+        const uint32_t new_size = static_cast<uint32_t>(old_size * 2u);
+        const uint32_t new_mask = new_size - 1u;
+        std::vector<HashSlot> next_table(new_size, HashSlot{0, -1});
+        for (const auto& slot : hash_table_) {
+            if (slot.rank < 0) continue;
+            uint32_t idx = static_cast<uint32_t>(slot.hash) & new_mask;
+            while (next_table[idx].rank >= 0) {
+                idx = (idx + 1u) & new_mask;
+            }
+            next_table[idx] = slot;
+        }
+        hash_table_ = std::move(next_table);
+        hash_mask_ = new_mask;
+    };
 
-    num_base_tokens_ = max_rank + 1;
-    const int32_t final_vocab = num_base_tokens_ + kNumReservedSpecial;
-    id_to_slice_.resize(static_cast<size_t>(final_vocab));
+    try {
+        std::vector<uint8_t> tmp_bytes;
+        tmp_bytes.reserve(64);
+        size_t pos = 0;
+        const size_t len = content.size();
+        int32_t max_rank = -1;
+        size_t hash_entries = 0;
 
-    // Parse known special tokens from tokenizer_config.json
-    std::unordered_map<int32_t, std::string> known_specials;
-    const auto cfg_path = model_dir / "tokenizer_config.json";
-    if (std::filesystem::exists(cfg_path)) {
-        std::ifstream cfs(cfg_path);
-        std::ostringstream oss;
-        oss << cfs.rdbuf();
-        JsonValue cfg = JsonValue::parse(oss.str());
-        if (const auto* atd = cfg.find("added_tokens_decoder"); atd && atd->is_object()) {
-            for (const auto& [id_str, val] : atd->as_object()) {
-                int32_t tid = std::stoi(id_str);
-                if (const auto* c = val.find("content"); c && c->is_string()) {
-                    known_specials[tid] = c->as_string();
+        while (pos < len) {
+            size_t eol = content.find('\n', pos);
+            if (eol == std::string::npos) eol = len;
+            size_t line_end = eol;
+            if (line_end > pos && content[line_end - 1] == '\r') --line_end;
+            if (line_end > pos) {
+                std::string_view line(content.data() + pos, line_end - pos);
+                size_t sp = line.find(' ');
+                if (sp == std::string_view::npos) {
+                    throw std::runtime_error("Malformed line in tiktoken.model");
+                }
+                std::string_view b64 = line.substr(0, sp);
+                const std::string rank_str(line.substr(sp + 1));
+                size_t parsed = 0;
+                const long long rank_ll = std::stoll(rank_str, &parsed);
+                if (parsed != rank_str.size() || rank_ll < 0 || rank_ll > kMaxSupportedRank) {
+                    throw std::runtime_error("Out-of-range or invalid rank in tiktoken.model: " + rank_str);
+                }
+                const int32_t rank = static_cast<int32_t>(rank_ll);
+                decode_base64(b64, tmp_bytes);
+
+                if (tmp_bytes.size() > std::numeric_limits<uint32_t>::max() ||
+                    byte_pool_.size() > std::numeric_limits<uint32_t>::max() - tmp_bytes.size()) {
+                    throw std::runtime_error("tiktoken.model byte pool exceeds 4 GiB limit");
+                }
+
+                if (static_cast<size_t>(rank) >= id_to_slice_.size()) {
+                    id_to_slice_.resize(static_cast<size_t>(rank) + 1);
+                }
+                const uint32_t off = static_cast<uint32_t>(byte_pool_.size());
+                const uint32_t blen = static_cast<uint32_t>(tmp_bytes.size());
+                byte_pool_.insert(byte_pool_.end(), tmp_bytes.begin(), tmp_bytes.end());
+                id_to_slice_[static_cast<size_t>(rank)] = ByteSlice{off, blen};
+
+                if ((hash_entries + 1u) * 2u > hash_table_.size()) {
+                    grow_hash_table();
+                }
+                insert_rank(std::string_view(reinterpret_cast<const char*>(byte_pool_.data() + off), blen), rank);
+                ++hash_entries;
+                if (rank > max_rank) max_rank = rank;
+            }
+            pos = eol + 1;
+        }
+
+        if (max_rank < 0) {
+            throw std::runtime_error("tiktoken.model contains no valid tokens");
+        }
+
+        num_base_tokens_ = max_rank + 1;
+        const int32_t final_vocab = num_base_tokens_ + kNumReservedSpecial;
+        id_to_slice_.resize(static_cast<size_t>(final_vocab));
+
+        // Parse known special tokens from tokenizer_config.json
+        std::unordered_map<int32_t, std::string> known_specials;
+        const auto cfg_path = model_dir / "tokenizer_config.json";
+        if (std::filesystem::exists(cfg_path)) {
+            std::ifstream cfs(cfg_path);
+            std::ostringstream oss;
+            oss << cfs.rdbuf();
+            JsonValue cfg = JsonValue::parse(oss.str());
+            if (const auto* atd = cfg.find("added_tokens_decoder"); atd && atd->is_object()) {
+                for (const auto& [id_str, val] : atd->as_object()) {
+                    size_t parsed = 0;
+                    const long long tid_ll = std::stoll(id_str, &parsed);
+                    if (parsed != id_str.size() || tid_ll < 0 || tid_ll >= final_vocab) continue;
+                    const int32_t tid = static_cast<int32_t>(tid_ll);
+                    if (const auto* c = val.find("content"); c && c->is_string()) {
+                        known_specials[tid] = c->as_string();
+                    }
                 }
             }
         }
-    }
 
-    special_map_.clear();
-    std::memset(special_lead_bitmap_, 0, sizeof(special_lead_bitmap_));
-    for (auto& v : specials_by_lead_) v.clear();
+        special_map_.clear();
+        std::memset(special_lead_bitmap_, 0, sizeof(special_lead_bitmap_));
+        for (auto& v : specials_by_lead_) v.clear();
 
-    for (int32_t tid = num_base_tokens_; tid < final_vocab; ++tid) {
-        std::string text;
-        auto it = known_specials.find(tid);
-        if (it != known_specials.end()) {
-            text = it->second;
-        } else {
-            text = "<|reserved_token_" + std::to_string(tid) + "|>";
+        for (int32_t tid = num_base_tokens_; tid < final_vocab; ++tid) {
+            std::string text;
+            auto it = known_specials.find(tid);
+            if (it != known_specials.end()) {
+                text = it->second;
+            } else {
+                text = "<|reserved_token_" + std::to_string(tid) + "|>";
+            }
+            if (text.size() > std::numeric_limits<uint32_t>::max() ||
+                byte_pool_.size() > std::numeric_limits<uint32_t>::max() - text.size()) {
+                throw std::runtime_error("Tokenizer byte pool exceeds 4 GiB limit");
+            }
+            const uint32_t off = static_cast<uint32_t>(byte_pool_.size());
+            const uint32_t blen = static_cast<uint32_t>(text.size());
+            byte_pool_.insert(byte_pool_.end(), text.begin(), text.end());
+            id_to_slice_[static_cast<size_t>(tid)] = ByteSlice{off, blen};
+
+            special_map_[text] = tid;
+            if (!text.empty()) {
+                unsigned char lead = static_cast<unsigned char>(text[0]);
+                special_lead_bitmap_[lead >> 6] |= (1ull << (lead & 63));
+                specials_by_lead_[lead].emplace_back(std::move(text), tid);
+            }
         }
-        const uint32_t off = static_cast<uint32_t>(byte_pool_.size());
-        const uint32_t blen = static_cast<uint32_t>(text.size());
-        byte_pool_.insert(byte_pool_.end(), text.begin(), text.end());
-        id_to_slice_[static_cast<size_t>(tid)] = ByteSlice{off, blen};
 
-        special_map_[text] = tid;
-        if (!text.empty()) {
-            unsigned char lead = static_cast<unsigned char>(text[0]);
-            special_lead_bitmap_[lead >> 6] |= (1ull << (lead & 63));
-            specials_by_lead_[lead].emplace_back(std::move(text), tid);
+        // Sort special tokens per leading byte longest-first for greedy prefix match
+        for (auto& vec : specials_by_lead_) {
+            std::sort(vec.begin(), vec.end(), [](const auto& a, const auto& b) {
+                return a.first.size() > b.first.size();
+            });
         }
-    }
 
-    // Sort special tokens per leading byte longest-first for greedy prefix match
-    for (auto& vec : specials_by_lead_) {
-        std::sort(vec.begin(), vec.end(), [](const auto& a, const auto& b) {
-            return a.first.size() > b.first.size();
-        });
+        if (int32_t id = find_special("<|im_end|>"); id >= 0) { eos_id_ = id; im_end_id_ = id; }
+        if (int32_t id = find_special("<|im_start|>"); id >= 0) im_start_id_ = id;
+        if (int32_t id = find_special("<|endoftext|>"); id >= 0) pad_id_ = id;
+    } catch (...) {
+        byte_pool_.clear();
+        id_to_slice_.clear();
+        hash_table_.clear();
+        hash_mask_ = 0;
+        special_map_.clear();
+        std::memset(special_lead_bitmap_, 0, sizeof(special_lead_bitmap_));
+        for (auto& v : specials_by_lead_) v.clear();
+        num_base_tokens_ = 0;
+        throw;
     }
-
-    if (int32_t id = find_special("<|im_end|>"); id >= 0) { eos_id_ = id; im_end_id_ = id; }
-    if (int32_t id = find_special("<|im_start|>"); id >= 0) im_start_id_ = id;
-    if (int32_t id = find_special("<|endoftext|>"); id >= 0) pad_id_ = id;
 
     const auto t1 = std::chrono::steady_clock::now();
     last_load_ms_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -360,6 +460,10 @@ int32_t Qwen4Tokenizer::find_special(std::string_view s) const noexcept {
 std::string_view Qwen4Tokenizer::token_bytes(int32_t id) const noexcept {
     if (id < 0 || static_cast<size_t>(id) >= id_to_slice_.size()) return {};
     const auto& sl = id_to_slice_[static_cast<size_t>(id)];
+    if (sl.length == 0 ||
+        static_cast<size_t>(sl.offset) + static_cast<size_t>(sl.length) > byte_pool_.size()) {
+        return {};
+    }
     return std::string_view(reinterpret_cast<const char*>(byte_pool_.data() + sl.offset), sl.length);
 }
 
@@ -425,6 +529,7 @@ void Qwen4Tokenizer::bpe_encode_piece(std::string_view piece, std::vector<int32_
 
         for (size_t i = 0; i < count; ++i) {
             int32_t r = lookup_rank(piece.substr(starts[i], starts[i + 1] - starts[i]));
+            if (r < 0) throw std::runtime_error("Token piece missing from BPE vocab");
             out.push_back(r);
         }
         return;
@@ -496,7 +601,9 @@ void Qwen4Tokenizer::bpe_encode_piece(std::string_view piece, std::vector<int32_
 
     for (int32_t cur = 0; cur >= 0; cur = nodes[static_cast<size_t>(cur)].next) {
         const auto& nd = nodes[static_cast<size_t>(cur)];
-        out.push_back(lookup_rank(piece.substr(nd.start, nd.end - nd.start)));
+        int32_t r = lookup_rank(piece.substr(nd.start, nd.end - nd.start));
+        if (r < 0) throw std::runtime_error("Token piece missing from BPE vocab");
+        out.push_back(r);
     }
 }
 
@@ -511,6 +618,9 @@ void Qwen4Tokenizer::encode_ordinary(std::string_view text, std::vector<int32_t>
 }
 
 std::vector<int32_t> Qwen4Tokenizer::encode(std::string_view text, bool allow_special) const {
+    if (hash_table_.empty()) {
+        throw std::runtime_error("Qwen4Tokenizer::encode called before load()");
+    }
     std::vector<int32_t> out;
     out.reserve(text.size() / 3 + 8);
     if (!allow_special) {
@@ -557,8 +667,10 @@ std::string Qwen4Tokenizer::decode(const std::vector<int32_t>& ids, bool skip_sp
     out.reserve(ids.size() * 4);
     for (int32_t id : ids) {
         if (skip_special && is_special(id)) continue;
-        std::string_view b = token_bytes(id);
-        out.append(b.data(), b.size());
+        std::string_view piece = token_bytes(id);
+        if (!piece.empty()) {
+            out.append(piece.data(), piece.size());
+        }
     }
     return out;
 }

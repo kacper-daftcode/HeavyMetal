@@ -82,6 +82,8 @@ public:
         as_array().push_back(std::move(val));
     }
 
+    static constexpr int kMaxDepth = 128;
+
     static JsonValue parse(std::string_view text);
     std::string dump(int indent = 2) const;
 

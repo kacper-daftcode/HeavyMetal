@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -10,11 +11,13 @@ namespace {
 
 class Parser {
 public:
+    static constexpr int kMaxDepth = JsonValue::kMaxDepth;
+
     explicit Parser(std::string_view src) : s_(src) {}
 
     JsonValue parse_root() {
         skip_ws();
-        JsonValue v = parse_value();
+        JsonValue v = parse_value(0);
         skip_ws();
         if (pos_ != s_.size()) {
             throw std::runtime_error("Trailing characters in JSON");
@@ -43,11 +46,14 @@ private:
         return c;
     }
 
-    JsonValue parse_value() {
+    JsonValue parse_value(int depth) {
+        if (depth > kMaxDepth) {
+            throw std::runtime_error("JSON nesting depth exceeded");
+        }
         skip_ws();
         char c = peek();
-        if (c == '{') return parse_object();
-        if (c == '[') return parse_array();
+        if (c == '{') return parse_object(depth);
+        if (c == '[') return parse_array(depth);
         if (c == '"') return JsonValue(parse_string());
         if (c == 't') { expect("true"); return JsonValue(true); }
         if (c == 'f') { expect("false"); return JsonValue(false); }
@@ -113,10 +119,18 @@ private:
                     case 't': out.push_back('\t'); break;
                     case 'u': {
                         uint32_t cp = parse_hex4();
-                        if (cp >= 0xD800u && cp <= 0xDBFFu && pos_ + 1 < s_.size() && s_[pos_] == '\\' && s_[pos_ + 1] == 'u') {
+                        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                            if (pos_ + 1 >= s_.size() || s_[pos_] != '\\' || s_[pos_ + 1] != 'u') {
+                                throw std::runtime_error("Unpaired high UTF-16 surrogate in JSON string");
+                            }
                             pos_ += 2;
                             uint32_t lo = parse_hex4();
+                            if (lo < 0xDC00u || lo > 0xDFFFu) {
+                                throw std::runtime_error("Invalid low UTF-16 surrogate in JSON string");
+                            }
                             cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                            throw std::runtime_error("Unpaired low UTF-16 surrogate in JSON string");
                         }
                         append_utf8(out, cp);
                         break;
@@ -162,13 +176,16 @@ private:
         return JsonValue(dv);
     }
 
-    JsonValue parse_array() {
+    JsonValue parse_array(int depth) {
+        if (depth >= kMaxDepth) {
+            throw std::runtime_error("JSON nesting depth exceeded");
+        }
         get(); // '['
         JsonValue::Array arr;
         skip_ws();
         if (peek() == ']') { ++pos_; return JsonValue(std::move(arr)); }
         for (;;) {
-            arr.push_back(parse_value());
+            arr.push_back(parse_value(depth + 1));
             skip_ws();
             char c = get();
             if (c == ']') break;
@@ -177,7 +194,10 @@ private:
         return JsonValue(std::move(arr));
     }
 
-    JsonValue parse_object() {
+    JsonValue parse_object(int depth) {
+        if (depth >= kMaxDepth) {
+            throw std::runtime_error("JSON nesting depth exceeded");
+        }
         get(); // '{'
         JsonValue::Object obj;
         skip_ws();
@@ -187,7 +207,7 @@ private:
             std::string key = parse_string();
             skip_ws();
             if (get() != ':') throw std::runtime_error("Expected ':' in JSON object");
-            JsonValue val = parse_value();
+            JsonValue val = parse_value(depth + 1);
             obj.emplace_back(std::move(key), std::move(val));
             skip_ws();
             char c = get();
@@ -227,8 +247,13 @@ void dump_impl(const JsonValue& v, std::string& out, int indent, int depth) {
     if (v.is_bool()) { out += (v.as_bool() ? "true" : "false"); return; }
     if (v.is_int()) { out += std::to_string(v.as_int()); return; }
     if (v.is_double()) {
+        const double dv = v.as_double();
+        if (!std::isfinite(dv)) {
+            out += "null";
+            return;
+        }
         char buf[64];
-        std::snprintf(buf, sizeof(buf), "%.17g", v.as_double());
+        std::snprintf(buf, sizeof(buf), "%.17g", dv);
         out += buf;
         return;
     }

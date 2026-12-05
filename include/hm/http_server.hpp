@@ -76,6 +76,9 @@ struct ChatCompletionRequest {
     // backends can detect client disconnect even during prefill or buffering.
     std::function<bool()> poll_disconnected;
 
+    bool allow_local_file_images = false;
+    size_t max_local_image_bytes = 32ull * 1024ull * 1024ull;
+
     // Build a ChatTemplateRequest ready for Qwen4ChatRenderer::render_tokens().
     ChatTemplateRequest to_chat_template_request(bool add_generation_prompt = true) const {
         ChatTemplateRequest r;
@@ -85,6 +88,8 @@ struct ChatCompletionRequest {
         r.enable_thinking = enable_thinking;
         r.reasoning_effort = reasoning_effort;
         r.preserve_thinking = preserve_thinking;
+        r.allow_local_file_images = allow_local_file_images;
+        r.max_local_image_bytes = max_local_image_bytes;
         return r;
     }
 };
@@ -141,8 +146,12 @@ struct HttpServerConfig {
     size_t max_body_bytes = 64ull * 1024ull * 1024ull; // 64 MiB (base64 images + 1M-token prompts)
     size_t max_header_bytes = 64ull * 1024ull;         // 64 KiB
     int keep_alive_timeout_ms = 5000;                  // idle timeout between keep-alive requests
-    int read_timeout_ms = 30000;                       // timeout while reading an active request
+    int read_timeout_ms = 30000;                       // total header+body deadline while reading an active request
+    int write_timeout_ms = 5000;                       // send progress stall timeout
     int listen_backlog = 128;
+    size_t max_pending_connections = 256;              // cap on queued accepted sockets
+    bool allow_local_file_images = false;              // LFI protection: disable file:// and /path over HTTP by default
+    size_t max_local_image_bytes = 32ull * 1024ull * 1024ull; // 32 MiB cap for local image files
 };
 
 // Native C++20 multi-threaded POSIX TCP HTTP/1.1 + SSE OpenAI-compatible server.
@@ -171,7 +180,9 @@ public:
     // Parse & validate an OpenAI POST /v1/chat/completions JSON body (also exposed for testing).
     static ChatCompletionRequest parse_chat_completion_request(
         const JsonValue& body,
-        const std::string& default_model_id
+        const std::string& default_model_id,
+        bool allow_local_files = true,
+        size_t max_local_image_bytes = 32ull * 1024ull * 1024ull
     );
 
 private:
@@ -222,6 +233,11 @@ private:
     std::atomic<uint64_t> total_requests_{0};
     std::atomic<uint64_t> total_prompt_tokens_{0};
     std::atomic<uint64_t> total_completion_tokens_{0};
+
+    std::mutex lifecycle_mu_;
+    std::mutex state_mu_;
+    std::condition_variable state_cv_;
+    bool accept_exited_ = true;
 
     std::mutex queue_mu_;
     std::condition_variable queue_cv_;

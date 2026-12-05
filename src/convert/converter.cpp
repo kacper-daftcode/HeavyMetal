@@ -4,10 +4,13 @@
 #include "hm/safetensors.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <fcntl.h>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -25,6 +28,9 @@ void pwrite_all(int fd, const void* buf, size_t nbytes, uint64_t offset) {
         if (r < 0) {
             if (errno == EINTR) continue;
             throw std::runtime_error(std::string("pwrite failed: ") + std::strerror(errno));
+        }
+        if (r == 0) {
+            throw std::runtime_error("pwrite returned 0 bytes (unexpected short write)");
         }
         written += static_cast<size_t>(r);
     }
@@ -47,6 +53,7 @@ int open_output_file(const std::filesystem::path& path, uint64_t total_size) {
 struct WorkChunk {
     size_t plan_idx = 0;
     size_t src_sub_idx = 0;      // Index into item.src_names (for fused tensors)
+    size_t src_tensor_id = 0;    // Unique ID per source tensor for deferred page-cache release
     size_t row_begin = 0;        // Row slice within that source tensor
     size_t row_count = 0;
     uint64_t dst_row_offset = 0; // Starting row index in the destination tensor
@@ -151,6 +158,8 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
     // Build parallel work queue for weights.hmq
     std::vector<WorkChunk> chunks;
     chunks.reserve(4096);
+    std::vector<uint32_t> src_tensor_chunk_counts;
+    src_tensor_chunk_counts.reserve(plan.size() * 2);
     for (size_t i = 0; i < plan.size(); ++i) {
         const auto& item = plan[i];
         if (item.dst_file != "weights.hmq") continue;
@@ -161,11 +170,14 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
             for (size_t s = 0; s < item.src_names.size(); ++s) {
                 const auto& sm = reader.metadata().at(item.src_names[s]);
                 const size_t nrows = static_cast<size_t>(sm.shape[0]);
-                chunks.push_back({i, s, 0, nrows, dst_row});
+                const size_t tid = src_tensor_chunk_counts.size();
+                src_tensor_chunk_counts.push_back(1);
+                chunks.push_back({i, s, tid, 0, nrows, dst_row});
                 dst_row += nrows;
             }
         } else {
             const auto& entry = manifest.tensors[i];
+            const size_t tid = src_tensor_chunk_counts.size();
             if (entry.is_quantized()) {
                 const size_t K = static_cast<size_t>(entry.shape.back());
                 const size_t total_rows = static_cast<size_t>(entry.numel() / static_cast<int64_t>(K));
@@ -177,15 +189,25 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
                 } else if (total_rows > 16384) {
                     chunk_rows = 8192;
                 }
+                uint32_t nchunks = 0;
                 for (size_t r0 = 0; r0 < total_rows; r0 += chunk_rows) {
                     size_t rc = std::min(chunk_rows, total_rows - r0);
-                    chunks.push_back({i, 0, r0, rc, r0});
+                    chunks.push_back({i, 0, tid, r0, rc, r0});
+                    ++nchunks;
                 }
+                src_tensor_chunk_counts.push_back(nchunks);
             } else {
                 // Non-quantized single tensor copied directly
-                chunks.push_back({i, 0, 0, 0, 0});
+                src_tensor_chunk_counts.push_back(1);
+                chunks.push_back({i, 0, tid, 0, 0, 0});
             }
         }
+    }
+
+    auto remaining_src_chunks =
+        std::make_unique<std::atomic<uint32_t>[]>(src_tensor_chunk_counts.size());
+    for (size_t i = 0; i < src_tensor_chunk_counts.size(); ++i) {
+        remaining_src_chunks[i].store(src_tensor_chunk_counts[i], std::memory_order_relaxed);
     }
 
     // Write weights.hmq in parallel
@@ -195,6 +217,7 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
 
     std::atomic<size_t> next_chunk{0};
     std::atomic<size_t> done_chunks{0};
+    std::atomic<bool> has_err{false};
     std::mutex err_mtx;
     std::exception_ptr first_err = nullptr;
 
@@ -203,7 +226,7 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
         std::vector<AffineScaleBias> sb_buf;
 
         while (true) {
-            if (first_err) return;
+            if (has_err.load(std::memory_order_acquire)) return;
             const size_t ci = next_chunk.fetch_add(1, std::memory_order_relaxed);
             if (ci >= chunks.size()) break;
 
@@ -215,6 +238,11 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
                 const TensorView tv = reader.get_tensor(src_name);
 
                 if (entry.is_quantized()) {
+                    if (tv.dtype != DType::BF16) {
+                        throw std::runtime_error("Expected BF16 source tensor for quantization: " +
+                                                 src_name + " (got " +
+                                                 std::string(dtype_name(tv.dtype)) + ")");
+                    }
                     const size_t K = static_cast<size_t>(entry.shape.back());
                     const size_t groups_per_row = K / kGroupSize;
                     const size_t grp_bytes = (entry.dtype == DType::AFFINE6_G64)
@@ -222,6 +250,10 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
                                                  : kAffine8GroupBytes;
                     const size_t out_q_bytes = ch.row_count * groups_per_row * grp_bytes;
                     const size_t out_sb_count = ch.row_count * groups_per_row;
+                    if ((ch.row_begin + ch.row_count) * K * sizeof(bf16_t) > tv.nbytes) {
+                        throw std::runtime_error("Source tensor byte size too small for slice: " +
+                                                 src_name);
+                    }
 
                     q_buf.resize(out_q_bytes);
                     sb_buf.resize(out_sb_count);
@@ -240,15 +272,28 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
                 } else {
                     if (item.src_names.size() > 1) {
                         // Fused BF16 along axis 0
+                        if (tv.dtype != DType::BF16) {
+                            throw std::runtime_error("Expected BF16 source tensor for fused copy: " +
+                                                     src_name + " (got " +
+                                                     std::string(dtype_name(tv.dtype)) + ")");
+                        }
                         const size_t K = static_cast<size_t>(entry.shape.back());
                         const uint64_t dst_off = entry.data_offset + ch.dst_row_offset * K * 2;
                         pwrite_all(wfd, tv.data, tv.nbytes, dst_off);
                     } else {
+                        if (tv.dtype != entry.dtype) {
+                            throw std::runtime_error("DType mismatch on raw copy for: " + entry.name);
+                        }
                         if (tv.nbytes != entry.data_bytes) {
                             throw std::runtime_error("Byte size mismatch on raw copy for: " + entry.name);
                         }
                         pwrite_all(wfd, tv.data, tv.nbytes, entry.data_offset);
                     }
+                }
+
+                // Drop source tensor pages from OS page cache once its final chunk finishes.
+                if (remaining_src_chunks[ch.src_tensor_id].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    reader.release_tensor_pages(src_name);
                 }
 
                 const size_t d = done_chunks.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -260,6 +305,7 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
             } catch (...) {
                 std::lock_guard<std::mutex> lk(err_mtx);
                 if (!first_err) first_err = std::current_exception();
+                has_err.store(true, std::memory_order_release);
                 return;
             }
         }
@@ -285,7 +331,12 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
     hdr.tensor_align = static_cast<uint32_t>(kTensorAlign);
     hdr.tensor_count = manifest.tensors.size();
     hdr.payload_bytes = total_weights_bytes;
-    pwrite_all(wfd, &hdr, sizeof(hdr), 0);
+    try {
+        pwrite_all(wfd, &hdr, sizeof(hdr), 0);
+    } catch (...) {
+        ::close(wfd);
+        throw;
+    }
     ::close(wfd);
 
     const auto t_w1 = std::chrono::steady_clock::now();
@@ -328,11 +379,12 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
         std::atomic<size_t> next_shard{0};
         std::atomic<size_t> done_shards{0};
         first_err = nullptr;
+        has_err.store(false, std::memory_order_relaxed);
 
         auto ple_worker = [&]() {
             constexpr size_t kCopyBlock = 16 * 1024 * 1024; // 16 MiB
             while (true) {
-                if (first_err) return;
+                if (has_err.load(std::memory_order_acquire)) return;
                 size_t si = next_shard.fetch_add(1, std::memory_order_relaxed);
                 if (si >= ple_item.src_names.size()) break;
                 try {
@@ -357,6 +409,7 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
                 } catch (...) {
                     std::lock_guard<std::mutex> lk(err_mtx);
                     if (!first_err) first_err = std::current_exception();
+                    has_err.store(true, std::memory_order_release);
                     return;
                 }
             }

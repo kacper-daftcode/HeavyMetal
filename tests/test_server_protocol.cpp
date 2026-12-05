@@ -821,6 +821,86 @@ void test_stream_parser_and_detector_parity() {
         auto di2 = p_inc.finish();
         CHECK_EQ(di1.content + di2.content, std::string("Before"));
         CHECK_EQ(di1.tool_calls.size() + di2.tool_calls.size(), static_cast<size_t>(0));
+
+        // 2c-ext. False-positive <tool_call> in prose MUST NOT be swallowed and MUST arrive in content!
+        {
+            const std::string prose1 = "Use <tool_call> tags in XML like this.";
+            auto mp1 = hm::Qwen4StreamParser::parse_complete(prose1, ccfg);
+            CHECK_EQ(mp1.content, prose1);
+            CHECK_EQ(mp1.tool_calls.size(), static_cast<size_t>(0));
+
+            // Also verify byte-by-byte streaming for false-positive <tool_call> in prose
+            hm::Qwen4StreamParser ps1(ccfg);
+            std::string acc1;
+            size_t tc_cnt1 = 0;
+            for (char ch : prose1) {
+                auto d = ps1.feed(std::string_view(&ch, 1));
+                acc1 += d.content;
+                tc_cnt1 += d.tool_calls.size();
+            }
+            auto tail1 = ps1.finish();
+            acc1 += tail1.content;
+            tc_cnt1 += tail1.tool_calls.size();
+            CHECK_EQ(acc1, prose1);
+            CHECK_EQ(tc_cnt1, static_cast<size_t>(0));
+
+            // Newline after <tool_call> followed by non-function prose must also pass through cleanly
+            const std::string prose2 = "Use <tool_call>\nNot a function tag here.";
+            auto mp2 = hm::Qwen4StreamParser::parse_complete(prose2, ccfg);
+            CHECK_EQ(mp2.content, prose2);
+            CHECK_EQ(mp2.tool_calls.size(), static_cast<size_t>(0));
+        }
+
+        // Empty <parameter=x>\n</parameter> MUST parse cleanly as "" (both solo and followed by another param)
+        {
+            const std::string empty_param_xml =
+                "<tool_call>\n"
+                "<function=noop>\n"
+                "<parameter=x>\n"
+                "</parameter>\n"
+                "</function>\n"
+                "</tool_call>";
+            auto me = hm::Qwen4StreamParser::parse_complete(empty_param_xml, ccfg);
+            CHECK_EQ(me.content, std::string(""));
+            CHECK_EQ(me.tool_calls.size(), static_cast<size_t>(1));
+            if (me.tool_calls.size() == 1) {
+                CHECK_EQ(me.tool_calls[0].name, std::string("noop"));
+                hm::JsonValue args = hm::JsonValue::parse(me.tool_calls[0].arguments_json);
+                CHECK(args.at("x").is_string());
+                CHECK_EQ(args.at("x").as_string(), std::string(""));
+            }
+
+            // Byte-by-byte streaming + subsequent parameter after empty parameter
+            const std::string multi_empty_xml =
+                "<tool_call>\n"
+                "<function=noop>\n"
+                "<parameter=x>\n"
+                "</parameter>\n"
+                "<parameter=y>\n"
+                "42\n"
+                "</parameter>\n"
+                "</function>\n"
+                "</tool_call>";
+            hm::Qwen4StreamParser pe(ccfg);
+            std::string ec;
+            std::vector<hm::ToolCall> etcs;
+            for (char ch : multi_empty_xml) {
+                auto d = pe.feed(std::string_view(&ch, 1));
+                ec += d.content;
+                for (auto& tc : d.tool_calls) etcs.push_back(std::move(tc));
+            }
+            auto etail = pe.finish();
+            ec += etail.content;
+            for (auto& tc : etail.tool_calls) etcs.push_back(std::move(tc));
+            CHECK_EQ(ec, std::string(""));
+            CHECK_EQ(etcs.size(), static_cast<size_t>(1));
+            if (etcs.size() == 1) {
+                hm::JsonValue args = hm::JsonValue::parse(etcs[0].arguments_json);
+                CHECK(args.at("x").is_string());
+                CHECK_EQ(args.at("x").as_string(), std::string(""));
+                CHECK_EQ(args.at("y").as_int(), 42);
+            }
+        }
     }
 
     // 2d. Direct Python parity vs qwen4_detector.py (stubbing sglang base classes)
@@ -928,6 +1008,18 @@ public:
         m.mtp_accept_rate = 0.72;
         m.uptime_sec = 123.4;
         return m;
+    }
+
+    bool unload_if_idle() override {
+        if (mock_busy.load(std::memory_order_acquire)) {
+            return false;
+        }
+        mock_loaded.store(false, std::memory_order_release);
+        return true;
+    }
+
+    bool is_loaded() const noexcept override {
+        return mock_loaded.load(std::memory_order_acquire);
     }
 
     void run_chat_completion(
@@ -1051,6 +1143,8 @@ public:
     std::atomic<bool> cancelled_observed{false};
     std::atomic<bool> silent_cancel_observed{false};
     std::atomic<int> slow_chunks_emitted{0};
+    std::atomic<bool> mock_busy{false};
+    std::atomic<bool> mock_loaded{true};
 };
 
 void test_http_server_loopback(const hm::Qwen4Tokenizer* tok) {
@@ -1063,6 +1157,7 @@ void test_http_server_loopback(const hm::Qwen4Tokenizer* tok) {
     cfg.host = "127.0.0.1";
     cfg.port = 0; // ephemeral localhost port
     cfg.num_threads = 4;
+    CHECK(!cfg.allow_local_file_images); // LFI protection MUST be enabled by default!
 
     hm::HttpServer server(backend, cfg);
     server.start();
@@ -1114,6 +1209,7 @@ void test_http_server_loopback(const hm::Qwen4Tokenizer* tok) {
         CHECK(r_prom.body.find("heavymetal_mtp_accept_rate 0.72") != std::string::npos);
         CHECK(r_prom.body.find("heavymetal_l1_pages_used 42") != std::string::npos);
         CHECK(r_prom.body.find("heavymetal_l2_bytes 1048576") != std::string::npos);
+        CHECK(r_prom.body.find("heavymetal_engine_loaded 1") != std::string::npos);
 
         auto r_json = http_request(port, "GET", "/metrics?format=json");
         CHECK_EQ(r_json.status_code, 200);
@@ -1122,6 +1218,7 @@ void test_http_server_loopback(const hm::Qwen4Tokenizer* tok) {
         CHECK_EQ(mj.at("queued").as_int(), 1);
         CHECK_EQ(mj.at("l1_pages_used").as_int(), 42);
         CHECK_EQ(mj.at("l2_bytes").as_int(), 1048576);
+        CHECK_EQ(mj.at("engine_loaded").as_bool(), true);
         CHECK(mj.at("tok_s").as_double() > 198.0);
     }
 
@@ -1471,6 +1568,126 @@ void test_http_server_loopback(const hm::Qwen4Tokenizer* tok) {
         }
         CHECK(backend->silent_cancel_observed.load());
         std::printf("  silent prefill client disconnect detection OK\n");
+    }
+
+    // 3k. Security & Protocol Regression Tests (JSON nesting, chunked overflow, LFI block, /unload)
+    {
+        // 3k-1. JSON deep nesting (200 nested '[') rejected cleanly with HTTP 400 (no stack overflow!)
+        const std::string deep_json = std::string(200, '[') + std::string(200, ']');
+        bool parse_threw = false;
+        try {
+            (void)hm::JsonValue::parse(deep_json);
+        } catch (const std::runtime_error&) {
+            parse_threw = true;
+        }
+        CHECK(parse_threw);
+
+        auto r_nest = http_request(port, "POST", "/v1/chat/completions", deep_json);
+        CHECK_EQ(r_nest.status_code, 400);
+        CHECK(hm::JsonValue::parse(r_nest.body).find("error") != nullptr);
+
+        auto r_nest_open = http_request(port, "POST", "/v1/chat/completions", std::string(200, '['));
+        CHECK_EQ(r_nest_open.status_code, 400);
+        std::printf("  JSON deep nesting (200 '[') -> HTTP 400 OK\n");
+
+        // 3k-2. Chunked Transfer-Encoding integer overflow ("1\r\na\r\nffffffffffffffff\r\nXX") -> 413/400!
+        {
+            int fd = connect_loopback(port);
+            std::ostringstream raw;
+            raw << "POST /v1/chat/completions HTTP/1.1\r\n"
+                << "Host: 127.0.0.1:" << port << "\r\n"
+                << "Transfer-Encoding: chunked\r\n"
+                << "Content-Type: application/json\r\n"
+                << "Connection: close\r\n\r\n"
+                << "1\r\na\r\nffffffffffffffff\r\nXX";
+            write_all_fd(fd, raw.str());
+            std::string carry;
+            auto r_ovf = read_http_response_from_fd(fd, carry, false);
+            ::close(fd);
+            CHECK(r_ovf.status_code == 413 || r_ovf.status_code == 400);
+            CHECK(hm::JsonValue::parse(r_ovf.body).find("error") != nullptr);
+        }
+        {
+            int fd = connect_loopback(port);
+            std::ostringstream raw;
+            raw << "POST /v1/chat/completions HTTP/1.1\r\n"
+                << "Host: 127.0.0.1:" << port << "\r\n"
+                << "Transfer-Encoding: chunked\r\n"
+                << "Content-Type: application/json\r\n"
+                << "Connection: close\r\n\r\n"
+                << "1\r\na\r\n10000000000000000\r\nXX";
+            write_all_fd(fd, raw.str());
+            std::string carry;
+            auto r_ovf2 = read_http_response_from_fd(fd, carry, false);
+            ::close(fd);
+            CHECK(r_ovf2.status_code == 400 || r_ovf2.status_code == 413);
+            CHECK(hm::JsonValue::parse(r_ovf2.body).find("error") != nullptr);
+        }
+        std::printf("  chunked Transfer-Encoding overflow -> HTTP 413/400 OK\n");
+
+        // 3k-3. Local file image LFI blocked by default (allow_local_file_images == false) -> HTTP 400!
+        const std::string lfi_file_uri =
+            R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"file:///etc/hosts"}}]}]})";
+        const std::string lfi_abs_path =
+            R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"/etc/hosts"}}]}]})";
+        const std::string lfi_upper_uri =
+            R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"FILE:///etc/hosts"}}]}]})";
+
+        auto r_lfi1 = http_request(port, "POST", "/v1/chat/completions", lfi_file_uri);
+        CHECK_EQ(r_lfi1.status_code, 400);
+        CHECK(hm::JsonValue::parse(r_lfi1.body).find("error") != nullptr);
+
+        auto r_lfi2 = http_request(port, "POST", "/v1/chat/completions", lfi_abs_path);
+        CHECK_EQ(r_lfi2.status_code, 400);
+        CHECK(hm::JsonValue::parse(r_lfi2.body).find("error") != nullptr);
+
+        auto r_lfi3 = http_request(port, "POST", "/v1/chat/completions", lfi_upper_uri);
+        CHECK_EQ(r_lfi3.status_code, 400);
+        CHECK(hm::JsonValue::parse(r_lfi3.body).find("error") != nullptr);
+        std::printf("  local file image LFI blocked by default (file:///etc/hosts & /etc/hosts -> 400) OK\n");
+
+        // 3k-4. POST /unload returns 409 when busy, 200 when idle, and updates /metrics heavymetal_engine_loaded!
+        auto r_u405 = http_request(port, "GET", "/unload");
+        CHECK_EQ(r_u405.status_code, 405);
+
+        backend->mock_busy.store(true, std::memory_order_release);
+        backend->mock_loaded.store(true, std::memory_order_release);
+        auto r_busy = http_request(port, "POST", "/unload");
+        CHECK_EQ(r_busy.status_code, 409);
+        {
+            hm::JsonValue jb = hm::JsonValue::parse(r_busy.body);
+            CHECK_EQ(jb.at("status").as_string(), std::string("busy"));
+            CHECK_EQ(jb.at("engine_loaded").as_bool(), true);
+        }
+        auto r_m_busy = http_request(port, "GET", "/metrics");
+        CHECK_EQ(r_m_busy.status_code, 200);
+        CHECK(r_m_busy.body.find("heavymetal_engine_loaded 1") != std::string::npos);
+
+        backend->mock_busy.store(false, std::memory_order_release);
+        auto r_idle = http_request(port, "POST", "/unload");
+        CHECK_EQ(r_idle.status_code, 200);
+        {
+            hm::JsonValue ji = hm::JsonValue::parse(r_idle.body);
+            CHECK_EQ(ji.at("status").as_string(), std::string("unloaded"));
+            CHECK_EQ(ji.at("engine_loaded").as_bool(), false);
+        }
+        auto r_m_unloaded = http_request(port, "GET", "/metrics");
+        CHECK_EQ(r_m_unloaded.status_code, 200);
+        CHECK(r_m_unloaded.body.find("heavymetal_engine_loaded 0") != std::string::npos);
+
+        auto r_m_unloaded_json = http_request(port, "GET", "/metrics?format=json");
+        CHECK_EQ(r_m_unloaded_json.status_code, 200);
+        CHECK_EQ(hm::JsonValue::parse(r_m_unloaded_json.body).at("engine_loaded").as_bool(), false);
+
+        auto r_h_unloaded = http_request(port, "GET", "/health");
+        CHECK_EQ(r_h_unloaded.status_code, 200);
+        CHECK_EQ(hm::JsonValue::parse(r_h_unloaded.body).at("engine_loaded").as_bool(), false);
+
+        auto r_v1_unload = http_request(port, "POST", "/v1/unload");
+        CHECK_EQ(r_v1_unload.status_code, 200);
+
+        backend->mock_loaded.store(true, std::memory_order_release);
+        std::printf("  POST /unload (409 busy / 200 idle) + /metrics heavymetal_engine_loaded OK\n");
     }
 
     // 3j. Graceful shutdown & zero leaked sockets/pipes

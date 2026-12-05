@@ -6,17 +6,20 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -217,10 +220,44 @@ bool set_nonblocking(int fd) noexcept {
     return ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
-bool clear_nonblocking(int fd) noexcept {
-    int flags = ::fcntl(fd, F_GETFL, 0);
-    if (flags < 0) return false;
-    return ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0;
+void validate_image_uris_policy(const std::vector<JsonValue>& messages, bool allow_local_files) {
+    if (allow_local_files) return;
+    for (const auto& msg : messages) {
+        if (!msg.is_object()) continue;
+        const auto* content = msg.find("content");
+        if (!content || !content->is_array()) continue;
+        for (const auto& part : content->as_array()) {
+            if (!part.is_object()) continue;
+            const auto* ptype_val = part.find("type");
+            if (!ptype_val || !ptype_val->is_string()) continue;
+            const std::string& ptype = ptype_val->as_string();
+            if (ptype != "image" && ptype != "image_url") continue;
+
+            std::string uri;
+            if (const auto* iu = part.find("image_url")) {
+                if (iu->is_string()) {
+                    uri = iu->as_string();
+                } else if (iu->is_object()) {
+                    if (const auto* u = iu->find("url"); u && u->is_string()) {
+                        uri = u->as_string();
+                    }
+                }
+            }
+            if (uri.empty()) {
+                if (const auto* u = part.find("url"); u && u->is_string()) {
+                    uri = u->as_string();
+                } else if (const auto* im = part.find("image"); im && im->is_string()) {
+                    uri = im->as_string();
+                }
+            }
+            if (uri.empty()) continue;
+
+            if (uri.starts_with("/") ||
+                (uri.size() >= 7 && lower_ascii(std::string_view(uri).substr(0, 7)) == "file://")) {
+                throw std::invalid_argument("Local file image URLs are disabled on this server");
+            }
+        }
+    }
 }
 
 bool parse_hex_size(std::string_view sv, size_t& out) noexcept {
@@ -273,7 +310,9 @@ std::optional<std::string_view> HttpServer::HttpRequest::header(std::string_view
 
 ChatCompletionRequest HttpServer::parse_chat_completion_request(
     const JsonValue& body,
-    const std::string& default_model_id
+    const std::string& default_model_id,
+    bool allow_local_files,
+    size_t max_local_image_bytes
 ) {
     if (!body.is_object()) {
         throw std::invalid_argument("Request body must be a JSON object");
@@ -283,6 +322,8 @@ ChatCompletionRequest HttpServer::parse_chat_completion_request(
     req.request_id = next_request_id();
     req.raw_body = body;
     req.model = default_model_id;
+    req.allow_local_file_images = allow_local_files;
+    req.max_local_image_bytes = max_local_image_bytes;
 
     // Default Qwen4 sampling settings (aligned with generation_config.json)
     req.sampling.temperature = 1.0f;
@@ -345,33 +386,45 @@ ChatCompletionRequest HttpServer::parse_chat_completion_request(
     if (const auto* t = body.find("temperature"); t && !t->is_null()) {
         if (!t->is_number()) throw std::invalid_argument("'temperature' must be a number");
         double v = t->as_double();
-        if (v < 0.0) throw std::invalid_argument("'temperature' must be >= 0");
+        if (!std::isfinite(v) || v < 0.0 || !std::isfinite(static_cast<float>(v))) {
+            throw std::invalid_argument("'temperature' must be a finite number >= 0");
+        }
         req.sampling.temperature = static_cast<float>(v);
     }
 
     if (const auto* tp = body.find("top_p"); tp && !tp->is_null()) {
         if (!tp->is_number()) throw std::invalid_argument("'top_p' must be a number");
         double v = tp->as_double();
-        if (v <= 0.0 || v > 1.0) throw std::invalid_argument("'top_p' must be in (0, 1]");
+        if (!std::isfinite(v) || v <= 0.0 || v > 1.0) {
+            throw std::invalid_argument("'top_p' must be a finite number in (0, 1]");
+        }
         req.sampling.top_p = static_cast<float>(v);
     }
 
     if (const auto* tk = body.find("top_k"); tk && !tk->is_null()) {
         if (!tk->is_int()) throw std::invalid_argument("'top_k' must be an integer");
         int64_t v = tk->as_int();
-        if (v < 0) throw std::invalid_argument("'top_k' must be >= 0");
+        if (v < 0 || v > std::numeric_limits<int32_t>::max()) {
+            throw std::invalid_argument("'top_k' must be in [0, 2147483647]");
+        }
         req.sampling.top_k = static_cast<int32_t>(v);
     }
 
     if (const auto* pp = body.find("presence_penalty"); pp && !pp->is_null()) {
         if (!pp->is_number()) throw std::invalid_argument("'presence_penalty' must be a number");
-        req.sampling.presence_penalty = static_cast<float>(pp->as_double());
+        double v = pp->as_double();
+        if (!std::isfinite(v) || !std::isfinite(static_cast<float>(v))) {
+            throw std::invalid_argument("'presence_penalty' must be a finite number");
+        }
+        req.sampling.presence_penalty = static_cast<float>(v);
     }
 
     if (const auto* rp = body.find("repetition_penalty"); rp && !rp->is_null()) {
         if (!rp->is_number()) throw std::invalid_argument("'repetition_penalty' must be a number");
         double v = rp->as_double();
-        if (v <= 0.0) throw std::invalid_argument("'repetition_penalty' must be > 0");
+        if (!std::isfinite(v) || v <= 0.0 || !std::isfinite(static_cast<float>(v))) {
+            throw std::invalid_argument("'repetition_penalty' must be a finite number > 0");
+        }
         req.sampling.repetition_penalty = static_cast<float>(v);
     }
 
@@ -420,10 +473,11 @@ ChatCompletionRequest HttpServer::parse_chat_completion_request(
         }
     }
 
-    // Validate thinking settings & message structure upfront so invalid requests get HTTP 400.
+    // Validate thinking settings, message structure & image URI policy upfront so invalid requests get HTTP 400.
     req.effective_reasoning_effort = Qwen4ChatRenderer::normalize_thinking_controls(
         req.enable_thinking, req.reasoning_effort);
     (void)Qwen4ChatRenderer::normalize_messages(req.messages, req.preserve_thinking, false);
+    validate_image_uris_policy(req.messages, allow_local_files);
 
     return req;
 }
@@ -447,6 +501,7 @@ HttpServer::~HttpServer() {
 }
 
 void HttpServer::start() {
+    std::lock_guard<std::mutex> lifecycle_lk(lifecycle_mu_);
     if (running_.load(std::memory_order_acquire)) {
         return;
     }
@@ -470,9 +525,6 @@ void HttpServer::start() {
 
     int one = 1;
     ::setsockopt(lfd.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-#ifdef SO_REUSEPORT
-    ::setsockopt(lfd.fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
-#endif
     set_nonblocking(lfd.fd);
 
     sockaddr_in addr{};
@@ -518,6 +570,10 @@ void HttpServer::start() {
     start_time_ = std::chrono::steady_clock::now();
     created_epoch_ = unix_timestamp_now();
     stopping_.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> st_lk(state_mu_);
+        accept_exited_ = false;
+    }
     running_.store(true, std::memory_order_release);
 
     workers_.reserve(cfg_.num_threads);
@@ -528,29 +584,29 @@ void HttpServer::start() {
 }
 
 void HttpServer::serve_forever() {
-    if (!running_.load(std::memory_order_acquire)) {
-        start();
-    }
-    if (accept_thread_.joinable()) {
-        accept_thread_.join();
+    start();
+    {
+        std::unique_lock<std::mutex> lk(state_mu_);
+        state_cv_.wait(lk, [this]() {
+            return stopping_.load(std::memory_order_acquire) || accept_exited_;
+        });
     }
     stop();
 }
 
 void HttpServer::stop() {
-    bool expected = false;
-    if (!stopping_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        // Already stopping or stopped; ensure threads are joined if called concurrently.
-        if (accept_thread_.joinable() && std::this_thread::get_id() != accept_thread_.get_id()) {
-            accept_thread_.join();
-        }
-        return;
-    }
+    std::lock_guard<std::mutex> lifecycle_lk(lifecycle_mu_);
+    stopping_.store(true, std::memory_order_release);
 
     if (wakeup_pipe_[1] >= 0) {
         char byte = 1;
         ssize_t r = ::write(wakeup_pipe_[1], &byte, 1);
         (void)r;
+    }
+
+    {
+        std::lock_guard<std::mutex> st_lk(state_mu_);
+        state_cv_.notify_all();
     }
 
     if (accept_thread_.joinable() && std::this_thread::get_id() != accept_thread_.get_id()) {
@@ -563,7 +619,9 @@ void HttpServer::stop() {
     }
 
     for (auto& w : workers_) {
-        if (w.joinable()) w.join();
+        if (w.joinable() && std::this_thread::get_id() != w.get_id()) {
+            w.join();
+        }
     }
     workers_.clear();
 
@@ -589,6 +647,12 @@ void HttpServer::stop() {
         wakeup_pipe_[1] = -1;
     }
 
+    {
+        std::lock_guard<std::mutex> st_lk(state_mu_);
+        accept_exited_ = true;
+    }
+    state_cv_.notify_all();
+
     bound_port_.store(0, std::memory_order_release);
     running_.store(false, std::memory_order_release);
 }
@@ -598,6 +662,17 @@ void HttpServer::stop() {
 // ============================================================================
 
 void HttpServer::accept_loop() {
+    struct AcceptExitGuard {
+        HttpServer* self;
+        ~AcceptExitGuard() {
+            {
+                std::lock_guard<std::mutex> st_lk(self->state_mu_);
+                self->accept_exited_ = true;
+            }
+            self->state_cv_.notify_all();
+        }
+    } exit_guard{this};
+
     while (!stopping_.load(std::memory_order_acquire)) {
         pollfd pfds[2]{};
         pfds[0].fd = listen_fd_;
@@ -623,22 +698,57 @@ void HttpServer::accept_loop() {
                     if (errno == EINTR) continue;
                     break;
                 }
-                // On macOS/BSD, accept() inherits O_NONBLOCK from listen_fd_!
-                // Explicitly restore blocking mode on accepted client sockets so
-                // send()/recv() don't spuriously fail with EAGAIN on send-buffer saturation.
-                clear_nonblocking(cfd);
+                // Keep accepted client sockets non-blocking so send()/recv() never stall
+                // worker threads or HttpServer::stop(); send_all() and read_http_request()
+                // poll with wakeup_pipe_ and enforce deadlines.
+                set_nonblocking(cfd);
+                const int snd_ms = cfg_.write_timeout_ms > 0 ? cfg_.write_timeout_ms : 5000;
+                timeval tv{};
+                tv.tv_sec = snd_ms / 1000;
+                tv.tv_usec = (snd_ms % 1000) * 1000;
+                ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
                 int one = 1;
                 ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 #ifdef SO_NOSIGPIPE
                 ::setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+                bool overloaded = false;
                 {
                     std::lock_guard<std::mutex> lk(queue_mu_);
                     if (stopping_.load(std::memory_order_acquire)) {
                         ::close(cfd);
                         break;
                     }
-                    pending_fds_.push_back(cfd);
+                    if (cfg_.max_pending_connections > 0 &&
+                        pending_fds_.size() >= cfg_.max_pending_connections) {
+                        overloaded = true;
+                    } else {
+                        pending_fds_.push_back(cfd);
+                    }
+                }
+                if (overloaded) {
+                    static constexpr std::string_view k503Body =
+                        R"({"error":{"message":"Server overloaded","type":"server_error","code":503}})";
+                    static constexpr std::string_view k503Resp =
+                        "HTTP/1.1 503 Service Unavailable\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Content-Length: 74\r\n"
+                        "Connection: close\r\n"
+                        "\r\n"
+                        R"({"error":{"message":"Server overloaded","type":"server_error","code":503}})";
+                    static_assert(k503Body.size() == 74 && k503Resp.ends_with(k503Body));
+                    (void)k503Body;
+                    int flags = 0;
+#ifdef MSG_NOSIGNAL
+                    flags |= MSG_NOSIGNAL;
+#endif
+#ifdef MSG_DONTWAIT
+                    flags |= MSG_DONTWAIT;
+#endif
+                    ssize_t r = ::send(cfd, k503Resp.data(), k503Resp.size(), flags);
+                    (void)r;
+                    ::close(cfd);
+                    continue;
                 }
                 queue_cv_.notify_one();
             }
@@ -690,27 +800,51 @@ int HttpServer::poll_read_or_wakeup(int fd, int timeout_ms) {
 }
 
 bool HttpServer::send_all(int client_fd, const char* data, size_t len, std::atomic<bool>* disconnected) {
+    using Clock = std::chrono::steady_clock;
+    const int write_timeout_ms = cfg_.write_timeout_ms > 0 ? cfg_.write_timeout_ms : 5000;
+    auto last_progress = Clock::now();
     size_t sent = 0;
     while (sent < len) {
+        if (stopping_.load(std::memory_order_acquire)) {
+            if (disconnected) {
+                disconnected->store(true, std::memory_order_release);
+            }
+            return false;
+        }
         int flags = 0;
 #ifdef MSG_NOSIGNAL
         flags |= MSG_NOSIGNAL;
 #endif
+#ifdef MSG_DONTWAIT
+        flags |= MSG_DONTWAIT;
+#endif
         ssize_t n = ::send(client_fd, data + sent, len - sent, flags);
         if (n > 0) {
             sent += static_cast<size_t>(n);
+            last_progress = Clock::now();
             continue;
         }
         if (n < 0 && errno == EINTR) {
             continue;
         }
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  Clock::now() - last_progress)
+                                  .count();
+            if (elapsed_ms >= write_timeout_ms) {
+                if (disconnected) {
+                    disconnected->store(true, std::memory_order_release);
+                }
+                return false;
+            }
+            int wait_ms = static_cast<int>(std::min<int64_t>(write_timeout_ms - elapsed_ms, 1000));
+            if (wait_ms <= 0) wait_ms = 1;
             pollfd pfds[2]{};
             pfds[0].fd = client_fd;
             pfds[0].events = POLLOUT;
             pfds[1].fd = wakeup_pipe_[0];
             pfds[1].events = POLLIN;
-            int rc = ::poll(pfds, 2, 1000);
+            int rc = ::poll(pfds, 2, wait_ms);
             if (rc < 0) {
                 if (errno == EINTR) continue;
             } else if (rc == 0) {
@@ -754,9 +888,25 @@ bool HttpServer::read_http_request(
     out_error_status = 0;
     out_error_msg.clear();
 
-    const int header_timeout = first_request ? cfg_.read_timeout_ms : cfg_.keep_alive_timeout_ms;
+    using Clock = std::chrono::steady_clock;
+    const int req_timeout_ms = cfg_.read_timeout_ms > 0 ? cfg_.read_timeout_ms : 30000;
+    const int idle_timeout_ms = cfg_.keep_alive_timeout_ms > 0 ? cfg_.keep_alive_timeout_ms : 5000;
+    auto deadline = Clock::now() + std::chrono::milliseconds(req_timeout_ms);
+    bool deadline_started = first_request || !read_buf.empty();
+    bool aborted_stopping = false;
 
-    // 1. Read until end of HTTP headers ("\r\n\r\n").
+    auto remaining_timeout_ms = [&]() -> int {
+        if (!deadline_started) {
+            return idle_timeout_ms;
+        }
+        auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       deadline - Clock::now())
+                       .count();
+        if (rem <= 0) return 0;
+        return static_cast<int>(std::min<int64_t>(rem, std::numeric_limits<int>::max()));
+    };
+
+    // 1. Read until end of HTTP headers ("\r\n\r\n"), enforcing total request read deadline.
     size_t hdr_end = std::string::npos;
     char tmp[8192];
     while ((hdr_end = read_buf.find("\r\n\r\n")) == std::string::npos) {
@@ -765,19 +915,45 @@ bool HttpServer::read_http_request(
             out_error_msg = "Request header fields too large";
             return false;
         }
-        int pr = poll_read_or_wakeup(client_fd, read_buf.empty() ? header_timeout : cfg_.read_timeout_ms);
-        if (pr <= 0) {
+        int wait_ms = remaining_timeout_ms();
+        if (deadline_started && wait_ms <= 0) {
+            if (!read_buf.empty()) {
+                out_error_status = 408;
+                out_error_msg = "Request header timeout";
+            }
+            return false;
+        }
+        int pr = poll_read_or_wakeup(client_fd, wait_ms);
+        if (pr == 0) continue; // EINTR
+        if (pr < 0) {
+            if (pr == -2 && deadline_started && !read_buf.empty()) {
+                out_error_status = 408;
+                out_error_msg = "Request header timeout";
+            }
             return false; // clean EOF, idle timeout, or shutdown
         }
         ssize_t n = ::recv(client_fd, tmp, sizeof(tmp), 0);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return false;
         }
         if (n == 0) {
             return false; // client closed connection cleanly
         }
+        if (!deadline_started) {
+            deadline_started = true;
+            deadline = Clock::now() + std::chrono::milliseconds(req_timeout_ms);
+        }
         read_buf.append(tmp, static_cast<size_t>(n));
+    }
+    if (hdr_end > cfg_.max_header_bytes) {
+        out_error_status = 431;
+        out_error_msg = "Request header fields too large";
+        return false;
+    }
+    if (!deadline_started) {
+        deadline_started = true;
+        deadline = Clock::now() + std::chrono::milliseconds(req_timeout_ms);
     }
 
     // 2. Parse request line & headers.
@@ -824,30 +1000,57 @@ bool HttpServer::read_http_request(
     // Consume headers + "\r\n\r\n"
     read_buf.erase(0, hdr_end + 4);
 
-    // 3. Determine framing: Transfer-Encoding: chunked vs Content-Length.
+    // 3. Determine framing: Transfer-Encoding: chunked vs Content-Length (RFC 9112 §6.3).
     bool is_chunked = false;
-    if (auto te = out_req.header("transfer-encoding")) {
-        if (contains_ci(*te, "chunked")) {
+    for (const auto& [hk, hv] : out_req.headers) {
+        if (hk == "transfer-encoding" && contains_ci(hv, "chunked")) {
             is_chunked = true;
         }
     }
 
     size_t content_length = 0;
     bool has_content_length = false;
-    if (!is_chunked) {
-        if (auto cl = out_req.header("content-length")) {
-            if (!parse_dec_size(*cl, content_length)) {
+    for (const auto& [hk, hv] : out_req.headers) {
+        if (hk != "content-length") continue;
+        if (hv.empty() || hv.back() == ',') {
+            out_error_status = 400;
+            out_error_msg = "Invalid Content-Length header";
+            return false;
+        }
+        size_t pos = 0;
+        while (pos < hv.size()) {
+            size_t comma = hv.find(',', pos);
+            std::string_view part = (comma == std::string::npos)
+                                        ? std::string_view(hv).substr(pos)
+                                        : std::string_view(hv).substr(pos, comma - pos);
+            size_t parsed_cl = 0;
+            if (!parse_dec_size(part, parsed_cl)) {
                 out_error_status = 400;
                 out_error_msg = "Invalid Content-Length header";
                 return false;
             }
-            if (content_length > cfg_.max_body_bytes) {
-                out_error_status = 413;
-                out_error_msg = "Request payload exceeds maximum allowed size";
+            if (has_content_length && parsed_cl != content_length) {
+                out_error_status = 400;
+                out_error_msg = "Conflicting duplicate Content-Length headers";
                 return false;
             }
+            content_length = parsed_cl;
             has_content_length = true;
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
         }
+    }
+
+    if (is_chunked && has_content_length) {
+        out_error_status = 400;
+        out_error_msg = "Conflicting Transfer-Encoding and Content-Length headers";
+        return false;
+    }
+
+    if (!is_chunked && has_content_length && content_length > cfg_.max_body_bytes) {
+        out_error_status = 413;
+        out_error_msg = "Request payload exceeds maximum allowed size";
+        return false;
     }
 
     // Handle "Expect: 100-continue" for large POST payloads (e.g. curl)
@@ -858,15 +1061,30 @@ bool HttpServer::read_http_request(
         }
     }
 
-    // 4. Read request body.
+    // 4. Read request body under the same total request deadline.
     if (is_chunked) {
         auto ensure_bytes = [&](size_t needed) -> bool {
             while (read_buf.size() < needed) {
-                int pr = poll_read_or_wakeup(client_fd, cfg_.read_timeout_ms);
-                if (pr <= 0) return false;
+                int wait_ms = remaining_timeout_ms();
+                if (wait_ms <= 0) {
+                    out_error_status = 408;
+                    out_error_msg = "Request body timeout";
+                    return false;
+                }
+                int pr = poll_read_or_wakeup(client_fd, wait_ms);
+                if (pr == 0) continue;
+                if (pr < 0) {
+                    if (pr == -2) {
+                        out_error_status = 408;
+                        out_error_msg = "Request body timeout";
+                    } else if (pr == -3) {
+                        aborted_stopping = true;
+                    }
+                    return false;
+                }
                 ssize_t n = ::recv(client_fd, tmp, sizeof(tmp), 0);
                 if (n < 0) {
-                    if (errno == EINTR) continue;
+                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
                     return false;
                 }
                 if (n == 0) return false;
@@ -879,16 +1097,32 @@ bool HttpServer::read_http_request(
             for (;;) {
                 size_t eol = read_buf.find("\r\n");
                 if (eol != std::string::npos) {
+                    if (eol > 4096) return false;
                     line.assign(read_buf.data(), eol);
                     read_buf.erase(0, eol + 2);
                     return true;
                 }
                 if (read_buf.size() > 4096) return false;
-                int pr = poll_read_or_wakeup(client_fd, cfg_.read_timeout_ms);
-                if (pr <= 0) return false;
+                int wait_ms = remaining_timeout_ms();
+                if (wait_ms <= 0) {
+                    out_error_status = 408;
+                    out_error_msg = "Request body timeout";
+                    return false;
+                }
+                int pr = poll_read_or_wakeup(client_fd, wait_ms);
+                if (pr == 0) continue;
+                if (pr < 0) {
+                    if (pr == -2) {
+                        out_error_status = 408;
+                        out_error_msg = "Request body timeout";
+                    } else if (pr == -3) {
+                        aborted_stopping = true;
+                    }
+                    return false;
+                }
                 ssize_t n = ::recv(client_fd, tmp, sizeof(tmp), 0);
                 if (n < 0) {
-                    if (errno == EINTR) continue;
+                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
                     return false;
                 }
                 if (n == 0) return false;
@@ -899,8 +1133,10 @@ bool HttpServer::read_http_request(
         for (;;) {
             std::string size_line;
             if (!read_crlf_line(size_line)) {
-                out_error_status = 400;
-                out_error_msg = "Malformed chunked transfer encoding";
+                if (out_error_status == 0 && !aborted_stopping) {
+                    out_error_status = 400;
+                    out_error_msg = "Malformed chunked transfer encoding";
+                }
                 return false;
             }
             // Strip optional chunk extensions (";...")
@@ -915,26 +1151,44 @@ bool HttpServer::read_http_request(
                 return false;
             }
             if (chunk_sz == 0) {
-                // Consume optional trailer headers until blank line ("\r\n").
+                // Consume optional trailer headers until blank line ("\r\n"), bounded to prevent DoS.
+                static constexpr size_t kMaxTrailerLines = 64;
+                static constexpr size_t kMaxTrailerBytes = 16ull * 1024ull;
+                size_t trailer_lines = 0;
+                size_t trailer_bytes = 0;
                 std::string trailer;
                 for (;;) {
                     if (!read_crlf_line(trailer)) {
-                        out_error_status = 400;
-                        out_error_msg = "Unterminated chunked transfer trailer";
+                        if (out_error_status == 0 && !aborted_stopping) {
+                            out_error_status = 400;
+                            out_error_msg = "Unterminated chunked transfer trailer";
+                        }
                         return false;
                     }
                     if (trailer.empty()) break;
+                    ++trailer_lines;
+                    trailer_bytes += trailer.size() + 2;
+                    if (trailer_lines > kMaxTrailerLines || trailer_bytes > kMaxTrailerBytes) {
+                        out_error_status = 431;
+                        out_error_msg = "Chunked transfer trailers too large";
+                        return false;
+                    }
                 }
                 break;
             }
-            if (out_req.body.size() + chunk_sz > cfg_.max_body_bytes) {
+            // Check overflow-safely BEFORE adding chunk_sz to out_req.body.size() or computing chunk_sz + 2.
+            if (chunk_sz > cfg_.max_body_bytes ||
+                chunk_sz > cfg_.max_body_bytes - out_req.body.size() ||
+                chunk_sz > std::numeric_limits<size_t>::max() - 2) {
                 out_error_status = 413;
                 out_error_msg = "Chunked request payload exceeds maximum allowed size";
                 return false;
             }
             if (!ensure_bytes(chunk_sz + 2)) {
-                out_error_status = 400;
-                out_error_msg = "Truncated chunked request body";
+                if (out_error_status == 0 && !aborted_stopping) {
+                    out_error_status = 400;
+                    out_error_msg = "Truncated chunked request body";
+                }
                 return false;
             }
             if (read_buf[chunk_sz] != '\r' || read_buf[chunk_sz + 1] != '\n') {
@@ -953,16 +1207,28 @@ bool HttpServer::read_http_request(
             read_buf.erase(0, have);
         }
         while (have < content_length) {
-            int pr = poll_read_or_wakeup(client_fd, cfg_.read_timeout_ms);
-            if (pr <= 0) {
-                out_error_status = 400;
-                out_error_msg = "Incomplete request body";
+            int wait_ms = remaining_timeout_ms();
+            if (wait_ms <= 0) {
+                out_error_status = 408;
+                out_error_msg = "Request body timeout";
+                return false;
+            }
+            int pr = poll_read_or_wakeup(client_fd, wait_ms);
+            if (pr == 0) continue;
+            if (pr < 0) {
+                if (pr == -2) {
+                    out_error_status = 408;
+                    out_error_msg = "Request body timeout";
+                } else if (pr != -3) {
+                    out_error_status = 400;
+                    out_error_msg = "Incomplete request body";
+                }
                 return false;
             }
             size_t want = content_length - have;
             ssize_t n = ::recv(client_fd, out_req.body.data() + have, want, 0);
             if (n < 0) {
-                if (errno == EINTR) continue;
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
                 out_error_status = 400;
                 out_error_msg = "Socket read error while reading body";
                 return false;
@@ -1062,9 +1328,11 @@ bool HttpServer::send_openai_error(
         case 400: status_text = "Bad Request"; break;
         case 404: status_text = "Not Found"; break;
         case 405: status_text = "Method Not Allowed"; break;
+        case 408: status_text = "Request Timeout"; break;
         case 413: status_text = "Payload Too Large"; break;
         case 431: status_text = "Request Header Fields Too Large"; break;
         case 500: status_text = "Internal Server Error"; break;
+        case 503: status_text = "Service Unavailable"; break;
         default: break;
     }
 
@@ -1189,6 +1457,8 @@ bool HttpServer::handle_metrics(int client_fd, std::string_view query, bool keep
         m.total_completion_tokens = total_completion_tokens_.load(std::memory_order_relaxed);
     }
 
+    const bool engine_loaded = backend_->is_loaded();
+
     if (query_has_param(query, "format", "json")) {
         JsonValue obj = JsonValue::object();
         obj.set("active_slots", JsonValue(static_cast<int64_t>(m.active_slots)));
@@ -1203,7 +1473,7 @@ bool HttpServer::handle_metrics(int client_fd, std::string_view query, bool keep
         obj.set("total_requests", JsonValue(static_cast<int64_t>(m.total_requests)));
         obj.set("total_prompt_tokens", JsonValue(static_cast<int64_t>(m.total_prompt_tokens)));
         obj.set("total_completion_tokens", JsonValue(static_cast<int64_t>(m.total_completion_tokens)));
-        obj.set("engine_loaded", JsonValue(backend_->is_loaded()));
+        obj.set("engine_loaded", JsonValue(engine_loaded));
 
         return send_response(client_fd, 200, "OK", "application/json", dump_json_compact(obj), keep_alive);
     }
@@ -1245,7 +1515,10 @@ bool HttpServer::handle_metrics(int client_fd, std::string_view query, bool keep
         << "heavymetal_prompt_tokens_total " << m.total_prompt_tokens << "\n"
         << "# HELP heavymetal_completion_tokens_total Total completion tokens generated\n"
         << "# TYPE heavymetal_completion_tokens_total counter\n"
-        << "heavymetal_completion_tokens_total " << m.total_completion_tokens << "\n";
+        << "heavymetal_completion_tokens_total " << m.total_completion_tokens << "\n"
+        << "# HELP heavymetal_engine_loaded Whether the inference engine model is currently loaded (1=loaded, 0=unloaded)\n"
+        << "# TYPE heavymetal_engine_loaded gauge\n"
+        << "heavymetal_engine_loaded " << (engine_loaded ? 1 : 0) << "\n";
 
     return send_response(client_fd, 200, "OK", "text/plain; version=0.0.4; charset=utf-8", oss.str(), keep_alive);
 }
@@ -1261,7 +1534,9 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
 
     ChatCompletionRequest parsed;
     try {
-        parsed = parse_chat_completion_request(body_json, backend_->model_id());
+        parsed = parse_chat_completion_request(
+            body_json, backend_->model_id(),
+            cfg_.allow_local_file_images, cfg_.max_local_image_bytes);
     } catch (const std::exception& e) {
         return send_openai_error(client_fd, 400, e.what(), "invalid_request_error", keep_alive);
     }
@@ -1400,6 +1675,9 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
         };
 
         auto on_chunk = [&](const StreamChunk& sc) {
+            if (!backend_error.empty()) {
+                return;
+            }
             if (stopping_.load(std::memory_order_acquire)) {
                 client_disconnected.store(true, std::memory_order_release);
                 return;
@@ -1436,8 +1714,26 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
             backend_error = e.what();
         }
 
-        if (!backend_error.empty() && !headers_sent) {
-            send_openai_error(client_fd, 500, backend_error, "server_error", false);
+        if (!backend_error.empty()) {
+            if (!headers_sent) {
+                send_openai_error(client_fd, 500, backend_error, "server_error", false);
+                return false;
+            }
+            if (!client_disconnected.load(std::memory_order_acquire)) {
+                JsonValue err = JsonValue::object();
+                err.set("message", JsonValue(backend_error));
+                err.set("type", JsonValue("server_error"));
+                err.set("param", JsonValue(nullptr));
+                err.set("code", JsonValue(nullptr));
+                JsonValue root = JsonValue::object();
+                root.set("error", std::move(err));
+                std::string frame = "event: error\ndata: " + dump_json_compact(root) + "\n\n";
+                if (send_chunked(client_fd, frame, &client_disconnected)) {
+                    static constexpr std::string_view kTerm = "0\r\n\r\n";
+                    send_all(client_fd, kTerm.data(), kTerm.size(), &client_disconnected);
+                }
+            }
+            ::shutdown(client_fd, SHUT_WR);
             return false;
         }
 
@@ -1505,6 +1801,9 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
     };
 
     auto on_chunk = [&](const StreamChunk& sc) {
+        if (!backend_error.empty()) {
+            return;
+        }
         if (!sc.error_message.empty()) {
             backend_error = sc.error_message;
             return;

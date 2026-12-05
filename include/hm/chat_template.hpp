@@ -57,6 +57,8 @@ struct ChatTemplateRequest {
     bool preserve_thinking = true;
     bool strict_arguments = true;
     bool reorder_tool_results = true;
+    bool allow_local_file_images = true;
+    size_t max_local_image_bytes = 32ull * 1024ull * 1024ull;
 };
 
 // Result of Qwen4ChatRenderer::render_tokens: exact token IDs + extracted images.
@@ -195,17 +197,36 @@ private:
         ToolCalls         // After first "<tool_call>", extracting complete XML tool calls
     };
 
+    enum class ToolParseStep {
+        NeedMoreData,
+        RejectedNotToolCall,
+        ConsumedToolCall
+    };
+
     void drain_utf8(std::string_view incoming, bool is_eof, std::string& out_valid);
     void process_valid_utf8(std::string_view text, StreamDelta& delta);
     void process_thinking(std::string_view text, StreamDelta& delta);
     void process_content(std::string_view text, StreamDelta& delta);
     void extract_tool_calls(StreamDelta& delta);
+    ToolParseStep step_tool_call(StreamDelta& delta);
+    std::string_view remaining_content_view() const noexcept;
+    void consume_content(size_t n);
+    void flush_post_tool_ws(StreamDelta& delta);
+    void reset_tool_scan_state() noexcept;
 
     StreamParserConfig cfg_;
     Phase phase_ = Phase::Initial;
     std::string utf8_pending_;
     std::string tag_buf_;      // Pending partial tag buffer for Initial / ThinkingStart / InThinking
     std::string content_buf_;  // Pending normal tail (<= 10 bytes) or active tool-call XML buffer
+    size_t content_offset_ = 0;
+    std::string post_tool_ws_;
+    bool after_tool_call_ = false;
+    bool tool_header_matched_ = false;
+    size_t tool_name_start_ = 0;
+    size_t tool_name_end_ = 0;
+    size_t tool_body_start_ = 0;
+    size_t tool_scan_pos_ = 0;
     int32_t emitted_tool_count_ = 0;
     bool finished_ = false;
 };

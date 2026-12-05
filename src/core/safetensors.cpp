@@ -5,6 +5,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -21,6 +22,21 @@ std::string read_file_str(const std::filesystem::path& p) {
     std::ostringstream oss;
     oss << ifs.rdbuf();
     return oss.str();
+}
+
+size_t dtype_elem_size(DType dt) {
+    switch (dt) {
+        case DType::BF16:
+        case DType::FP16:
+            return 2;
+        case DType::FP32:
+            return 4;
+        case DType::INT64:
+            return 8;
+        default:
+            throw std::runtime_error("Unsupported element dtype in safetensors: " +
+                                     std::string(dtype_name(dt)));
+    }
 }
 
 } // namespace
@@ -79,11 +95,11 @@ void SafetensorsReader::map_shard(const std::filesystem::path& shard_path) {
         ::close(fd);
         throw std::runtime_error("fstat failed on: " + shard_path.string());
     }
-    const size_t file_size = static_cast<size_t>(st.st_size);
-    if (file_size < 8) {
+    if (st.st_size < 8) {
         ::close(fd);
         throw std::runtime_error("Safetensors file too small: " + shard_path.string());
     }
+    const size_t file_size = static_cast<size_t>(st.st_size);
 
     void* addr = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (addr == MAP_FAILED) {
@@ -93,25 +109,32 @@ void SafetensorsReader::map_shard(const std::filesystem::path& shard_path) {
 
     uint64_t header_len = 0;
     std::memcpy(&header_len, addr, sizeof(uint64_t));
-    if (8 + header_len > file_size) {
+    if (header_len > file_size - 8) {
         ::munmap(addr, file_size);
         ::close(fd);
         throw std::runtime_error("Invalid safetensors header length in: " + shard_path.string());
     }
 
-    std::string_view hdr_sv(static_cast<const char*>(addr) + 8, static_cast<size_t>(header_len));
-    JsonValue hdr = JsonValue::parse(hdr_sv);
-
     const size_t shard_idx = shards_.size();
     const size_t base_off = 8 + static_cast<size_t>(header_len);
 
-    MappedShard ms;
-    ms.path = shard_path;
-    ms.fd = fd;
-    ms.addr = addr;
-    ms.file_size = file_size;
-    ms.data_base_offset = base_off;
-    shards_.push_back(std::move(ms));
+    // Register mapped shard BEFORE JSON parsing so munmap/close never leak on parse/validation error.
+    try {
+        MappedShard ms;
+        ms.path = shard_path;
+        ms.fd = fd;
+        ms.addr = addr;
+        ms.file_size = file_size;
+        ms.data_base_offset = base_off;
+        shards_.push_back(std::move(ms));
+    } catch (...) {
+        ::munmap(addr, file_size);
+        ::close(fd);
+        throw;
+    }
+
+    std::string_view hdr_sv(static_cast<const char*>(addr) + 8, static_cast<size_t>(header_len));
+    JsonValue hdr = JsonValue::parse(hdr_sv);
 
     for (const auto& [k, v] : hdr.as_object()) {
         if (k == "__metadata__") continue;
@@ -120,24 +143,51 @@ void SafetensorsReader::map_shard(const std::filesystem::path& shard_path) {
         if (!parse_dtype(dt_str, dt)) {
             throw std::runtime_error("Unsupported safetensors dtype '" + dt_str + "' for tensor " + k);
         }
+        const size_t elem_size = dtype_elem_size(dt);
+        uint64_t numel = 1;
         std::vector<int64_t> shape;
         for (const auto& d : v.at("shape").as_array()) {
-            shape.push_back(d.as_int());
+            const int64_t dim = d.as_int();
+            if (dim < 0) {
+                throw std::runtime_error("Negative dimension in safetensors tensor: " + k);
+            }
+            const uint64_t udim = static_cast<uint64_t>(dim);
+            if (udim > 0 && numel > std::numeric_limits<uint64_t>::max() / udim) {
+                throw std::runtime_error("Tensor numel overflow in safetensors: " + k);
+            }
+            numel *= udim;
+            shape.push_back(dim);
         }
+        if (numel > std::numeric_limits<size_t>::max() / elem_size) {
+            throw std::runtime_error("Tensor byte size overflow in safetensors: " + k);
+        }
+        const size_t expected_nbytes = static_cast<size_t>(numel) * elem_size;
+
         const auto& offs = v.at("data_offsets").as_array();
         if (offs.size() != 2) {
             throw std::runtime_error("Invalid data_offsets for tensor: " + k);
         }
-        const size_t rel_begin = static_cast<size_t>(offs[0].as_int());
-        const size_t rel_end = static_cast<size_t>(offs[1].as_int());
-        if (rel_end < rel_begin || base_off + rel_end > file_size) {
+        const int64_t raw_begin = offs[0].as_int();
+        const int64_t raw_end = offs[1].as_int();
+        if (raw_begin < 0 || raw_end < raw_begin) {
+            throw std::runtime_error("Invalid negative or inverted data_offsets for tensor: " + k);
+        }
+        const size_t rel_begin = static_cast<size_t>(raw_begin);
+        const size_t rel_end = static_cast<size_t>(raw_end);
+        if (rel_end > file_size - base_off) {
             throw std::runtime_error("Tensor data_offsets out of bounds: " + k);
+        }
+        const size_t nbytes = rel_end - rel_begin;
+        if (nbytes != expected_nbytes) {
+            throw std::runtime_error("Tensor byte size mismatch in safetensors for " + k +
+                                     ": got " + std::to_string(nbytes) +
+                                     ", expected " + std::to_string(expected_nbytes));
         }
 
         TensorLoc loc;
         loc.shard_idx = shard_idx;
         loc.offset_in_file = base_off + rel_begin;
-        loc.nbytes = rel_end - rel_begin;
+        loc.nbytes = nbytes;
         loc.dtype = dt;
         loc.shape = shape;
         locs_.emplace(k, std::move(loc));
