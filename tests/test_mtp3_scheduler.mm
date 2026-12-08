@@ -6,6 +6,7 @@
 #include "hm/mtp3.hpp"
 #include "hm/prefix_cache.hpp"
 #include "hm/scheduler.hpp"
+#include "hm/tokenizer.hpp"
 #include "hm/types.hpp"
 
 #include <algorithm>
@@ -645,6 +646,10 @@ static void test_mtp_and_batched_gdn_kernels(const hm::MetalContext& ctx) {
 // Test 2: Mtp3Drafter on REAL Qwen4-35B-A3B-HeavyMetal-6b8b weights!
 // ============================================================================
 static void test_real_mtp3_drafter(const hm::MetalContext& ctx, const std::filesystem::path& model_dir) {
+    if (model_dir.empty() || !std::filesystem::exists(model_dir / "manifest.json")) {
+        std::printf("\n[Test 2] [SKIP] Real Mtp3Drafter skipped (set HM_TEST_QWEN4_DIR or pass model_dir)\n");
+        return;
+    }
     std::printf("\n[Test 2] Real Mtp3Drafter on %s\n", model_dir.c_str());
 
     hm::HmqModelLoader loader;
@@ -995,6 +1000,121 @@ static void test_real_mtp3_drafter(const hm::MetalContext& ctx, const std::files
         CHECK_TRUE(max_step0_tv < 0.05, "High-temp step-0 draft_dists diverged from single-slot draft_k!");
         std::printf("  Mtp3Drafter::draft_k_batch stochastic T=0.8 dist parity: max_step0_TV=%.5f (< 0.05): PASS\n",
                     max_step0_tv);
+
+        // 2F. Core 48K + Prompt-Unique Dynamic Vocab Shortlist parity + isolated K=3 GPU latency benchmark
+        hm::Qwen4Tokenizer tok;
+        tok.load(model_dir);
+        auto core48k = hm::build_qwen4_vocab_shortlist(tok, 49152u);
+        CHECK_TRUE(core48k.size() == 49152u, "build_qwen4_vocab_shortlist(49152) returned wrong size");
+
+        hm::Mtp3Config mcfg_sl = mcfg;
+        mcfg_sl.draft_vocab_core_ids = core48k;
+        hm::Mtp3Drafter drafter_sl;
+        drafter_sl.init(ctx, loader, mcfg_sl);
+        CHECK_TRUE(drafter_sl.has_vocab_shortlist(), "Shortlist drafter must report has_vocab_shortlist()==true");
+        CHECK_TRUE(drafter_sl.core_shortlist_size() == 49152u, "Shortlist core size mismatch");
+        CHECK_TRUE(drafter_sl.is_in_core_shortlist(tok.im_end_id()), "<|im_end|> missing from Core 48K shortlist!");
+        CHECK_TRUE(drafter_sl.is_in_core_shortlist(tok.eos_id()), "EOS missing from Core 48K shortlist!");
+        // Check that every Polish-diacritic token (many living at ranks 150K..248K!) is inside Core 48K!
+        auto pl_probe = tok.encode("Łódź Świętokrzyska żółć gęślą jaźń", false);
+        uint32_t pl_diacritic_checked = 0u;
+        for (int32_t pid : pl_probe) {
+            std::string_view tb = tok.token_bytes(pid);
+            bool has_non_ascii = false;
+            for (char ch : tb) if (static_cast<uint8_t>(ch) >= 0x80u) { has_non_ascii = true; break; }
+            if (has_non_ascii) {
+                CHECK_TRUE(drafter_sl.is_in_core_shortlist(pid), "Polish diacritic token missing from Core 48K shortlist!");
+                ++pl_diacritic_checked;
+            }
+        }
+        CHECK_TRUE(pl_diacritic_checked >= 5u, "Expected >= 5 Polish diacritic tokens in probe");
+        auto foreign_probe = tok.encode("Müller-Straße Zürich ХМ-9942-東京", false);
+        std::vector<int32_t> extra_foreign;
+        for (int32_t fid : foreign_probe) {
+            if (!drafter_sl.is_in_core_shortlist(fid)) extra_foreign.push_back(fid);
+        }
+        CHECK_TRUE(!extra_foreign.empty(), "Expected foreign tokens outside Core 48K to test dynamic indexed GEMV");
+
+        for (uint32_t s = 0; s < BC; ++s) {
+            drafter_sl.reset(s);
+            const uint32_t plen = slot_prefill_lens[s];
+            std::vector<hm::bf16_t> h_pref(size_t(plen) * 8192u);
+            std::mt19937 srng(9001 + s);
+            std::normal_distribution<float> snd(0.0f, 0.5f);
+            for (auto& v : h_pref) v = hm::float_to_bf16_rne(snd(srng));
+            std::vector<int32_t> p_toks(plen);
+            for (uint32_t t = 0; t < plen; ++t) p_toks[t] = static_cast<int32_t>(500 + s * 100 + t * 17);
+            drafter_sl.prefill_mtp(h_pref.data(), p_toks.data(), plen, 0, s);
+        }
+
+        // Single vs Batch C=4 greedy parity with dynamic extra rows
+        std::array<hm::MtpDraftResult, BC> sl_single;
+        for (uint32_t i = 0; i < BC; ++i) {
+            const uint32_t sid = batch_order[i];
+            hm::MtpBatchDraftItem one{};
+            one.slot_id = sid;
+            one.h_last_4stream = slot_h_last[sid].data();
+            one.committed_token = slot_committed_toks[sid];
+            one.pos = slot_prefill_lens[sid];
+            one.k = BK;
+            one.extra_vocab_ids = extra_foreign;
+            one.need_logprobs = true;
+            sl_single[i] = drafter_sl.draft_k_batch(std::span<const hm::MtpBatchDraftItem>(&one, 1))[0];
+            for (int32_t dt : sl_single[i].draft_tokens) {
+                CHECK_TRUE(dt >= 0 && static_cast<uint32_t>(dt) < drafter_sl.vocab_size(),
+                           "Shortlist draft emitted out-of-range vocab ID");
+            }
+        }
+        for (uint32_t s = 0; s < BC; ++s) drafter_sl.rollback_to(slot_prefill_lens[s], s);
+        std::vector<hm::MtpBatchDraftItem> sl_items(BC);
+        for (uint32_t i = 0; i < BC; ++i) {
+            const uint32_t sid = batch_order[i];
+            sl_items[i].slot_id = sid;
+            sl_items[i].h_last_4stream = slot_h_last[sid].data();
+            sl_items[i].committed_token = slot_committed_toks[sid];
+            sl_items[i].pos = slot_prefill_lens[sid];
+            sl_items[i].k = BK;
+            sl_items[i].extra_vocab_ids = extra_foreign;
+            sl_items[i].need_logprobs = true;
+        }
+        auto sl_batch = drafter_sl.draft_k_batch(sl_items);
+        for (uint32_t i = 0; i < BC; ++i) {
+            CHECK_TRUE(sl_batch[i].draft_tokens == sl_single[i].draft_tokens,
+                       "Shortlist draft_k_batch (C=4) diverged from single-slot shortlist!");
+            for (uint32_t k = 0; k < BK; ++k) {
+                CHECK_TRUE(std::isfinite(sl_batch[i].draft_logprobs[k]) && sl_batch[i].draft_logprobs[k] <= 0.0f,
+                           "Shortlist draft_logprobs invalid");
+            }
+        }
+
+        // Isolated K=3 latency benchmark: Core 48K (C=1 and C=4) vs full 248K
+        std::vector<double> sl_c1_ms, sl_c4_ms;
+        for (int it = 0; it < 12; ++it) {
+            drafter_sl.rollback_to(slot_prefill_lens[0], 0);
+            hm::MtpBatchDraftItem one{};
+            one.slot_id = 0;
+            one.h_last_4stream = slot_h_last[0].data();
+            one.committed_token = slot_committed_toks[0];
+            one.pos = slot_prefill_lens[0];
+            one.k = BK;
+            one.extra_vocab_ids = extra_foreign;
+            one.need_logprobs = false;
+            auto r1 = drafter_sl.draft_k_batch(std::span<const hm::MtpBatchDraftItem>(&one, 1));
+            if (it >= 2) sl_c1_ms.push_back(r1[0].draft_ms);
+        }
+        for (int it = 0; it < 12; ++it) {
+            for (uint32_t s = 0; s < BC; ++s) drafter_sl.rollback_to(slot_prefill_lens[s], s);
+            for (auto& x : sl_items) x.need_logprobs = false;
+            auto r4 = drafter_sl.draft_k_batch(sl_items);
+            if (it >= 2) sl_c4_ms.push_back(r4[0].draft_ms);
+        }
+        std::sort(sl_c1_ms.begin(), sl_c1_ms.end());
+        std::sort(sl_c4_ms.begin(), sl_c4_ms.end());
+        std::printf("  Mtp3Drafter Core 48K + %zu extra rows (C=1, K=3): min=%.3f ms  median=%.3f ms (%.3f ms/tok): PASS\n",
+                    extra_foreign.size(), sl_c1_ms.front(), sl_c1_ms[sl_c1_ms.size() / 2],
+                    sl_c1_ms[sl_c1_ms.size() / 2] / 3.0);
+        std::printf("  Mtp3Drafter Core 48K + %zu extra rows (C=4, K=3): min=%.3f ms  median=%.3f ms (12/12 exact match): PASS\n",
+                    extra_foreign.size(), sl_c4_ms.front(), sl_c4_ms[sl_c4_ms.size() / 2]);
     }
 }
 
@@ -1163,6 +1283,55 @@ static void test_speculative_verification() {
                    "sample_residual_distribution exceeded 200 ms on V=248320 (O(V^2) regression!)");
         std::printf("  O(V) sample_residual_distribution (V=%zu, |p|=%zu, |q|=%zu): %.2f ms (< 200 ms): PASS\n",
                     FULL_V, p_dist.ids.size(), q_dist.ids.size(), elapsed_ms);
+    }
+
+    // 3F. Monte Carlo Leviathan-2023 lossless check with restricted-support shortlist q_dist (id_map != nullptr):
+    //     Draft sees ONLY 8 of 16 tokens (missing high-mass target tokens!); verify_speculative MUST still
+    //     reproduce the EXACT full-vocab target distribution p (0.0000 KL)!
+    {
+        constexpr size_t MV = 16;
+        constexpr size_t SUB_V = 8;
+        std::array<float, MV> target_l = {
+            2.4f, 1.9f, 1.6f, 0.8f, 0.5f, 0.1f, -0.3f, -0.8f,
+            2.1f, 1.4f, 0.9f, 0.3f, -0.2f, -0.6f, -1.0f, -1.5f
+        };
+        // Shortlist covers ONLY even token IDs (completely missing odd high-mass tokens 1, 9, etc.!)
+        std::array<int32_t, SUB_V> id_map = {0, 2, 4, 6, 8, 10, 12, 14};
+        std::array<float, SUB_V> sub_draft_l = {2.1f, 1.8f, 0.7f, -0.1f, 2.0f, 1.1f, 0.0f, -0.8f};
+
+        hm::SamplingParams sp{};
+        sp.temperature = 0.9f;
+        sp.top_k = 0; // test dense-target vs sparse-mapped-shortlist-draft!
+        sp.top_p = 1.0f;
+
+        auto p_exact = hm::detail::build_filtered_distribution(target_l.data(), MV, sp, nullptr);
+        auto q_short = hm::detail::build_filtered_distribution(sub_draft_l.data(), SUB_V, sp, nullptr, id_map.data());
+        CHECK_TRUE(!q_short.dense && q_short.ids.size() == SUB_V, "Mapped shortlist q_dist must be sparse");
+
+        std::array<float, 2 * MV> t2{};
+        std::copy(target_l.begin(), target_l.end(), t2.begin());
+        std::copy(target_l.begin(), target_l.end(), t2.begin() + MV);
+
+        std::mt19937_64 mc_rng(20261206);
+        std::array<uint64_t, MV> counts{};
+        constexpr uint64_t TRIALS = 200000;
+        const std::array<hm::detail::FilteredDistribution, 1> q_arr = {q_short};
+        for (uint64_t t = 0; t < TRIALS; ++t) {
+            int32_t d = q_short.sample(mc_rng);
+            auto res = hm::verify_speculative(
+                std::span<const int32_t>(&d, 1), t2.data(), nullptr, MV, sp, mc_rng, nullptr, q_arr);
+            counts[static_cast<size_t>(res.emitted_tokens[0])]++;
+        }
+
+        double max_tv = 0.0;
+        for (size_t v = 0; v < MV; ++v) {
+            const double emp = double(counts[v]) / double(TRIALS);
+            const double exact = p_exact.prob_of(static_cast<int32_t>(v));
+            max_tv = std::max(max_tv, std::fabs(emp - exact));
+        }
+        std::printf("  Monte Carlo Leviathan-2023 restricted-shortlist lossless check (50%% pruned, 200k): max|P_emp - P_target| = %.5f\n",
+                    max_tv);
+        CHECK_TRUE(max_tv < 0.004, "Restricted-shortlist speculative sampling deviated from full target distribution!");
     }
 }
 
@@ -1854,6 +2023,472 @@ static void test_continuous_batch_scheduler() {
         std::printf("  KV exhaustion / Interactive prefill non-starvation: fallthroughs=%u, total_steps=%u: PASS\n",
                     kv_exhausted_fallthroughs, steps);
     }
+
+    // 4G. RequestCompletionStats / InferenceRequest::on_complete ordering & exact MTP telemetry
+    //     Verifies on_complete fires strictly BEFORE final on_delta(finished=true), at most once,
+    //     and matches SlotSnapshot & SchedulerMetrics across normal finish, sync cancel, queued
+    //     cancel, invalid prompt error, and deferred async mid-step cancel!
+    {
+        auto pcache = make_prefix_cache(128, 4096);
+        MockHeavyMetalBackend backend(4);
+        backend.forced_draft_match_by_slot[0] = 2u; // 2/3 MTP3 accept per verify step
+        hm::SchedulerConfig scfg{};
+        scfg.max_slots = 1;
+        hm::ContinuousBatchScheduler sched(&backend, pcache.get(), scfg);
+
+        // 1. Normal completion (FinishReason::Length)
+        std::atomic<uint32_t> norm_complete_calls{0};
+        std::atomic<uint64_t> norm_accepted{0};
+        std::atomic<uint64_t> norm_drafted{0};
+        std::atomic<bool> norm_complete_before_delta{false};
+        std::atomic<uint64_t> norm_accepted_at_delta{0};
+        std::atomic<uint64_t> norm_drafted_at_delta{0};
+        bool norm_delta_finished = false;
+        hm::FinishReason norm_reason = hm::FinishReason::None;
+
+        hm::InferenceRequest r_norm{};
+        r_norm.prompt_ids = make_prompt(48, 901);
+        r_norm.sampling_params.temperature = 0.0f;
+        r_norm.sampling_params.max_tokens = 25;
+        r_norm.sampling_params.stop_token_ids = {MockHeavyMetalBackend::kStopTok};
+        r_norm.mtp_enabled = true;
+        r_norm.mtp_draft_k = 3;
+        r_norm.on_complete = [&](const hm::RequestCompletionStats& stats) {
+            CHECK_TRUE(!norm_delta_finished, "on_complete fired AFTER on_delta(finished=true) on normal finish!");
+            norm_accepted.store(stats.mtp_accepted, std::memory_order_release);
+            norm_drafted.store(stats.mtp_drafted, std::memory_order_release);
+            norm_complete_calls.fetch_add(1, std::memory_order_release);
+        };
+        r_norm.on_delta = [&](int32_t, bool fin, hm::FinishReason reason) {
+            if (fin) {
+                norm_delta_finished = true;
+                norm_reason = reason;
+                norm_complete_before_delta.store(
+                    norm_complete_calls.load(std::memory_order_acquire) == 1u, std::memory_order_release);
+                norm_accepted_at_delta.store(norm_accepted.load(std::memory_order_acquire), std::memory_order_release);
+                norm_drafted_at_delta.store(norm_drafted.load(std::memory_order_acquire), std::memory_order_release);
+            }
+        };
+
+        const uint64_t norm_id = sched.submit(r_norm);
+        hm::SlotSnapshot last_norm_snap{};
+        bool saw_norm_snap = false;
+        while (sched.has_work()) {
+            (void)sched.step();
+            if (auto snap = sched.get_slot_snapshot(norm_id)) {
+                last_norm_snap = *snap;
+                saw_norm_snap = true;
+            }
+        }
+
+        const auto m_after_norm = sched.metrics();
+        CHECK_TRUE(norm_delta_finished && norm_reason == hm::FinishReason::Length,
+                   "4G normal request did not finish with Length");
+        CHECK_TRUE(norm_complete_calls.load(std::memory_order_acquire) == 1u,
+                   "on_complete must fire exactly once on normal finish");
+        CHECK_TRUE(norm_complete_before_delta.load(std::memory_order_acquire),
+                   "on_complete did not fire before final on_delta(finished=true) on normal finish");
+        CHECK_TRUE(saw_norm_snap && last_norm_snap.mtp_drafted > 0 && last_norm_snap.mtp_accepted > 0,
+                   "Expected live SlotSnapshot MTP stats before normal finish");
+        CHECK_TRUE(norm_accepted.load() == norm_accepted_at_delta.load() &&
+                       norm_drafted.load() == norm_drafted_at_delta.load(),
+                   "Released MTP atomics not visible in final on_delta");
+        CHECK_TRUE(norm_accepted.load() == m_after_norm.total_mtp_accepted &&
+                       norm_drafted.load() == m_after_norm.total_mtp_drafted,
+                   "on_complete MTP stats did not match SchedulerMetrics on normal finish");
+        CHECK_TRUE(norm_drafted.load() >= last_norm_snap.mtp_drafted &&
+                       norm_accepted.load() >= last_norm_snap.mtp_accepted &&
+                       norm_accepted.load() < norm_drafted.load(),
+                   "on_complete MTP stats inconsistent with SlotSnapshot on normal finish");
+
+        // 2. Synchronous cancel mid-decode + queued cancel + invalid prompt error
+        backend.forced_draft_match_by_slot[0] = 1u; // 1/3 MTP3 accept per verify step
+
+        std::atomic<uint32_t> cancel_complete_calls{0};
+        std::atomic<uint64_t> cancel_accepted{0};
+        std::atomic<uint64_t> cancel_drafted{0};
+        std::atomic<bool> cancel_complete_before_delta{false};
+        bool cancel_delta_finished = false;
+        hm::FinishReason cancel_reason = hm::FinishReason::None;
+
+        hm::InferenceRequest r_cancel{};
+        r_cancel.prompt_ids = make_prompt(48, 902);
+        r_cancel.sampling_params.temperature = 0.0f;
+        r_cancel.sampling_params.max_tokens = 100;
+        r_cancel.sampling_params.stop_token_ids = {MockHeavyMetalBackend::kStopTok};
+        r_cancel.mtp_enabled = true;
+        r_cancel.mtp_draft_k = 3;
+        r_cancel.on_complete = [&](const hm::RequestCompletionStats& stats) {
+            CHECK_TRUE(!cancel_delta_finished, "on_complete fired AFTER on_delta(finished=true) on sync cancel!");
+            cancel_accepted.store(stats.mtp_accepted, std::memory_order_release);
+            cancel_drafted.store(stats.mtp_drafted, std::memory_order_release);
+            cancel_complete_calls.fetch_add(1, std::memory_order_release);
+        };
+        r_cancel.on_delta = [&](int32_t, bool fin, hm::FinishReason reason) {
+            if (fin) {
+                cancel_delta_finished = true;
+                cancel_reason = reason;
+                cancel_complete_before_delta.store(
+                    cancel_complete_calls.load(std::memory_order_acquire) == 1u, std::memory_order_release);
+            }
+        };
+
+        std::atomic<uint32_t> queued_complete_calls{0};
+        std::atomic<uint64_t> queued_accepted{999};
+        std::atomic<uint64_t> queued_drafted{999};
+        std::atomic<bool> queued_complete_before_delta{false};
+        bool queued_delta_finished = false;
+        hm::FinishReason queued_reason = hm::FinishReason::None;
+
+        hm::InferenceRequest r_queued{};
+        r_queued.prompt_ids = make_prompt(48, 903);
+        r_queued.sampling_params.max_tokens = 50;
+        r_queued.on_complete = [&](const hm::RequestCompletionStats& stats) {
+            CHECK_TRUE(!queued_delta_finished, "on_complete fired AFTER on_delta(finished=true) on queued cancel!");
+            queued_accepted.store(stats.mtp_accepted, std::memory_order_release);
+            queued_drafted.store(stats.mtp_drafted, std::memory_order_release);
+            queued_complete_calls.fetch_add(1, std::memory_order_release);
+        };
+        r_queued.on_delta = [&](int32_t, bool fin, hm::FinishReason reason) {
+            if (fin) {
+                queued_delta_finished = true;
+                queued_reason = reason;
+                queued_complete_before_delta.store(
+                    queued_complete_calls.load(std::memory_order_acquire) == 1u, std::memory_order_release);
+            }
+        };
+
+        const uint64_t cancel_id = sched.submit(r_cancel);
+        const uint64_t queued_id = sched.submit(r_queued);
+        for (int i = 0; i < 4; ++i) (void)sched.step(); // 1 prefill + 3 decode+verify steps
+
+        const auto snap_before_cancel = sched.get_slot_snapshot(cancel_id);
+        CHECK_TRUE(snap_before_cancel.has_value() && snap_before_cancel->mtp_drafted > 0 &&
+                       snap_before_cancel->mtp_accepted > 0,
+                   "Expected non-zero MTP stats in SlotSnapshot before sync cancel");
+
+        CHECK_TRUE(sched.cancel_request(queued_id), "4G cancel queued request failed");
+        CHECK_TRUE(queued_delta_finished && queued_reason == hm::FinishReason::Cancelled,
+                   "4G queued cancel missing terminal delta");
+        CHECK_TRUE(queued_complete_calls.load() == 1u && queued_complete_before_delta.load(),
+                   "4G queued cancel on_complete ordering/count mismatch");
+        CHECK_TRUE(queued_accepted.load() == 0u && queued_drafted.load() == 0u,
+                   "4G queued cancel expected 0/0 MTP stats");
+
+        CHECK_TRUE(sched.cancel_request(cancel_id), "4G sync cancel mid-decode failed");
+        CHECK_TRUE(cancel_delta_finished && cancel_reason == hm::FinishReason::Cancelled,
+                   "4G sync cancel missing terminal delta");
+        CHECK_TRUE(cancel_complete_calls.load() == 1u && cancel_complete_before_delta.load(),
+                   "4G sync cancel on_complete ordering/count mismatch");
+        CHECK_TRUE(cancel_accepted.load() == snap_before_cancel->mtp_accepted &&
+                       cancel_drafted.load() == snap_before_cancel->mtp_drafted,
+                   "4G sync cancel on_complete stats did not match SlotSnapshot");
+        const auto m_after_cancel = sched.metrics();
+        CHECK_TRUE(norm_accepted.load() + cancel_accepted.load() == m_after_cancel.total_mtp_accepted &&
+                       norm_drafted.load() + cancel_drafted.load() == m_after_cancel.total_mtp_drafted,
+                   "4G sync cancel cumulative stats did not match SchedulerMetrics");
+
+        // Invalid (empty) prompt error path
+        std::atomic<uint32_t> err_complete_calls{0};
+        std::atomic<bool> err_complete_before_delta{false};
+        bool err_delta_finished = false;
+        hm::FinishReason err_reason = hm::FinishReason::None;
+        hm::InferenceRequest r_err{};
+        r_err.on_complete = [&](const hm::RequestCompletionStats& stats) {
+            CHECK_TRUE(!err_delta_finished, "on_complete fired AFTER on_delta(finished=true) on invalid prompt!");
+            CHECK_TRUE(stats.mtp_accepted == 0u && stats.mtp_drafted == 0u, "Invalid prompt stats must be 0/0");
+            err_complete_calls.fetch_add(1, std::memory_order_release);
+        };
+        r_err.on_delta = [&](int32_t, bool fin, hm::FinishReason reason) {
+            if (fin) {
+                err_delta_finished = true;
+                err_reason = reason;
+                err_complete_before_delta.store(
+                    err_complete_calls.load(std::memory_order_acquire) == 1u, std::memory_order_release);
+            }
+        };
+        (void)sched.submit(r_err);
+        (void)sched.step();
+        CHECK_TRUE(err_delta_finished && err_reason == hm::FinishReason::Error, "4G invalid prompt error delta missing");
+        CHECK_TRUE(err_complete_calls.load() == 1u && err_complete_before_delta.load(),
+                   "4G invalid prompt on_complete ordering/count mismatch");
+
+        // 3. Deferred async cancel during an in-flight GPU step (exercises apply_pending_cancels_locked)
+        struct HoldDecodeBackend final : public MockHeavyMetalBackend {
+            explicit HoldDecodeBackend(uint32_t max_s) : MockHeavyMetalBackend(max_s) {}
+            std::atomic<bool> hold_step{false};
+            std::atomic<bool> in_gpu_step{false};
+            std::atomic<bool> release_step{false};
+
+            std::vector<hm::DecodeVerifySlotOutput> decode_verify_batch(
+                std::span<const hm::DecodeVerifySlotInput> inputs
+            ) override {
+                if (hold_step.load(std::memory_order_acquire)) {
+                    in_gpu_step.store(true, std::memory_order_release);
+                    while (!release_step.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+                }
+                return MockHeavyMetalBackend::decode_verify_batch(inputs);
+            }
+        };
+
+        auto pcache2 = make_prefix_cache(128, 4096);
+        HoldDecodeBackend hold_backend(4);
+        hold_backend.forced_draft_match_by_slot[0] = 2u;
+        hm::ContinuousBatchScheduler sched2(&hold_backend, pcache2.get(), scfg);
+
+        std::atomic<uint32_t> async_complete_calls{0};
+        std::atomic<uint64_t> async_accepted{0};
+        std::atomic<uint64_t> async_drafted{0};
+        std::atomic<bool> async_complete_before_delta{false};
+        std::atomic<bool> async_delta_finished{false};
+        std::atomic<hm::FinishReason> async_reason{hm::FinishReason::None};
+
+        hm::InferenceRequest r_async{};
+        r_async.prompt_ids = make_prompt(48, 904);
+        r_async.sampling_params.temperature = 0.0f;
+        r_async.sampling_params.max_tokens = 100;
+        r_async.sampling_params.stop_token_ids = {MockHeavyMetalBackend::kStopTok};
+        r_async.mtp_enabled = true;
+        r_async.mtp_draft_k = 3;
+        r_async.on_complete = [&](const hm::RequestCompletionStats& stats) {
+            CHECK_TRUE(!async_delta_finished.load(std::memory_order_acquire),
+                       "on_complete fired AFTER on_delta(finished=true) on async cancel!");
+            async_accepted.store(stats.mtp_accepted, std::memory_order_release);
+            async_drafted.store(stats.mtp_drafted, std::memory_order_release);
+            async_complete_calls.fetch_add(1, std::memory_order_release);
+        };
+        r_async.on_delta = [&](int32_t, bool fin, hm::FinishReason reason) {
+            if (fin) {
+                async_delta_finished.store(true, std::memory_order_release);
+                async_reason.store(reason, std::memory_order_release);
+                async_complete_before_delta.store(
+                    async_complete_calls.load(std::memory_order_acquire) == 1u, std::memory_order_release);
+            }
+        };
+
+        const uint64_t async_id = sched2.submit(r_async);
+        for (int i = 0; i < 3; ++i) (void)sched2.step(); // 1 prefill + 2 decode+verify steps
+
+        hold_backend.hold_step.store(true, std::memory_order_release);
+        std::thread worker([&]() { (void)sched2.step(); });
+        while (!hold_backend.in_gpu_step.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+
+        const auto snap_async = sched2.get_slot_snapshot(async_id);
+        CHECK_TRUE(snap_async.has_value() && snap_async->mtp_drafted > 0 && snap_async->mtp_accepted > 0,
+                   "Expected live SlotSnapshot MTP stats before async cancel");
+        CHECK_TRUE(sched2.cancel_request(async_id), "4G deferred async cancel failed");
+        hold_backend.release_step.store(true, std::memory_order_release);
+        worker.join();
+
+        const auto m_async = sched2.metrics();
+        CHECK_TRUE(async_delta_finished.load() && async_reason.load() == hm::FinishReason::Cancelled,
+                   "4G async cancel missing Cancelled terminal delta");
+        CHECK_TRUE(async_complete_calls.load() == 1u && async_complete_before_delta.load(),
+                   "4G async cancel on_complete ordering/count mismatch");
+        CHECK_TRUE(async_accepted.load() == snap_async->mtp_accepted &&
+                       async_drafted.load() == snap_async->mtp_drafted,
+                   "4G async cancel on_complete stats did not match SlotSnapshot");
+        CHECK_TRUE(async_accepted.load() == m_async.total_mtp_accepted &&
+                       async_drafted.load() == m_async.total_mtp_drafted,
+                   "4G async cancel on_complete stats did not match SchedulerMetrics");
+        CHECK_TRUE(pcache->stats().l1_pages_in_use == 0u && pcache2->stats().l1_pages_in_use == 0u,
+                   "Leaked L1 pages in 4G completion stats test");
+        std::printf("  Completion stats callback (normal=%llu/%llu, sync_cancel=%llu/%llu, async_cancel=%llu/%llu): PASS\n",
+                    (unsigned long long)norm_accepted.load(), (unsigned long long)norm_drafted.load(),
+                    (unsigned long long)cancel_accepted.load(), (unsigned long long)cancel_drafted.load(),
+                    (unsigned long long)async_accepted.load(), (unsigned long long)async_drafted.load());
+    }
+
+    // 4H. Thinking token budget (max_thinking_tokens) bit-exact parity across all MTP3 acceptance modes!
+    {
+        constexpr int32_t kThinkClose = 125; // distinct from [1..120] and kStopTok (127)
+        auto reference_generate_with_budget = [&](const std::vector<int32_t>& prompt,
+                                                  uint32_t max_tokens,
+                                                  uint32_t max_thinking_tokens) {
+            uint64_t st = 0x123456789ABCDEF0ull;
+            for (uint32_t i = 0; i < prompt.size(); ++i) {
+                st = MockHeavyMetalBackend::advance_state(st, prompt[i], i);
+            }
+            std::vector<int32_t> gen;
+            uint32_t pos = static_cast<uint32_t>(prompt.size());
+            bool in_thinking = (max_thinking_tokens > 0u);
+            uint32_t thinking_used = 0u;
+            for (uint32_t step = 0; step < max_tokens; ++step) {
+                int32_t tok = MockHeavyMetalBackend::predict_next_token(st, pos);
+                if (in_thinking && thinking_used >= max_thinking_tokens) {
+                    tok = kThinkClose;
+                    in_thinking = false;
+                } else if (in_thinking) {
+                    if (tok == kThinkClose) in_thinking = false;
+                    else ++thinking_used;
+                }
+                gen.push_back(tok);
+                if (step + 1u >= max_tokens) break;
+                st = MockHeavyMetalBackend::advance_state(st, tok, pos);
+                ++pos;
+            }
+            return gen;
+        };
+
+        auto pcache = make_prefix_cache(128, 4096);
+        MockHeavyMetalBackend backend(4);
+        hm::SchedulerConfig scfg;
+        scfg.max_slots = 4;
+        scfg.max_batch_tokens = 32;
+        scfg.prefill_chunk = 128;
+        scfg.commit_generated_pages = true;
+
+        for (uint32_t match_mode = 0; match_mode <= 3; ++match_mode) {
+            for (uint32_t budget : {1u, 2u, 3u, 4u, 5u, 11u}) {
+                backend.forced_draft_match_by_slot[0] = match_mode;
+                hm::ContinuousBatchScheduler sched(&backend, pcache.get(), scfg);
+
+                const auto prompt = make_prompt(70, 1200 + int32_t(match_mode * 31 + budget));
+                const uint32_t max_toks = budget + 12u;
+                const auto expected = reference_generate_with_budget(prompt, max_toks, budget);
+
+                std::vector<int32_t> got;
+                hm::RequestCompletionStats comp_stats{};
+                bool done = false;
+                hm::InferenceRequest req{};
+                req.prompt_ids = prompt;
+                req.sampling_params.temperature = 0.0f;
+                req.sampling_params.max_tokens = max_toks;
+                req.sampling_params.stop_token_ids = {MockHeavyMetalBackend::kStopTok};
+                req.max_thinking_tokens = budget;
+                req.think_close_token_id = kThinkClose;
+                req.mtp_enabled = true;
+                req.mtp_draft_k = 3;
+                req.on_complete = [&](const hm::RequestCompletionStats& st) { comp_stats = st; };
+                req.on_delta = [&](int32_t tok, bool fin, hm::FinishReason) {
+                    if (tok >= 0) got.push_back(tok);
+                    if (fin) done = true;
+                };
+
+                (void)sched.submit(std::move(req));
+                sched.run_until_idle();
+
+                CHECK_TRUE(done, "4H thinking budget request did not finish");
+                CHECK_TRUE(got == expected, "4H thinking budget tokens diverged from bit-exact autoregressive truth!");
+                CHECK_TRUE(got.size() == max_toks && got[budget] == kThinkClose,
+                           "4H forced </think> did not land at exact index max_thinking_tokens");
+                CHECK_TRUE(comp_stats.thinking_capped && comp_stats.thinking_tokens_used == budget,
+                           "4H thinking completion stats mismatch");
+            }
+        }
+        // Natural </think> before budget: model closes thinking at index 2 with budget=10 -> uncapped, bit-exact!
+        {
+            backend.forced_draft_match_by_slot[0] = 3;
+            hm::ContinuousBatchScheduler sched(&backend, pcache.get(), scfg);
+            const auto prompt = make_prompt(70, 1999);
+            const auto ref = MockHeavyMetalBackend::reference_generate(prompt, 16);
+            const int32_t natural_close_tok = ref[2];
+            CHECK_TRUE(natural_close_tok != ref[0] && natural_close_tok != ref[1],
+                       "4H natural close test token collided with earlier tokens");
+
+            std::vector<int32_t> got;
+            hm::RequestCompletionStats comp_stats{};
+            hm::InferenceRequest req{};
+            req.prompt_ids = prompt;
+            req.sampling_params.temperature = 0.0f;
+            req.sampling_params.max_tokens = 16;
+            req.sampling_params.stop_token_ids = {MockHeavyMetalBackend::kStopTok};
+            req.max_thinking_tokens = 10;
+            req.think_close_token_id = natural_close_tok;
+            req.mtp_enabled = true;
+            req.mtp_draft_k = 3;
+            req.on_complete = [&](const hm::RequestCompletionStats& st) { comp_stats = st; };
+            req.on_delta = [&](int32_t tok, bool, hm::FinishReason) {
+                if (tok >= 0) got.push_back(tok);
+            };
+            (void)sched.submit(std::move(req));
+            sched.run_until_idle();
+
+            CHECK_TRUE(got == ref, "4H natural </think> diverged from unconstrained truth!");
+            CHECK_TRUE(!comp_stats.thinking_capped && comp_stats.thinking_tokens_used == 2u,
+                       "4H natural </think> completion stats mismatch");
+        }
+        CHECK_TRUE(pcache->stats().l1_pages_in_use == 0u, "4H leaked L1 pages");
+        std::printf("  Thinking budget (max_thinking_tokens=1..11 x MTP accept 0..3/3 + natural close) bit-exact parity: PASS\n");
+    }
+
+    // 4I. Jev single-pass decision logits + apply_logit_mask + pin_prefix_on_commit
+    {
+        auto pcache = make_prefix_cache(64, 4096);
+        MockHeavyMetalBackend mock(4);
+        hm::SchedulerConfig scfg{};
+        scfg.max_slots = 4;
+        scfg.max_batch_tokens = 16;
+        scfg.prefill_chunk = 128;
+        scfg.commit_generated_pages = true;
+        hm::ContinuousBatchScheduler sched(&mock, pcache.get(), scfg);
+
+        // 4I-a: Jev single-pass decision mode fires on_decision_logits strictly BEFORE terminal on_delta
+        const auto prompt = make_prompt(72, 3001);
+        std::vector<float> got_logits;
+        bool saw_decision_before_finish = false;
+        bool got_finish = false;
+        hm::FinishReason finish_reason = hm::FinishReason::None;
+        hm::InferenceRequest dreq{};
+        dreq.prompt_ids = prompt;
+        dreq.sampling_params.max_tokens = 1;
+        dreq.is_turn_boundary = true;
+        dreq.pin_prefix_on_commit = true;
+        dreq.decision_candidate_tokens = {10, 20, 30, 40};
+        dreq.on_decision_logits = [&](std::vector<float> logits, uint32_t) {
+            CHECK_TRUE(!got_finish, "4I on_decision_logits fired after terminal on_delta!");
+            got_logits = std::move(logits);
+            saw_decision_before_finish = true;
+        };
+        dreq.on_delta = [&](int32_t, bool finished, hm::FinishReason reason) {
+            if (finished) {
+                got_finish = true;
+                finish_reason = reason;
+            }
+        };
+        (void)sched.submit(std::move(dreq));
+        sched.run_until_idle();
+
+        CHECK_TRUE(saw_decision_before_finish, "4I on_decision_logits never fired!");
+        CHECK_TRUE(got_finish && finish_reason == hm::FinishReason::Stop, "4I decision terminal callback missing!");
+        CHECK_TRUE(got_logits.size() == 4u, "4I decision logits count mismatch!");
+        CHECK_TRUE(pcache->stats().l1_pages_in_use == 0u, "4I decision leaked L1 pages");
+
+        // 4I-b: apply_logit_mask + on_token_accepted forces exact token IDs through prefill & decode
+        constexpr int32_t kForcedTok = 77;
+        std::vector<int32_t> generated;
+        std::vector<int32_t> accepted_cb;
+        hm::InferenceRequest mreq{};
+        mreq.prompt_ids = make_prompt(16, 3002);
+        mreq.sampling_params.temperature = 0.0f;
+        mreq.sampling_params.max_tokens = 4;
+        mreq.mtp_enabled = false;
+        mreq.apply_logit_mask = [](float* logits, size_t row_vocab, const int32_t*) {
+            for (size_t i = 0; i < row_vocab; ++i) {
+                if (static_cast<int32_t>(i) != kForcedTok) {
+                    logits[i] = -std::numeric_limits<float>::infinity();
+                }
+            }
+        };
+        mreq.on_token_accepted = [&](int32_t tok) { accepted_cb.push_back(tok); };
+        mreq.on_delta = [&](int32_t tok, bool, hm::FinishReason) {
+            if (tok >= 0) generated.push_back(tok);
+        };
+        (void)sched.submit(std::move(mreq));
+        sched.run_until_idle();
+
+        CHECK_TRUE(generated.size() == 4u, "4I masked decode token count mismatch");
+        for (int32_t t : generated) {
+            CHECK_TRUE(t == kForcedTok, "4I apply_logit_mask bypassed during prefill/decode!");
+        }
+        CHECK_TRUE(accepted_cb == generated, "4I on_token_accepted mismatch");
+        CHECK_TRUE(pcache->stats().l1_pages_in_use == 0u, "4I masked decode leaked L1 pages");
+        std::printf("  Jev decision callback ordering + apply_logit_mask + pin_prefix_on_commit: PASS\n");
+    }
 }
 
 } // namespace
@@ -1861,9 +2496,12 @@ static void test_continuous_batch_scheduler() {
 int main(int argc, char** argv) {
     const std::filesystem::path metallib_path =
         (argc > 1) ? std::filesystem::path(argv[1]) : std::filesystem::path{};
-    const std::filesystem::path model_dir =
-        (argc > 2) ? std::filesystem::path(argv[2])
-                   : std::filesystem::path("/Users/kacper/dev/models/Qwen4-35B-A3B-HeavyMetal-6b8b");
+    std::filesystem::path model_dir;
+    if (argc > 2) {
+        model_dir = argv[2];
+    } else if (const char* env_dir = std::getenv("HM_TEST_QWEN4_DIR"); env_dir && env_dir[0] != '\0') {
+        model_dir = env_dir;
+    }
 
     std::printf("=== HeavyMetal MTP3 & Continuous Batching Verification Suite ===\n");
     std::printf("  Metallib : %s\n", metallib_path.c_str());

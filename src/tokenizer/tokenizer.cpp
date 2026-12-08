@@ -675,4 +675,206 @@ std::string Qwen4Tokenizer::decode(const std::vector<int32_t>& ids, bool skip_sp
     return out;
 }
 
+namespace {
+
+inline bool is_polish_diacritic(uint32_t cp) noexcept {
+    switch (cp) {
+        case 0x0104: case 0x0105: // Ą ą
+        case 0x0106: case 0x0107: // Ć ć
+        case 0x0118: case 0x0119: // Ę ę
+        case 0x0141: case 0x0142: // Ł ł
+        case 0x0143: case 0x0144: // Ń ń
+        case 0x00D3: case 0x00F3: // Ó ó
+        case 0x015A: case 0x015B: // Ś ś
+        case 0x0179: case 0x017A: // Ź ź
+        case 0x017B: case 0x017C: // Ż ż
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline bool is_common_typographic_cp(uint32_t cp) noexcept {
+    if (cp >= 0x2000u && cp <= 0x206Fu) return true; // General Punctuation (— – ’ “ ” … •)
+    if (cp >= 0x20A0u && cp <= 0x20CFu) return true; // Currency (€ etc.)
+    if (cp >= 0x2190u && cp <= 0x22FFu) return true; // Arrows & Math operators (→ ≤ ≥ ≠ ≈)
+    switch (cp) {
+        case 0x00A3: case 0x00A5: case 0x00A7: case 0x00A9:
+        case 0x00AB: case 0x00AE: case 0x00B0: case 0x00B1:
+        case 0x00B6: case 0x00B7: case 0x00BB: case 0x00D7: case 0x00F7:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Strict UTF-8 decoder for a byte sequence; returns false on any invalid/incomplete sequence.
+inline bool decode_utf8_strict(std::string_view s, std::vector<uint32_t>& out_cps) {
+    out_cps.clear();
+    const size_t n = s.size();
+    size_t i = 0;
+    while (i < n) {
+        const uint8_t b0 = static_cast<uint8_t>(s[i]);
+        if (b0 < 0x80u) {
+            out_cps.push_back(b0);
+            ++i;
+        } else if ((b0 & 0xE0u) == 0xC0u) {
+            if (i + 1u >= n) return false;
+            const uint8_t b1 = static_cast<uint8_t>(s[i + 1u]);
+            if ((b1 & 0xC0u) != 0x80u) return false;
+            const uint32_t cp = ((uint32_t(b0 & 0x1Fu) << 6u) | uint32_t(b1 & 0x3Fu));
+            if (cp < 0x80u) return false;
+            out_cps.push_back(cp);
+            i += 2u;
+        } else if ((b0 & 0xF0u) == 0xE0u) {
+            if (i + 2u >= n) return false;
+            const uint8_t b1 = static_cast<uint8_t>(s[i + 1u]);
+            const uint8_t b2 = static_cast<uint8_t>(s[i + 2u]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+            const uint32_t cp = (uint32_t(b0 & 0x0Fu) << 12u) |
+                                (uint32_t(b1 & 0x3Fu) << 6u) |
+                                uint32_t(b2 & 0x3Fu);
+            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+            out_cps.push_back(cp);
+            i += 3u;
+        } else if ((b0 & 0xF8u) == 0xF0u) {
+            if (i + 3u >= n) return false;
+            const uint8_t b1 = static_cast<uint8_t>(s[i + 1u]);
+            const uint8_t b2 = static_cast<uint8_t>(s[i + 2u]);
+            const uint8_t b3 = static_cast<uint8_t>(s[i + 3u]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return false;
+            const uint32_t cp = (uint32_t(b0 & 0x07u) << 18u) |
+                                (uint32_t(b1 & 0x3Fu) << 12u) |
+                                (uint32_t(b2 & 0x3Fu) << 6u) |
+                                uint32_t(b3 & 0x3Fu);
+            if (cp < 0x10000u || cp > 0x10FFFFu) return false;
+            out_cps.push_back(cp);
+            i += 4u;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+std::vector<int32_t> build_qwen4_vocab_shortlist(
+    const Qwen4Tokenizer& tokenizer,
+    uint32_t target_size,
+    uint32_t priority_prefix_size
+) {
+    const int32_t vocab = tokenizer.vocab_size();
+    if (vocab <= 0 || target_size == 0u) return {};
+    if (priority_prefix_size > 0u && priority_prefix_size < target_size &&
+        target_size < static_cast<uint32_t>(vocab)) {
+        std::vector<int32_t> prefix = build_qwen4_vocab_shortlist(tokenizer, priority_prefix_size, 0u);
+        std::vector<int32_t> full = build_qwen4_vocab_shortlist(tokenizer, target_size, 0u);
+        std::vector<uint8_t> in_prefix(static_cast<size_t>(vocab), 0u);
+        for (int32_t id : prefix) {
+            if (id >= 0 && id < vocab) in_prefix[static_cast<size_t>(id)] = 1u;
+        }
+        std::vector<int32_t> out;
+        out.reserve(full.size());
+        out.insert(out.end(), prefix.begin(), prefix.end());
+        for (int32_t id : full) {
+            if (id >= 0 && id < vocab && !in_prefix[static_cast<size_t>(id)]) {
+                out.push_back(id);
+            }
+        }
+        return out;
+    }
+    if (target_size >= static_cast<uint32_t>(vocab)) {
+        std::vector<int32_t> all(static_cast<size_t>(vocab));
+        for (int32_t i = 0; i < vocab; ++i) all[static_cast<size_t>(i)] = i;
+        return all;
+    }
+
+    std::vector<int32_t> mandatory;
+    std::vector<int32_t> ascii_ids;
+    std::vector<int32_t> latin_ext_ids;
+    std::vector<int32_t> other_ids;
+    mandatory.reserve(4096u);
+    ascii_ids.reserve(131072u);
+    latin_ext_ids.reserve(16384u);
+
+    std::vector<uint32_t> cps;
+    cps.reserve(32u);
+
+    for (int32_t id = 0; id < vocab; ++id) {
+        if (tokenizer.is_special(id)) {
+            mandatory.push_back(id);
+            continue;
+        }
+        const std::string_view bytes = tokenizer.token_bytes(id);
+        if (bytes.size() <= 1u) {
+            mandatory.push_back(id);
+            continue;
+        }
+        bool all_ascii = true;
+        bool all_punct_ws = true;
+        for (char ch : bytes) {
+            const uint8_t ub = static_cast<uint8_t>(ch);
+            if (ub >= 0x80u) {
+                all_ascii = false;
+                all_punct_ws = false;
+                break;
+            }
+            const bool is_alnum =
+                (ub >= '0' && ub <= '9') ||
+                (ub >= 'A' && ub <= 'Z') ||
+                (ub >= 'a' && ub <= 'z');
+            if (is_alnum) {
+                all_punct_ws = false;
+            }
+        }
+        if (all_ascii) {
+            // Preserve code fences (```), JSON braces/quotes, and indentation even in tight shortlists
+            if (all_punct_ws && bytes.size() <= 8u) {
+                mandatory.push_back(id);
+            } else {
+                ascii_ids.push_back(id);
+            }
+            continue;
+        }
+        if (!decode_utf8_strict(bytes, cps)) {
+            mandatory.push_back(id);
+            continue;
+        }
+        bool has_pl = false;
+        bool has_typ = false;
+        bool all_latin = true;
+        for (uint32_t cp : cps) {
+            if (is_polish_diacritic(cp)) has_pl = true;
+            if (is_common_typographic_cp(cp)) has_typ = true;
+            if (cp >= 0x0250u) all_latin = false;
+        }
+        if (has_pl || has_typ) {
+            mandatory.push_back(id);
+        } else if (all_latin) {
+            latin_ext_ids.push_back(id);
+        } else {
+            other_ids.push_back(id);
+        }
+    }
+
+    std::vector<int32_t> out;
+    out.reserve(target_size);
+
+    auto append_up_to = [&](const std::vector<int32_t>& src) {
+        if (out.size() >= target_size) return;
+        const size_t take = std::min<size_t>(src.size(), size_t(target_size) - out.size());
+        out.insert(out.end(), src.begin(), src.begin() + static_cast<std::ptrdiff_t>(take));
+    };
+
+    append_up_to(mandatory);
+    append_up_to(ascii_ids);
+    append_up_to(latin_ext_ids);
+    append_up_to(other_ids);
+
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
 } // namespace hm

@@ -30,6 +30,8 @@ public:
 
     // Open a checkpoint directory containing model.safetensors.index.json or model.safetensors
     void open(const std::filesystem::path& model_dir);
+    // Open a single explicit safetensors file (e.g. lora_edge0_8b.safetensors)
+    void open_file(const std::filesystem::path& file_path);
     void close();
 
     const std::unordered_map<std::string, SourceTensorMeta>& metadata() const noexcept {

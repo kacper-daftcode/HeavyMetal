@@ -87,6 +87,8 @@ struct TrellisAttnParams {
     float scale = 0.0625f;           // 1 / sqrt(256)
     uint32_t force_splits = 0;       // 0 = auto heuristic, >0 = explicit Split-K split count
     uint32_t dedup_mode = 0;         // 0 = auto (3-path), 1 = direct, 2 = TG hash, 3 = device hash
+    uint32_t scratch_m_offset = 0u;  // token slot offset in [0, max_batch_tokens) partitioning Split-K scratch
+    uint32_t splitk_phase = 0u;      // 0 = attn + reduce, 1 = attn only (*out_num_splits), 2 = reduce only (force_splits)
 };
 
 // Unified-memory Trellis-KV paged pool + Metal 4.1 encoder helpers.
@@ -145,7 +147,8 @@ public:
         void* positions_buf, uint64_t positions_off,
         void* topk_blocks_buf, uint64_t topk_off,
         void* out_buf, uint64_t out_off,
-        const TrellisAttnParams& params
+        const TrellisAttnParams& params,
+        uint32_t* out_num_splits = nullptr
     ) const;
 
     // Decode paged K or V vectors back to BF16 or FP32 (for parity/SQNR verification)

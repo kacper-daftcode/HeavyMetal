@@ -1,54 +1,234 @@
 # HeavyMetal
 
-Natywny, bez-zależnościowy silnik wnioskowania **C++20 / Objective-C++20 + Metal 4.1 (`-std=metal4.1`)** zbudowany od zera dla **`Qwen4-35B-A3B`** na **Apple M5 Max (128 GB Unified RAM, 40 GPU cores, Metal 4.1 NAX)**.
+**A zero-dependency native C++20 / Objective-C++20 + Metal 4.1 (`-std=metal4.1`) LLM inference engine and laptop-native macOS daemon for Apple Silicon.**
 
-Pełna specyfikacja architektury, pomiary krzemu i wyniki bramki jakościowej `v2`: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+HeavyMetal runs directly on Metal 4.1 NAX silicon with custom hand-tuned GPU kernels, persistent 2-tier L1/L2 NVMe Prefix Caching, 1M-context `4-bit L=12` Trellis-KV compression, native MTP3 speculative decoding, multimodal vision, multi-model serving with **`0 GB` idle GPU RAM**, OpenAI + **Anthropic Messages (`/v1/messages`)** compatibility, strict JSON Schema / `tool_choice` enforcement, and a single-pass **Jev Decision Engine (`POST /v1/decide`)** with zero weight duplication.
 
-## Zrealizowane podsystemy (M0–M6 — 100% DONE)
+> Full silicon architecture, quantization math, and M5 Max benchmarks: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** · Technical Report: **[docs/HeavyMetal-Qwen4-35B-A3B-M5Max-Metal41-Report.pdf](docs/HeavyMetal-Qwen4-35B-A3B-M5Max-Metal41-Report.pdf)**
 
-- **M0 — Kontener `HMQ v1` i Zero-Copy Loader:**
-  - `hm-convert`: równoległy konwerter `safetensors → weights.hmq (29.44 GiB) + ple.bin (38.15 GiB)` z fuzją Shared-X (`1466 → 1122` tensorów) w **`7.85 s` (`4.03 GB/s`)**, `0` bit-diff vs PyTorch & Metal GPU.
-  - Cold load w **`3.02–5.32 ms`**; `ple.bin` mapowane czystym CPU `mmap(PROT_READ)` (oszczędza `38.15 GiB` GPU Working Set i usuwa 19 s IOAccelerator wire-in).
-- **M1 — Natywny Tokenizer + 3 Silniki Obliczeniowe Metal 4.1:**
-  - Bez-zależnościowy tokenizer `tiktoken` (`248 320` tokenów, ładowanie `27 ms`, **`6.72 M tok/s`**, `35/35` = 100% parity z oficjalnym `tiktoken`).
-  - Engine 1 (dedup `Affine 6b/8b` MoE + GPU indirect dispatch: 40L `M=1: 3.25 ms`, `M=4: 7.19 ms ~398 GB/s`), Engine 2 (`Affine 8b` GEMV `m1/m4/m8` + `58.4 TFLOPS` BF16 / `85.5 TOPS` INT8 NAX), Engine 3 (4-stream HC + 30L GDN: `0.63/0.76 ms`, `cos = 1.00000`).
-- **M2 — Pełny 40-warstwowy silnik `Qwen4Engine` + CLI `hm-generate`:**
-  - Jakość end-to-end vs dokładny BF16 Teacher (`6×512`, 6 domen): `KL = 0.03210` (vs symulacja PyTorch `0.03066`), identyczne **`94.29%` Top-1 / `99.87%` Top-5**, lepsze `ΔPPL (+0.64% vs +1.04%)`.
-- **M3 — On-Chip `≤ 32 KiB` TG-SRAM `4-bit L=12 trellis-kv` + 1M QSA:**
-  - 128-stanowy koder Viterbiego w **`18,608 B` TG-SRAM**, **`SQNR = 22.72 dB`** (`+2.48 dB` vs scalar 4-bit+FWHT), **`5.67 GiB / 1M` tokenów KV**.
-  - 10L QSA @ **1M kontekście** (`5.16 GiB` DRAM): `M=1: 0.305 ms`, `M=4: 0.742 ms`; narzut end-to-end na 40L: tylko **`+0.0029` KL** (`99.94%` Top-5).
-- **M4 — Natywne MTP3 (`K=3`) + Continuous Batching (`C=1..8`) + Chunked Prefill:**
-  - `Mtp3Drafter` (`K=3` w 1 CB: **`4.45 ms`**) + GPU `uint4` zero-recompute rollback (`0.12 ms`) + dokładny weryfikator Leviathan-2023.
-  - `C=1` MTP3 **`120.4 tok/s`** (`1.49×` vs `M=1`, `accept = 62%`), `C=4` **`131.8 tok/s`**, `C=8` **`151.0 tok/s`** aggregate.
-- **M5 — 2-Tier Persistent Prefix Cache (L1 Unified RAM Radix + L2 NVMe `F_NOCACHE`):**
-  - ARM64 NEON BLAKE3 + kotwice GDN + sprzętowe CRC32C: async `write_through` **`0.0012 ms` avg**, cold restore `100K` **`55.3 ms` (`11.24 GiB/s`)**.
-  - E2E TTFT na 1 681 tok: cold `1,165 ms` → L1 hit **`210.6 ms` (`5.5×`)** → L2 NVMe cold restore **`76.2 ms` (`15.3×`, `0` diff L1↔L2)**.
-- **M6 — 27L BF16 Vision Tower + 3D MRoPE + Serwer OpenAI HTTP/SSE (`hm-serve`):**
-  - `Qwen4MoeVision` (`cos = 0.999854` vs PyTorch FP32, `21.7 ms` @ `448×448`, SHA-256 L1/L2 Image Cache `0.020 ms` / `0.229 ms`).
-  - Zero-dependency HTTP/1.1 + SSE (`hm-serve`): `/v1/chat/completions`, `/v1/models`, `/metrics`, `/health`, 100% parity z `encoding_qwen4.py` i `qwen4_detector.py` (`reasoning_content`, XML `<tool_call>` → `tool_calls`, base64 `image_url`).
+---
 
-## Budowanie i testy (`10/10` CTest + live E2E)
+## Highlights
+
+- **Zero external runtime dependencies:** Pure C++20 + Objective-C++20 + Metal 4.1. No Python, no PyTorch, no Docker, no Node.js. `heavymetal.metallib` is embedded directly into the Mach-O binary so `hm` is completely standalone.
+- **Dual-architecture multi-model serving on one port:**
+  - **`Qwen4-35B-A3B` (Full & Lite via HMQ v2):** 40-layer hybrid GDN + QSA MoE with lossless CPU-`mmap` BF16 PLE, `4-bit L=12` Trellis-KV (1M context in `5.67 GiB`), native MTP3 (`K=3`, up to `120.4 tok/s` @ `C=1` and `151.0 tok/s` @ `C=8` on M5 Max), and 27-layer BF16 Vision Tower (`cos = 0.999854` vs PyTorch FP32). Both Full and Lite profiles share the exact same `weights_base.hmq` buffer (`+0 B` extra RAM).
+  - **`Edge0-8B-A1B` (`BailingMoeV3`, Engine 6):** Ultra-fast `4.17 GiB` 4-bit MoE (1B active parameters) with paged `Q8_0` MLA KV cache, 18-layer KDA recurrent state, LoRA adapters, and N-gram speculative drafting — ideal for low-latency text, autocomplete, and System-1 decisions.
+- **OpenAI + Anthropic Messages API + Structured Outputs:**
+  - `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/models`, `GET /health`, `GET /metrics` (Prometheus & JSON).
+  - `POST /v1/messages` with full Anthropic SSE streaming, `thinking` blocks, `tool_use` / `tool_result`, `x-api-key` auth, and `cache_control: {"type": "ephemeral"}` mapped directly to `PrefixCache::pin_prefix()`. Works out-of-the-box with **Claude Code**.
+  - Incremental RFC-8259 JSON & JSON Schema PDA/DFA logit masking for `response_format` (`json_object`, `json_schema`) and real `tool_choice` (`auto`, `none`, `required`, forced function).
+- **Jev Decision Engine (`POST /v1/decide`) — System-1 classification with `+0 B` duplicate weights:**
+  - Single-pass forward with **0 autoregressive decode steps** supporting `noul` (boolean), `choice` (2–16 options), and `rating` (discrete + continuous expected value $\mathbb{E}[r]$ for RAG reranking).
+  - Built-in probability calibration (`prior` with bounded LRU PMI prior cache, 2-way `permute` for 0% positional bias), selective S1 → S2 confidence escalation (`escalate_below`), and **Multimodal Vision Jev** (automatically routes `images` to `qwen4-35b-a3b-lite`).
+- **Smart Auto-Router (`"model": "auto"`):** Routes each request automatically across registered models using vision presence, context size, reasoning effort, loaded state, and battery/Eco policy (emitting `X-HeavyMetal-Routed-Model` and `X-HeavyMetal-Route-Reason`).
+- **Laptop-Native macOS System Service (`launchd` + `PowerMonitor` + `HeavyMetalBar.app`):**
+  - Starts at **`0 GB` GPU RAM** (`start_idle: true`), auto-wakes on the first request, flushes L2 NVMe Prefix Cache and auto-unloads after idle timeout (`300s` on AC, `60s` on battery).
+  - Native `IOKit` / `NSProcessInfo` integration: holds `IOPMAssertion` (`PreventUserIdleSystemSleep`) strictly while inference slots are active, flushes and unloads on `will_sleep`, and reacts to macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` and thermal state.
+  - Lightweight native SwiftUI/AppKit **Menu Bar app** (`HeavyMetalBar.app`, launched via `hm bar`), live terminal dashboard (`hm top`), and L2 cache CLI (`hm cache stats|clear|prune`).
+
+---
+
+## Requirements
+
+- **Hardware:** Apple Silicon Mac (tuned for **Apple M5 Max**; Metal 4.1 NAX kernels require Apple Silicon with Metal 4.1 support).
+- **OS & Toolchain:** macOS 26+ / Xcode 26+ SDK supporting `xcrun -sdk macosx metal -std=metal4.1`, CMake `>= 3.24`.
+- **Unified Memory recommendations:**
+
+| Profile / Model | Disk Size (HMQ) | Active RAM | Recommended Mac RAM |
+|---|---:|---:|---:|
+| `edge0-8b-a1b` (4-bit HMQ v1) | `4.17 GiB` | `~5–6 GiB` | `16 GB+` |
+| `qwen4-35b-a3b-lite` (HMQ v2 `--lite-only`) | `~59 GiB` (`base` + `ple`) | `~26–35 GiB` | `64 GB+` |
+| `qwen4-35b-a3b` (Full HMQ v2 `6b8b`) | `67.59 GiB` | `~44–87 GiB` (up to 1M KV) | `96–128 GB` |
+| Multi-model (`qwen4` + `edge0`, lazy idle) | `71.8 GiB` | `0 GB` idle / LRU budget | `96–128 GB` |
+
+---
+
+## Quick Start
+
+### 1. Build & Install
 
 ```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release
+git clone https://github.com/kacper-daftcode/HeavyMetal.git
+cd HeavyMetal
+
+# One-command build & install (~/.local/bin/hm + ~/Applications/HeavyMetalBar.app)
+./scripts/install.sh --test
+```
+
+Or build manually with CMake:
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DHM_BUILD_MENUBAR=ON
 cmake --build build -j
+ctest --test-dir build --output-on-failure
+cmake --install build --prefix ~/.local
+```
+
+> All **18/18** CTest suites pass cleanly on a fresh checkout without any downloaded weights (checkpoint-specific tests skip automatically unless `HM_TEST_QWEN4_DIR` / `HM_TEST_EDGE0_DIR` are set).
+
+### 2. Pull or Convert Models
+
+```bash
+# Pull Edge0-8B-A1B (4.2 GB MLX-4b -> auto-repack to HMQ v1 + BLAKE3 checksums + register)
+hm pull edge0
+
+# Or convert a local HuggingFace BF16 / MLX-4b checkpoint into HMQ
+hm convert --src /path/to/Qwen4-35B-A3B --dst ~/Models/Qwen4-35B-A3B-HMQ --mode 6b8b
+hm convert --src ~/Models/Qwen4-35B-A3B-HMQ --dst ~/Models/Qwen4-35B-A3B-HMQ-v2 --repack-v2
+
+# Scan existing HMQ directories and generate ~/.config/heavymetal/config.json
+hm init --models-dir ~/Models
+```
+
+> **Note on `hm pull qwen4`:** The built-in `qwen4` / `qwen4-lite` aliases currently point to upstream `Qwen/Qwen4-35B-A3B` (BF16). If you host a pre-converted HMQ v2 repository on HuggingFace (`manifest.json` + `weights_base.hmq` + `weights_delta.hmq` + `ple.bin`), you can pull it directly with `hm pull <org>/<repo>` (add `--lite-only` to skip `weights_delta.hmq`).
+
+### 3. Run as a macOS System Service
+
+```bash
+hm doctor                # Verify GPU, Metal 4.1, power/thermal, config, models & service
+hm service install       # Install & start com.heavymetal.server LaunchAgent (0 GB GPU idle)
+hm service status        # Check daemon state, GPU RAM, RSS & per-model idle timers
+hm bar                   # Open HeavyMetalBar in the macOS Menu Bar
+hm top                   # Live ANSI terminal dashboard
+```
+
+---
+
+## API Usage Examples
+
+### Claude Code (Anthropic Messages API)
+
+```bash
+ANTHROPIC_BASE_URL=http://localhost:8080 ANTHROPIC_API_KEY=local claude --model auto
+```
+
+Direct `POST /v1/messages` request with prompt caching (`cache_control` pins the prefix in L1/L2 Prefix Cache):
+
+```bash
+curl -s http://localhost:8080/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "auto",
+    "max_tokens": 256,
+    "system": [{"type": "text", "text": "You are a concise systems engineer.", "cache_control": {"type": "ephemeral"}}],
+    "messages": [{"role": "user", "content": "Explain Metal 4.1 NAX in two sentences."}]
+  }'
+```
+
+### OpenAI Chat Completions with `"model": "auto"` & Strict JSON Schema
+
+```bash
+curl -s -D - http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "auto",
+    "temperature": 0,
+    "enable_thinking": false,
+    "messages": [{"role": "user", "content": "Return JSON for Warsaw (pop 1860000, capital)."}],
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "city_info",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "properties": {
+            "city": {"type": "string"},
+            "population": {"type": "integer"},
+            "is_capital": {"type": "boolean"}
+          },
+          "required": ["city", "population", "is_capital"],
+          "additionalProperties": false
+        }
+      }
+    }
+  }'
+```
+
+### Jev Decision Engine (`POST /v1/decide`)
+
+Evaluate multiple isolated decisions over a shared context (and optional screenshots) in a single pass with zero generated tokens:
+
+```bash
+curl -s http://localhost:8080/v1/decide \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "auto",
+    "context": "PagerDuty ALERT: Production Postgres primary disk at 99.4%, writes failing.",
+    "calibrate": "prior",
+    "escalate_below": 0.75,
+    "decisions": [
+      {"id": "interrupt_user", "type": "noul",   "question": "Immediately interrupt the user?"},
+      {"id": "category",       "type": "choice", "question": "Event type", "options": ["outage", "promo", "social", "newsletter"]},
+      {"id": "urgency",        "type": "rating", "question": "Urgency (1=ignore, 5=critical)", "min": 1, "max": 5}
+    ]
+  }'
+```
+
+- **Action guardrails:** Use `"calibrate": "permute"` to run forward and reversed option orders off the same cached prefix anchor, eliminating positional bias.
+- **Multimodal screen triage:** Pass `"images": ["data:image/png;base64,..."]` with `"model": "auto"` to automatically score screenshots via `qwen4-35b-a3b-lite` (27L BF16 ViT + 4-bit HMQ v2 base, `~265 ms` on M5 Max).
+
+---
+
+## CLI Reference
+
+| Command | Description |
+|---|---|
+| `hm serve [opts]` | Run HTTP/SSE server (`--config`, `--model`, `--host`, `--port`, `--api-key`, `--start-idle`, `--idle-timeout`) |
+| `hm service <action>` | Manage macOS LaunchAgent (`install`, `uninstall`, `start`, `stop`, `restart`, `status`, `logs [-f]`) |
+| `hm init [opts]` | Scan HMQ checkpoints and write `~/.config/heavymetal/config.json` |
+| `hm pull <src> [opts]` | Pull & verify HMQ / MLX-4b / BF16 models (`--lite-only`, `--hf-token`, `--id`) |
+| `hm rm <model>` | Unregister model from config (`--delete-files` to remove local weights) |
+| `hm cache <action>` | Manage L2 NVMe Prefix Cache (`stats`, `clear`, `prune --max-gb N`) |
+| `hm top` | Live ANSI terminal dashboard (GPU RAM, tok/s, Prefix Cache hit %, Power/Thermal, models) |
+| `hm bar` | Launch native macOS Menu Bar app (`HeavyMetalBar.app`) |
+| `hm doctor` | Full diagnostic check (GPU, Metal 4.1, Battery/Thermal, config, models, service) |
+| `hm list` | List configured and discovered HMQ checkpoints |
+| `hm wake [model]` | Pre-load a model into GPU/Unified RAM |
+| `hm unload [model]` | Unload idle model(s) immediately to reclaim GPU RAM |
+| `hm run [opts]` | One-shot CLI generation (`--model`, `--chat`, `--image`, `--kv trellis\|bf16`) |
+| `hm convert [opts]` | Convert BF16 / MLX-4b safetensors to HMQ v1/v2 with BLAKE3 checksums |
+| `hm inspect <dir>` | Inspect HMQ manifest (`--verify-gpu`, `--verify-checksums`) |
+
+---
+
+## Measured Silicon Performance (Apple M5 Max, 128 GB)
+
+| Subsystem / Benchmark | Measured Result |
+|---|---:|
+| `Qwen4-35B-A3B` HMQ `6b8b` vs BF16 Teacher (`6×512`, 6 domains) | `KL = 0.03210` (`94.29%` Top-1, `99.87%` Top-5) |
+| `Qwen4-35B-A3B` `C=1` decode with native MTP3 (`K=3`, `accept=62%`) | **`120.4 tok/s`** (`1.49×` vs `M=1`) |
+| `Qwen4-35B-A3B` Continuous Batching aggregate (`C=4` / `C=8`) | **`131.8 tok/s`** / **`151.0 tok/s`** |
+| `4-bit L=12` Trellis-KV (`18.6 KiB` TG-SRAM, 10L QSA @ **1M context**) | `SQNR = 22.72 dB`, `0.305 ms` (`M=1`), `5.67 GiB / 1M tok` |
+| 2-Tier L1/L2 NVMe Prefix Cache (100K cold NVMe restore) | **`55.3 ms`** (`11.24 GiB/s`, `0` diff L1↔L2) |
+| 27L BF16 Vision Tower (`448×448` PNG) | **`21.7 ms`** (`0.020 ms` L1 image cache hit, `cos = 0.999854`) |
+| `POST /v1/messages` (`edge0-8b-a1b`, sync / SSE) | **`25.9 ms`** / **`21.5 ms`** |
+| `POST /v1/decide` (3 decisions, warm PMI prior + L1 Prefix Cache) | **`36.4 ms`** (`~12 ms`/decision) |
+| `POST /v1/decide` Multimodal Vision Jev (`qwen4-35b-a3b-lite`, PNG) | **`265.5 ms`** |
+| Idle daemon footprint (`start_idle: true` or post-unload) | **`0.00 GiB` GPU**, `~17 MiB` RSS |
+
+---
+
+## Running Tests
+
+```bash
+# Run all 18 tests (checkpoint-dependent tests skip automatically if not configured)
+ctest --test-dir build --output-on-failure
+
+# Run with local HMQ checkpoints enabled for full silicon verification
+HM_TEST_QWEN4_DIR=/path/to/Qwen4-35B-A3B-HMQ \
+HM_TEST_EDGE0_DIR=/path/to/Edge0-8B-A1B-HMQ \
 ctest --test-dir build --output-on-failure
 ```
 
-## Narzędzia CLI
+---
 
-```bash
-# 1. Konwersja checkpointu BF16 -> HMQ v1 (Affine 6b/8b + ple.bin)
-./build/hm-convert /path/to/Qwen4-35B-A3B /path/to/Qwen4-35B-A3B-HeavyMetal-6b8b --mode 6b8b
+## Security
 
-# 2. Inspekcja i weryfikacja bit-exact GPU vs CPU
-./build/hm-inspect /path/to/Qwen4-35B-A3B-HeavyMetal-6b8b --verify-gpu
+HeavyMetal binds to `localhost` only, disables local file image loading (`allow_local_file_images: false`) and CORS by default, enforces strict model validation, and supports `HM_API_KEY` (`Authorization: Bearer` and `x-api-key`). See **[SECURITY.md](SECURITY.md)** for full details.
 
-# 3. Generowanie CLI (tekst + opcjonalnie Vision --image + --prefix-cache + --kv trellis|bf16)
-./build/hm-generate --model /path/to/Qwen4-35B-A3B-HeavyMetal-6b8b \
-  --chat --kv trellis --prompt "Explain Metal 4.1 NAX in two sentences."
+## License
 
-# 4. Produkcyjny serwer OpenAI HTTP/SSE (C=1..8, MTP3, Trellis-KV, L1/L2 NVMe Prefix Cache, Vision)
-./build/hm-serve --model /path/to/Qwen4-35B-A3B-HeavyMetal-6b8b \
-  --host 127.0.0.1 --port 8080 --max-slots 8 --max-seq 32768 --kv-pages 2048
-```
+Licensed under the **[Apache License, Version 2.0](LICENSE)**.

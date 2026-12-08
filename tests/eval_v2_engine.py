@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -21,9 +22,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
-# Add fitq repo to sys.path for exact v2 eval dataset + teacher utilities
-FITQ_ROOT = Path("/Users/kacper/dev/fitq")
-if str(FITQ_ROOT) not in sys.path:
+# Optional external reference eval repo path (set HM_FITQ_ROOT env var)
+FITQ_ROOT = Path(os.environ.get("HM_FITQ_ROOT", ""))
+if str(FITQ_ROOT) and str(FITQ_ROOT) not in sys.path:
     sys.path.insert(0, str(FITQ_ROOT))
 
 from fitq.convert.arch import load_arch
@@ -40,10 +41,11 @@ from fitq.text import ingest as text_ingest
 
 
 def main() -> int:
+    repo_root = Path(__file__).resolve().parent.parent
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--hm-bin", default="/Users/kacper/dev/HeavyMetal/build/hm-generate")
-    ap.add_argument("--hm-model", default="/Users/kacper/dev/models/Qwen4-35B-A3B-HeavyMetal-6b8b")
-    ap.add_argument("--bf16-model", default="/Users/kacper/dev/models/Qwen4-35B-A3B")
+    ap.add_argument("--hm-bin", default=str(repo_root / "build" / "hm-generate"))
+    ap.add_argument("--hm-model", default=os.environ.get("HM_TEST_QWEN4_DIR", ""))
+    ap.add_argument("--bf16-model", default=os.environ.get("HM_TEST_QWEN4_SRC_DIR", ""))
     ap.add_argument("--rows", type=int, default=6)
     ap.add_argument("--seq-len", type=int, default=512)
     ap.add_argument("--device", default="mps")

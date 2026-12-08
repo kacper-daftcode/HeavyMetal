@@ -381,15 +381,17 @@ void MtpBatchDispatcher::encode_selected_logprob_f32(
     void* max_vals_buf, uint64_t max_vals_off,
     void* out_logprobs_buf, uint64_t out_logprobs_off,
     uint32_t K,
-    uint32_t vocab_size
+    uint32_t vocab_size,
+    bool use_max_as_selected
 ) const {
     if (K == 0u || vocab_size == 0u) return;
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
-    SelectedLogprobArgs args{K, vocab_size, 0u, 0u};
+    SelectedLogprobArgs args{K, vocab_size, use_max_as_selected ? 1u : 0u, 0u};
 
     [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_selected_logprob_f32_];
     [enc setBuffer:(__bridge id<MTLBuffer>)logits_f32_buf offset:logits_f32_off atIndex:0];
-    [enc setBuffer:(__bridge id<MTLBuffer>)selected_ids_buf offset:selected_ids_off atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)(selected_ids_buf ? selected_ids_buf : out_logprobs_buf)
+            offset:(selected_ids_buf ? selected_ids_off : 0) atIndex:1];
     [enc setBuffer:(__bridge id<MTLBuffer>)max_vals_buf offset:max_vals_off atIndex:2];
     [enc setBuffer:(__bridge id<MTLBuffer>)out_logprobs_buf offset:out_logprobs_off atIndex:3];
     [enc setBytes:&args length:sizeof(args) atIndex:4];
@@ -413,10 +415,55 @@ struct Mtp3Drafter::Impl {
     // Shared trunk weights
     LoadedTensor embed_tokens;
     LoadedTensor lm_head;
-    // On-the-fly Private Affine4 (g=64) draft lm_head (0 target KL loss, ~2x less DRAM!)
+    // On-the-fly Private Affine4 (g=64) draft lm_head (0 target KL loss, ~2x-5x less DRAM!)
     id<MTLBuffer> b_lm_head_q4 = nil;
     id<MTLBuffer> b_lm_head_sb4 = nil;
     QuantizedAffine4Matrix lm_head_a4{};
+    // Optional Core + Prompt-Unique dynamic vocab shortlist (0 target KL loss via exact trunk verify!)
+    bool has_shortlist = false;
+    uint32_t core_vocab_size = 0;
+    uint32_t lite_core_vocab_size = 0;
+    uint32_t max_extra_vocab = 4096;
+    std::vector<int32_t> core_vocab_ids;
+    std::vector<uint8_t> core_vocab_mask;
+    std::vector<uint8_t> lite_core_vocab_mask;
+    id<MTLBuffer> b_shortlist_ids = nil;      // Shared [core_vocab_size + max_extra_vocab] int32
+    id<MTLBuffer> b_lite_shortlist_ids = nil; // Shared [lite_core_vocab_size + max_extra_vocab] int32
+    std::vector<uint8_t> extra_dedup_mark;
+    std::vector<int32_t> extra_dedup_touched;
+
+    // Populate [active_core .. active_core + extra_count) in the profile's shortlist ID buffer with unique
+    // prompt/context token IDs outside its core mask. Returns extra_count in [0, max_extra_vocab].
+    uint32_t prepare_dynamic_extra(std::span<const std::span<const int32_t>> lists,
+                                   ModelProfile profile = ModelProfile::Full) {
+        const bool use_lite_sub = (profile == ModelProfile::Lite &&
+                                   lite_core_vocab_size > 0u &&
+                                   b_lite_shortlist_ids != nil);
+        id<MTLBuffer> target_buf = use_lite_sub ? b_lite_shortlist_ids : b_shortlist_ids;
+        const uint32_t base_core = use_lite_sub ? lite_core_vocab_size : core_vocab_size;
+        const auto& mask = use_lite_sub ? lite_core_vocab_mask : core_vocab_mask;
+        if (!has_shortlist || target_buf == nil || max_extra_vocab == 0u) return 0u;
+        const int32_t vocab = static_cast<int32_t>(model_cfg.vocab_size);
+        int32_t* dst = static_cast<int32_t*>([target_buf contents]) + base_core;
+        uint32_t count = 0u;
+        extra_dedup_touched.clear();
+        for (const auto& sp : lists) {
+            for (int32_t id : sp) {
+                if (id < 0 || id >= vocab) continue;
+                const size_t uid = static_cast<size_t>(id);
+                if (mask[uid] != 0u || extra_dedup_mark[uid] != 0u) continue;
+                extra_dedup_mark[uid] = 1u;
+                extra_dedup_touched.push_back(id);
+                dst[count++] = id;
+                if (count >= max_extra_vocab) break;
+            }
+            if (count >= max_extra_vocab) break;
+        }
+        for (int32_t id : extra_dedup_touched) {
+            extra_dedup_mark[static_cast<size_t>(id)] = 0u;
+        }
+        return count;
+    }
 
     // MTP pre-FC & projection weights
     LoadedTensor pre_fc_norm_embedding; // [2048] bf16 (group_size=2048, 1+w)
@@ -506,12 +553,20 @@ struct Mtp3Drafter::Impl {
     id<MTLBuffer> b_pf_x_i8 = nil;
     id<MTLBuffer> b_pf_w_i8 = nil;
     id<MTLBuffer> b_pf_s_a = nil;
+    id<MTLBuffer> b_pf_sum_a = nil;
     id<MTLBuffer> b_pf_s_w = nil;
 
-    // Draft logits & argmax / logprob buffers
-    id<MTLBuffer> b_logits_f32 = nil;     // [logits_cap, vocab_size] float
-    id<MTLBuffer> b_draft_max_vals = nil; // [logits_cap] float
-    id<MTLBuffer> b_draft_logprobs = nil; // [logits_cap] float
+    // Draft logits & argmax / logprob / fused GPU top-k sampling buffers
+    static constexpr uint32_t kGpuTopKStride = 64u;
+    uint32_t topk_meta_cap = 0;
+    id<MTLBuffer> b_logits_f32 = nil;      // [logits_cap, vocab_size] float
+    id<MTLBuffer> b_draft_max_vals = nil;  // [logits_cap] float
+    id<MTLBuffer> b_draft_logprobs = nil;  // [logits_cap] float
+    id<MTLBuffer> b_topk_ids = nil;        // Shared [topk_meta_cap * 64] int32
+    id<MTLBuffer> b_topk_probs = nil;      // Shared [topk_meta_cap * 64] float
+    id<MTLBuffer> b_topk_keep = nil;       // Shared [topk_meta_cap] uint32
+    id<MTLBuffer> b_topk_rand_u = nil;     // Shared [topk_meta_cap] float
+    id<MTLBuffer> b_topk_row_params = nil; // Shared [topk_meta_cap] QsaPleDispatcher::RowSamplingParams
 
     void check_slot(uint32_t slot_id) const {
         if (!initialized) throw std::runtime_error("Mtp3Drafter is not initialized");
@@ -576,10 +631,19 @@ struct Mtp3Drafter::Impl {
 
             // Max dense matrix in MTP: qkv_idx_proj [9856, 2048] (and fc_hidden runs with M*4!)
             b_pf_w_bf16 = alloc_private(dev, 9856ull * 2048 * 2);
-            b_pf_x_i8 = alloc_private(dev, size_t(cap) * 4 * 4096);
-            b_pf_w_i8 = alloc_private(dev, 9856ull * 2048);
-            b_pf_s_a = alloc_private(dev, size_t(cap) * 4 * 4);
-            b_pf_s_w = alloc_private(dev, 9856ull * 4);
+            if (cfg.fast_i8_prefill) {
+                b_pf_x_i8 = alloc_private(dev, size_t(cap) * 4 * 4096);
+                b_pf_w_i8 = alloc_private(dev, 9856ull * 2048);
+                b_pf_s_a = alloc_private(dev, size_t(cap) * 4 * 64u * sizeof(float));
+                b_pf_sum_a = alloc_private(dev, size_t(cap) * 4 * 64u * sizeof(float));
+                b_pf_s_w = alloc_private(dev, 9856ull * 4);
+            } else {
+                b_pf_x_i8 = nil;
+                b_pf_w_i8 = nil;
+                b_pf_s_a = nil;
+                b_pf_sum_a = nil;
+                b_pf_s_w = nil;
+            }
         }
 
         const uint32_t req_tok_meta = std::max<uint32_t>({scratch_max_m, cfg.max_draft_k + 4u, need_meta_elems});
@@ -599,6 +663,16 @@ struct Mtp3Drafter::Impl {
             lp_meta_cap = req_lp_meta;
             b_draft_max_vals = alloc_shared(dev, size_t(lp_meta_cap) * 4);
             b_draft_logprobs = alloc_shared(dev, size_t(lp_meta_cap) * 4);
+        }
+
+        if (req_lp_meta > topk_meta_cap) {
+            topk_meta_cap = std::max<uint32_t>(req_lp_meta, 16u);
+            b_topk_ids = alloc_shared(dev, size_t(topk_meta_cap) * size_t(kGpuTopKStride) * sizeof(int32_t));
+            b_topk_probs = alloc_shared(dev, size_t(topk_meta_cap) * size_t(kGpuTopKStride) * sizeof(float));
+            b_topk_keep = alloc_shared(dev, size_t(topk_meta_cap) * sizeof(uint32_t));
+            b_topk_rand_u = alloc_shared(dev, size_t(topk_meta_cap) * sizeof(float));
+            b_topk_row_params = alloc_shared(
+                dev, size_t(topk_meta_cap) * sizeof(QsaPleDispatcher::RowSamplingParams));
         }
     }
 
@@ -626,7 +700,8 @@ struct Mtp3Drafter::Impl {
         void* y_f32_buf, uint64_t y_f32_off,
         uint32_t M,
         bool out_is_f32,
-        const PrefillScratchBuffers* pf_sc
+        const PrefillScratchBuffers* pf_sc,
+        ModelProfile profile = ModelProfile::Full
     ) const {
         if (weight.entry->dtype == DType::BF16) {
             kd->encode_bf16_linear(e_raw, x_buf, x_off, weight,
@@ -634,7 +709,7 @@ struct Mtp3Drafter::Impl {
         } else {
             kd->encode_affine8_linear(e_raw, x_buf, x_off, weight,
                                       y_bf16_buf, y_bf16_off, y_f32_buf, y_f32_off,
-                                      M, out_is_f32, pf_sc, cfg.fast_i8_prefill);
+                                      M, out_is_f32, pf_sc, cfg.fast_i8_prefill, profile);
         }
     }
 
@@ -678,8 +753,12 @@ struct Mtp3Drafter::Impl {
         void* e_raw,
         const MoeScratchBuffers& moe_sc,
         const PrefillScratchBuffers& pf_sc,
-        uint32_t M
+        uint32_t M,
+        ModelProfile profile = ModelProfile::Full
     ) const {
+        const uint32_t top_k = (profile == ModelProfile::Lite)
+                                   ? std::clamp<uint32_t>(cfg.lite_moe_topk, 1u, 8u)
+                                   : 8u;
         kd->encode_moe_with_shared_concurrent(
             e_raw, (__bridge void*)b_x_mid, 0,
             shared_gate_up, shared_down,
@@ -690,7 +769,7 @@ struct Mtp3Drafter::Impl {
             moe_experts_gu, moe_experts_dn,
             (__bridge void*)b_blk_out, 0,
             moe_sc, &pf_sc, cfg.fast_i8_prefill,
-            M, 2048, 512, 256, 8);
+            M, 2048, 512, 256, top_k, 8, profile);
     }
 
     // Encode exact Qwen4 MTP forward steps 1..6 (and optionally 7: mixer + lm_head) for M tokens.
@@ -707,7 +786,10 @@ struct Mtp3Drafter::Impl {
         uint32_t M,
         uint32_t past_len,
         bool run_head,
-        void* logits_f32_buf, uint64_t logits_f32_off
+        void* logits_f32_buf, uint64_t logits_f32_off,
+        bool use_shortlist = false,
+        uint32_t shortlist_extra = 0u,
+        ModelProfile profile = ModelProfile::Full
     ) const {
         const float eps = model_cfg.rms_norm_eps;
         QsaRopeConfig rope_cfg{};
@@ -720,6 +802,7 @@ struct Mtp3Drafter::Impl {
             (__bridge void*)b_pf_w_i8,
             (__bridge void*)b_pf_s_a,
             (__bridge void*)b_pf_s_w,
+            (__bridge void*)b_pf_sum_a,
         };
 
         QsaScratchBuffers qsa_sc{};
@@ -764,12 +847,12 @@ struct Mtp3Drafter::Impl {
         kd->encode_rmsnorm(e_raw, (__bridge void*)b_emb, 0, pre_fc_norm_embedding,
                            (__bridge void*)b_emb_norm, 0, M, 2048, 2048, eps, true);
         encode_linear_auto(e_raw, (__bridge void*)b_h_norm, 0, fc_hidden,
-                           (__bridge void*)b_hs, 0, nullptr, 0, M * 4u, false, &pf_sc);
+                           (__bridge void*)b_hs, 0, nullptr, 0, M * 4u, false, &pf_sc, profile);
         enc_barrier(e_raw);
 
         //   Wave C: fc_embedding (safe to reuse pf_sc after Wave B barrier!)
         encode_linear_auto(e_raw, (__bridge void*)b_emb_norm, 0, fc_embedding,
-                           (__bridge void*)b_e, 0, nullptr, 0, M, false, &pf_sc);
+                           (__bridge void*)b_e, 0, nullptr, 0, M, false, &pf_sc, profile);
         enc_barrier(e_raw);
 
         // Step 5: Fuse x_mtp[m, s, d] = e[m, d] + hs[m * 4 + s, d] ([M, 8192]) into b_h_streams
@@ -783,7 +866,7 @@ struct Mtp3Drafter::Impl {
         encode_hc_pre(e_raw, attn_hc, true, M, eps);
         enc_barrier(e_raw);
         encode_linear_auto(e_raw, (__bridge void*)b_x_mid, 0, qkv_idx_proj,
-                           (__bridge void*)b_qkv_idx, 0, nullptr, 0, M, false, &pf_sc);
+                           (__bridge void*)b_qkv_idx, 0, nullptr, 0, M, false, &pf_sc, profile);
         enc_barrier(e_raw);
         qd->encode_qsa_prep_qkv_rope(e_raw, (__bridge void*)b_qkv_idx, 0,
                                      q_norm, k_norm, q_idx_norm,
@@ -801,7 +884,7 @@ struct Mtp3Drafter::Impl {
                                        M, past_len + M, true);
         enc_barrier(e_raw);
         encode_linear_auto(e_raw, (__bridge void*)b_attn_out, 0, o_proj,
-                           (__bridge void*)b_blk_out, 0, nullptr, 0, M, false, &pf_sc);
+                           (__bridge void*)b_blk_out, 0, nullptr, 0, M, false, &pf_sc, profile);
         enc_barrier(e_raw);
         kd->encode_hc_inject_and_rmsnorm(e_raw, (__bridge void*)b_h_streams, 0,
                                          (__bridge void*)b_blk_out, 0,
@@ -812,7 +895,7 @@ struct Mtp3Drafter::Impl {
 
         encode_hc_pre(e_raw, mlp_hc, true, M, eps, /*skip_rmsnorm=*/true);
         enc_barrier(e_raw);
-        encode_mlp_moe(e_raw, moe_sc, pf_sc, M);
+        encode_mlp_moe(e_raw, moe_sc, pf_sc, M, profile);
         enc_barrier(e_raw);
         kd->encode_hc_inject_and_rmsnorm(e_raw, (__bridge void*)b_h_streams, 0,
                                          (__bridge void*)b_blk_out, 0,
@@ -825,20 +908,47 @@ struct Mtp3Drafter::Impl {
         // Step 7: mtp.hyper_connection_mixer(y_mtp) -> out [M, 2048] -> lm_head(out) -> logits [M, vocab]
         encode_hc_pre(e_raw, final_mixer, false, M, eps, /*skip_rmsnorm=*/true);
         enc_barrier(e_raw);
-        // Note: do NOT pass pf_sc to lm_head (248320*2048 would exceed b_pf_w_bf16); M<=32 uses GEMV/NAX directly.
-        // Adaptive draft lm_head: use 4-bit AFFINE4_G64 for M<=2 (bandwidth-bound), exact 8-bit for M>=3!
-        // Disjoint m0 chunks run concurrently!
-        const bool use_a4_head = (lm_head_a4.w_q4_buf != nullptr && M <= 2u);
-        for (uint32_t m0 = 0; m0 < M; m0 += 32u) {
-            const uint32_t mc = std::min<uint32_t>(32u, M - m0);
-            const uint64_t x_off = uint64_t(m0) * 2048ull * 2ull;
-            const uint64_t y_off = logits_f32_off + uint64_t(m0) * uint64_t(model_cfg.vocab_size) * 4ull;
-            if (use_a4_head) {
-                kd->encode_affine4_linear(e_raw, (__bridge void*)b_x_mid, x_off, lm_head_a4,
-                                          nullptr, 0, logits_f32_buf, y_off, mc, true);
-            } else {
-                encode_linear_auto(e_raw, (__bridge void*)b_x_mid, x_off, lm_head,
-                                   nullptr, 0, logits_f32_buf, y_off, mc, true, nullptr);
+        if (use_shortlist && has_shortlist && lm_head_a4.w_q4_buf != nullptr) {
+            // Core 96K (Full) or Core 48K prefix (Lite) 4-bit contiguous GEMV || Prompt-Unique extra rows
+            const bool use_lite_sub = (profile == ModelProfile::Lite &&
+                                       lite_core_vocab_size > 0u &&
+                                       b_lite_shortlist_ids != nil);
+            const uint32_t base_core = use_lite_sub ? lite_core_vocab_size : core_vocab_size;
+            id<MTLBuffer> sl_ids_buf = use_lite_sub ? b_lite_shortlist_ids : b_shortlist_ids;
+            QuantizedAffine4Matrix head_view = lm_head_a4;
+            head_view.N = base_core;
+            const uint32_t active_vocab = base_core + shortlist_extra;
+            for (uint32_t m0 = 0; m0 < M; m0 += 32u) {
+                const uint32_t mc = std::min<uint32_t>(32u, M - m0);
+                const uint64_t x_off = uint64_t(m0) * 2048ull * 2ull;
+                const uint64_t y_off = logits_f32_off + uint64_t(m0) * uint64_t(active_vocab) * 4ull;
+                kd->encode_affine4_linear(e_raw, (__bridge void*)b_x_mid, x_off, head_view,
+                                          nullptr, 0, logits_f32_buf, y_off, mc, true,
+                                          active_vocab, 0u);
+                if (shortlist_extra > 0u) {
+                    kd->encode_affine8_indexed_gemv_f32(
+                        e_raw, (__bridge void*)b_x_mid, x_off, lm_head,
+                        (__bridge void*)sl_ids_buf, uint64_t(base_core) * 4ull,
+                        logits_f32_buf, y_off, mc, shortlist_extra,
+                        active_vocab, base_core, profile);
+                }
+            }
+        } else {
+            // Full 248,320 vocab head: 4-bit AFFINE4_G64 for M<=2 (when full-vocab q4 built), else 8-bit/prog
+            const bool use_a4_head = (lm_head_a4.w_q4_buf != nullptr &&
+                                      lm_head_a4.N == static_cast<uint32_t>(model_cfg.vocab_size) &&
+                                      M <= 2u);
+            for (uint32_t m0 = 0; m0 < M; m0 += 32u) {
+                const uint32_t mc = std::min<uint32_t>(32u, M - m0);
+                const uint64_t x_off = uint64_t(m0) * 2048ull * 2ull;
+                const uint64_t y_off = logits_f32_off + uint64_t(m0) * uint64_t(model_cfg.vocab_size) * 4ull;
+                if (use_a4_head) {
+                    kd->encode_affine4_linear(e_raw, (__bridge void*)b_x_mid, x_off, lm_head_a4,
+                                              nullptr, 0, logits_f32_buf, y_off, mc, true);
+                } else {
+                    encode_linear_auto(e_raw, (__bridge void*)b_x_mid, x_off, lm_head,
+                                       nullptr, 0, logits_f32_buf, y_off, mc, true, nullptr, profile);
+                }
             }
         }
     }
@@ -861,7 +971,10 @@ struct Mtp3Drafter::Impl {
         void* tok_ids_buf, uint64_t tok_ids_off,
         void* kv_pos_buf, uint64_t kv_pos_off,
         bool run_head,
-        void* logits_f32_buf, uint64_t logits_f32_off
+        void* logits_f32_buf, uint64_t logits_f32_off,
+        bool use_shortlist = false,
+        uint32_t shortlist_extra = 0u,
+        ModelProfile profile = ModelProfile::Full
     ) const {
         const uint32_t C = static_cast<uint32_t>(step_slots.size());
         if (C == 0u) return;
@@ -877,6 +990,7 @@ struct Mtp3Drafter::Impl {
             (__bridge void*)b_pf_w_i8,
             (__bridge void*)b_pf_s_a,
             (__bridge void*)b_pf_s_w,
+            (__bridge void*)b_pf_sum_a,
         };
 
         MoeScratchBuffers moe_sc{
@@ -909,12 +1023,12 @@ struct Mtp3Drafter::Impl {
                            (__bridge void*)b_emb_norm, 0, C, 2048, 2048, eps, true);
         encode_linear_auto(e_raw, (__bridge void*)b_h_norm, 0, fc_hidden,
                            (__bridge void*)b_hs, 0, nullptr, 0, C * 4u, false,
-                           (C * 4u <= 16u) ? nullptr : &pf_sc);
+                           (C * 4u <= 16u) ? nullptr : &pf_sc, profile);
         enc_barrier(e_raw);
 
         //   Wave C: fc_embedding
         encode_linear_auto(e_raw, (__bridge void*)b_emb_norm, 0, fc_embedding,
-                           (__bridge void*)b_e, 0, nullptr, 0, C, false, &pf_sc);
+                           (__bridge void*)b_e, 0, nullptr, 0, C, false, &pf_sc, profile);
         enc_barrier(e_raw);
 
         md->encode_mtp_broadcast_add_hc4(e_raw, (__bridge void*)b_e, 0,
@@ -926,7 +1040,7 @@ struct Mtp3Drafter::Impl {
         encode_hc_pre(e_raw, attn_hc, true, C, eps);
         enc_barrier(e_raw);
         encode_linear_auto(e_raw, (__bridge void*)b_x_mid, 0, qkv_idx_proj,
-                           (__bridge void*)b_qkv_idx, 0, nullptr, 0, C, false, &pf_sc);
+                           (__bridge void*)b_qkv_idx, 0, nullptr, 0, C, false, &pf_sc, profile);
         enc_barrier(e_raw);
 
         auto make_slot_qsa_sc = [&](uint32_t i, MtpSlotCache& sl, uint32_t cur_past) -> QsaScratchBuffers {
@@ -999,7 +1113,7 @@ struct Mtp3Drafter::Impl {
 
         enc_barrier(e_raw);
         encode_linear_auto(e_raw, (__bridge void*)b_attn_out, 0, o_proj,
-                           (__bridge void*)b_blk_out, 0, nullptr, 0, C, false, &pf_sc);
+                           (__bridge void*)b_blk_out, 0, nullptr, 0, C, false, &pf_sc, profile);
         enc_barrier(e_raw);
         kd->encode_hc_inject_and_rmsnorm(e_raw, (__bridge void*)b_h_streams, 0,
                                          (__bridge void*)b_blk_out, 0,
@@ -1010,7 +1124,7 @@ struct Mtp3Drafter::Impl {
 
         encode_hc_pre(e_raw, mlp_hc, true, C, eps, /*skip_rmsnorm=*/true);
         enc_barrier(e_raw);
-        encode_mlp_moe(e_raw, moe_sc, pf_sc, C);
+        encode_mlp_moe(e_raw, moe_sc, pf_sc, C, profile);
         enc_barrier(e_raw);
         kd->encode_hc_inject_and_rmsnorm(e_raw, (__bridge void*)b_h_streams, 0,
                                          (__bridge void*)b_blk_out, 0,
@@ -1020,20 +1134,47 @@ struct Mtp3Drafter::Impl {
         enc_barrier(e_raw);
 
         // Step 7: Unified final mixer + lm_head (weights read ONCE for all C slots; disjoint m0 chunks overlap!)
-        // Adaptive draft lm_head: use 4-bit AFFINE4_G64 for C<=2 (bandwidth-bound), exact 8-bit for C>=3!
         encode_hc_pre(e_raw, final_mixer, false, C, eps, /*skip_rmsnorm=*/true);
         enc_barrier(e_raw);
-        const bool use_a4_head = (lm_head_a4.w_q4_buf != nullptr && C <= 2u);
-        for (uint32_t m0 = 0; m0 < C; m0 += 32u) {
-            const uint32_t mc = std::min<uint32_t>(32u, C - m0);
-            const uint64_t x_off = uint64_t(m0) * 2048ull * 2ull;
-            const uint64_t y_off = logits_f32_off + uint64_t(m0) * uint64_t(model_cfg.vocab_size) * 4ull;
-            if (use_a4_head) {
-                kd->encode_affine4_linear(e_raw, (__bridge void*)b_x_mid, x_off, lm_head_a4,
-                                          nullptr, 0, logits_f32_buf, y_off, mc, true);
-            } else {
-                encode_linear_auto(e_raw, (__bridge void*)b_x_mid, x_off, lm_head,
-                                   nullptr, 0, logits_f32_buf, y_off, mc, true, nullptr);
+        if (use_shortlist && has_shortlist && lm_head_a4.w_q4_buf != nullptr) {
+            const bool use_lite_sub = (profile == ModelProfile::Lite &&
+                                       lite_core_vocab_size > 0u &&
+                                       b_lite_shortlist_ids != nil);
+            const uint32_t base_core = use_lite_sub ? lite_core_vocab_size : core_vocab_size;
+            id<MTLBuffer> sl_ids_buf = use_lite_sub ? b_lite_shortlist_ids : b_shortlist_ids;
+            QuantizedAffine4Matrix head_view = lm_head_a4;
+            head_view.N = base_core;
+            const uint32_t active_vocab = base_core + shortlist_extra;
+            for (uint32_t m0 = 0; m0 < C; m0 += 32u) {
+                const uint32_t mc = std::min<uint32_t>(32u, C - m0);
+                const uint64_t x_off = uint64_t(m0) * 2048ull * 2ull;
+                const uint64_t y_off = logits_f32_off + uint64_t(m0) * uint64_t(active_vocab) * 4ull;
+                kd->encode_affine4_linear(e_raw, (__bridge void*)b_x_mid, x_off, head_view,
+                                          nullptr, 0, logits_f32_buf, y_off, mc, true,
+                                          active_vocab, 0u);
+                if (shortlist_extra > 0u) {
+                    kd->encode_affine8_indexed_gemv_f32(
+                        e_raw, (__bridge void*)b_x_mid, x_off, lm_head,
+                        (__bridge void*)sl_ids_buf, uint64_t(base_core) * 4ull,
+                        logits_f32_buf, y_off, mc, shortlist_extra,
+                        active_vocab, base_core, profile);
+                }
+            }
+        } else {
+            const bool use_a4_head = (lm_head_a4.w_q4_buf != nullptr &&
+                                      lm_head_a4.N == static_cast<uint32_t>(model_cfg.vocab_size) &&
+                                      C <= 2u);
+            for (uint32_t m0 = 0; m0 < C; m0 += 32u) {
+                const uint32_t mc = std::min<uint32_t>(32u, C - m0);
+                const uint64_t x_off = uint64_t(m0) * 2048ull * 2ull;
+                const uint64_t y_off = logits_f32_off + uint64_t(m0) * uint64_t(model_cfg.vocab_size) * 4ull;
+                if (use_a4_head) {
+                    kd->encode_affine4_linear(e_raw, (__bridge void*)b_x_mid, x_off, lm_head_a4,
+                                              nullptr, 0, logits_f32_buf, y_off, mc, true);
+                } else {
+                    encode_linear_auto(e_raw, (__bridge void*)b_x_mid, x_off, lm_head,
+                                       nullptr, 0, logits_f32_buf, y_off, mc, true, nullptr, profile);
+                }
             }
         }
     }
@@ -1158,7 +1299,9 @@ struct Mtp3Drafter::Impl {
         const bf16_t* sync_h_4stream,
         int32_t sync_token,
         uint32_t sync_pos,
-        bool need_logprobs
+        bool need_logprobs,
+        std::span<const int32_t> extra_vocab_ids = {},
+        ModelProfile profile = ModelProfile::Full
     ) {
         check_slot(slot_id);
         MtpDraftResult res{};
@@ -1198,10 +1341,31 @@ struct Mtp3Drafter::Impl {
         }
 
         const size_t vocab = static_cast<size_t>(model_cfg.vocab_size);
+        const bool use_shortlist = has_shortlist && !return_logits;
+        const bool use_lite_sub = (use_shortlist && profile == ModelProfile::Lite &&
+                                   lite_core_vocab_size > 0u && b_lite_shortlist_ids != nil);
+        id<MTLBuffer> active_sl_buf = use_lite_sub ? b_lite_shortlist_ids : b_shortlist_ids;
+        const uint32_t active_core = use_lite_sub ? lite_core_vocab_size : core_vocab_size;
+        uint32_t shortlist_extra = 0u;
+        if (use_shortlist && !extra_vocab_ids.empty()) {
+            const std::span<const int32_t> single_list[1] = {extra_vocab_ids};
+            shortlist_extra = prepare_dynamic_extra(single_list, profile);
+        }
+        const uint32_t active_vocab = use_shortlist ? (active_core + shortlist_extra)
+                                                    : static_cast<uint32_t>(vocab);
         const bool has_penalties = (sampling != nullptr &&
                                     (sampling->presence_penalty != 0.0f || sampling->repetition_penalty != 1.0f));
         const bool use_fused_gpu_greedy = (sampling == nullptr ||
                                            (sampling->temperature <= 0.0f && !has_penalties));
+        const bool use_fused_gpu_stoch = (
+            !use_fused_gpu_greedy &&
+            !return_logits &&
+            sampling != nullptr &&
+            sampling->temperature > 0.0f &&
+            !has_penalties &&
+            sampling->top_k > 0 &&
+            sampling->top_k <= static_cast<int32_t>(kGpuTopKStride)
+        );
 
         const auto t0 = std::chrono::steady_clock::now();
 
@@ -1232,7 +1396,8 @@ struct Mtp3Drafter::Impl {
                         nullptr, 0,
                         1u, sync_pos,
                         /*run_head=*/false,
-                        nullptr, 0
+                        nullptr, 0,
+                        false, 0u, profile
                     );
                     enc_barrier(e_raw);
                 }
@@ -1251,19 +1416,32 @@ struct Mtp3Drafter::Impl {
                         nullptr, 0,
                         1u, pos + k,
                         /*run_head=*/true,
-                        (__bridge void*)b_logits_f32, logits_off
+                        (__bridge void*)b_logits_f32, logits_off,
+                        use_shortlist, shortlist_extra, profile
                     );
                     enc_barrier(e_raw);
 
                     // Argmax directly into b_tok_ids[k + 1] so step k + 1 reads it with zero CPU sync!
-                    qd->encode_argmax_f32(
-                        e_raw,
-                        (__bridge void*)b_logits_f32, logits_off,
-                        (__bridge void*)b_tok_ids, uint64_t(k + 1u) * 4ull,
-                        need_logprobs ? (__bridge void*)b_draft_max_vals : nullptr,
-                        need_logprobs ? (uint64_t(k) * 4ull) : 0ull,
-                        1u, static_cast<uint32_t>(vocab)
-                    );
+                    if (use_shortlist) {
+                        qd->encode_argmax_mapped_f32(
+                            e_raw,
+                            (__bridge void*)b_logits_f32, logits_off,
+                            (__bridge void*)active_sl_buf, 0,
+                            (__bridge void*)b_tok_ids, uint64_t(k + 1u) * 4ull,
+                            need_logprobs ? (__bridge void*)b_draft_max_vals : nullptr,
+                            need_logprobs ? (uint64_t(k) * 4ull) : 0ull,
+                            1u, active_vocab
+                        );
+                    } else {
+                        qd->encode_argmax_f32(
+                            e_raw,
+                            (__bridge void*)b_logits_f32, logits_off,
+                            (__bridge void*)b_tok_ids, uint64_t(k + 1u) * 4ull,
+                            need_logprobs ? (__bridge void*)b_draft_max_vals : nullptr,
+                            need_logprobs ? (uint64_t(k) * 4ull) : 0ull,
+                            1u, active_vocab
+                        );
+                    }
 
                     if (need_logprobs) {
                         enc_barrier(e_raw);
@@ -1274,7 +1452,7 @@ struct Mtp3Drafter::Impl {
                             (__bridge void*)b_tok_ids, uint64_t(k + 1u) * 4ull,
                             (__bridge void*)b_draft_max_vals, uint64_t(k) * 4ull,
                             (__bridge void*)b_draft_logprobs, uint64_t(k) * 4ull,
-                            1u, static_cast<uint32_t>(vocab)
+                            1u, active_vocab, use_shortlist
                         );
                     }
 
@@ -1306,6 +1484,126 @@ struct Mtp3Drafter::Impl {
             if (return_logits) {
                 res.draft_logits.resize(size_t(K) * vocab);
                 std::memcpy(res.draft_logits.data(), [b_logits_f32 contents], size_t(K) * vocab * 4u);
+            }
+        } else if (use_fused_gpu_stoch) {
+            // ULTRA-FAST 1-CB FUSED STOCHASTIC PATH:
+            // Pre-draw K uniform samples on CPU, then encode optional sync + ALL K chained MTP steps +
+            // exact GPU Top-K/softmax/top-p/categorical sampling into ONE SINGLE Metal command buffer!
+            std::mt19937_64 local_rng(sampling->seed);
+            std::mt19937_64& active_rng = rng ? *rng : local_rng;
+            std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+            int32_t* tok_ids = static_cast<int32_t*>([b_tok_ids contents]);
+            tok_ids[0] = committed_token;
+            int32_t* kvp = static_cast<int32_t*>([b_kv_pos contents]);
+            float* rand_u = static_cast<float*>([b_topk_rand_u contents]);
+            for (uint32_t k = 0; k < K; ++k) {
+                kvp[k] = static_cast<int32_t>(pos + k);
+                rand_u[k] = std::min(0.99999994f, static_cast<float>(u01(active_rng)));
+            }
+            record_rope_positions(sl, pos, K, nullptr);
+
+            @autoreleasepool {
+                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx->mtl_queue_raw();
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc =
+                    [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                void* e_raw = (__bridge void*)enc;
+
+                if (do_sync) {
+                    encode_mtp_forward(
+                        e_raw, sl,
+                        (__bridge void*)b_h_sync, 0,
+                        (__bridge void*)b_sync_tok_ids, 0,
+                        (__bridge void*)b_sync_kv_pos, 0,
+                        nullptr, 0,
+                        1u, sync_pos,
+                        /*run_head=*/false,
+                        nullptr, 0,
+                        false, 0u, profile
+                    );
+                    enc_barrier(e_raw);
+                }
+
+                for (uint32_t k = 0; k < K; ++k) {
+                    void* step_h_buf = (k == 0u) ? h_last_buf : (__bridge void*)b_h_streams;
+                    const uint64_t step_h_off = (k == 0u) ? h_last_off : 0ull;
+
+                    encode_mtp_forward(
+                        e_raw, sl,
+                        step_h_buf, step_h_off,
+                        (__bridge void*)b_tok_ids, uint64_t(k) * 4ull,
+                        (__bridge void*)b_kv_pos, uint64_t(k) * 4ull,
+                        nullptr, 0,
+                        1u, pos + k,
+                        /*run_head=*/true,
+                        (__bridge void*)b_logits_f32, 0ull,
+                        use_shortlist, shortlist_extra, profile
+                    );
+                    enc_barrier(e_raw);
+
+                    qd->encode_topk_sample_f32(
+                        e_raw,
+                        (__bridge void*)b_logits_f32, 0ull,
+                        use_shortlist ? (__bridge void*)active_sl_buf : nullptr, 0ull,
+                        (__bridge void*)b_topk_rand_u, uint64_t(k) * sizeof(float),
+                        nullptr, 0ull,
+                        (__bridge void*)b_topk_ids, uint64_t(k) * uint64_t(kGpuTopKStride) * sizeof(int32_t),
+                        (__bridge void*)b_topk_probs, uint64_t(k) * uint64_t(kGpuTopKStride) * sizeof(float),
+                        (__bridge void*)b_topk_keep, uint64_t(k) * sizeof(uint32_t),
+                        (__bridge void*)b_tok_ids, uint64_t(k + 1u) * sizeof(int32_t),
+                        1u, active_vocab, active_vocab, kGpuTopKStride,
+                        static_cast<uint32_t>(sampling->top_k),
+                        /*do_sample=*/true,
+                        sampling->temperature,
+                        sampling->top_p
+                    );
+
+                    if (k + 1u < K) {
+                        enc_barrier(e_raw);
+                    }
+                }
+
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if ([cb status] != MTLCommandBufferStatusCompleted) {
+                    NSError* err = [cb error];
+                    std::string msg = err ? [[err localizedDescription] UTF8String] : "command buffer failed";
+                    throw std::runtime_error("Mtp3Drafter draft_k (fused stochastic) failed: " + msg);
+                }
+            }
+
+            sl.cur_seq_len = pos + K;
+            res.end_pos = pos + K;
+            res.draft_tokens.resize(K);
+            res.draft_logprobs.resize(K);
+            res.draft_dists.resize(K);
+
+            const int32_t* out_ids = static_cast<const int32_t*>([b_tok_ids contents]);
+            const int32_t* tk_ids = static_cast<const int32_t*>([b_topk_ids contents]);
+            const float* tk_probs = static_cast<const float*>([b_topk_probs contents]);
+            const uint32_t* tk_keep = static_cast<const uint32_t*>([b_topk_keep contents]);
+
+            for (uint32_t k = 0; k < K; ++k) {
+                const int32_t sampled = out_ids[k + 1u];
+                res.draft_tokens[k] = sampled;
+                const uint32_t keep = std::min<uint32_t>(tk_keep[k], kGpuTopKStride);
+                auto& qd_k = res.draft_dists[k];
+                qd_k.dense = false;
+                qd_k.ids.resize(keep);
+                qd_k.probs.resize(keep);
+                const size_t base = size_t(k) * size_t(kGpuTopKStride);
+                for (uint32_t j = 0; j < keep; ++j) {
+                    qd_k.ids[j] = tk_ids[base + j];
+                    qd_k.probs[j] = static_cast<double>(tk_probs[base + j]);
+                }
+                if (need_logprobs) {
+                    const double p_s = qd_k.prob_of(sampled);
+                    res.draft_logprobs[k] = static_cast<float>(std::log(std::max(p_s, 1e-30)));
+                } else {
+                    res.draft_logprobs[k] = 0.0f;
+                }
             }
         } else {
             // Stochastic (or penalized greedy) path: sample each draft token from the exact filtered
@@ -1351,7 +1649,8 @@ struct Mtp3Drafter::Impl {
                             nullptr, 0,
                             1u, sync_pos,
                             /*run_head=*/false,
-                            nullptr, 0
+                            nullptr, 0,
+                            false, 0u, profile
                         );
                         enc_barrier(e_raw);
                     }
@@ -1364,7 +1663,8 @@ struct Mtp3Drafter::Impl {
                         nullptr, 0,
                         1u, pos + k,
                         /*run_head=*/true,
-                        (__bridge void*)b_logits_f32, 0
+                        (__bridge void*)b_logits_f32, 0,
+                        use_shortlist, shortlist_extra, profile
                     );
 
                     [enc endEncoding];
@@ -1378,6 +1678,9 @@ struct Mtp3Drafter::Impl {
                 }
 
                 const float* row = static_cast<const float*>([b_logits_f32 contents]);
+                const int32_t* id_map = use_shortlist
+                                            ? static_cast<const int32_t*>([active_sl_buf contents])
+                                            : nullptr;
                 if (return_logits) {
                     std::memcpy(res.draft_logits.data() + size_t(k) * vocab, row, vocab * 4u);
                 }
@@ -1385,11 +1688,11 @@ struct Mtp3Drafter::Impl {
                 int32_t sampled = 0;
                 float lp = 0.0f;
                 if (sampling->temperature <= 0.0f) {
-                    // Penalized greedy: skip slow 248K std::exp() loop (greedy verify never uses draft_logprobs!)
-                    sampled = detail::greedy_argmax_penalized(row, vocab, *sampling, active_seen);
+                    // Penalized greedy: skip slow std::exp() loop (greedy verify never uses draft_logprobs!)
+                    sampled = detail::greedy_argmax_penalized(row, active_vocab, *sampling, active_seen, id_map);
                     lp = 0.0f;
                 } else {
-                    auto q_dist = detail::build_filtered_distribution(row, vocab, *sampling, active_seen);
+                    auto q_dist = detail::build_filtered_distribution(row, active_vocab, *sampling, active_seen, id_map);
                     sampled = q_dist.sample(active_rng);
                     const double p_s = q_dist.prob_of(sampled);
                     lp = static_cast<float>(std::log(std::max(p_s, 1e-30)));
@@ -1482,28 +1785,87 @@ void Mtp3Drafter::init(const MetalContext& ctx, const HmqModelLoader& loader, Mt
     id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
 
     // On-the-fly startup weight quantization in ONE single MTLDispatchTypeConcurrent CB:
-    //   - Optional 4-bit draft lm_head (AFFINE8_G64 -> Private Affine4 g=64, 0 target KL loss!)
+    //   - Optional 4-bit draft lm_head (either Core shortlist ~56 MB OR full 248K ~286 MB, 0 target KL!)
     //   - Optional 8-bit HC weights (6 BF16 matrices -> Private Affine8 g=64, ~25 MB -> ~13 MB!)
     impl_->b_lm_head_q4 = nil;
     impl_->b_lm_head_sb4 = nil;
     impl_->lm_head_a4 = {};
+    impl_->has_shortlist = false;
+    impl_->core_vocab_size = 0u;
+    impl_->lite_core_vocab_size = 0u;
+    impl_->core_vocab_ids.clear();
+    impl_->core_vocab_mask.clear();
+    impl_->lite_core_vocab_mask.clear();
+    impl_->extra_dedup_mark.clear();
+    impl_->b_shortlist_ids = nil;
+    impl_->b_lite_shortlist_ids = nil;
     bool do_lm_head_q4 = false;
+    bool do_lm_head_q4_indexed = false;
     if (impl_->cfg.use_affine4_draft_head &&
         impl_->lm_head.entry != nullptr &&
-        impl_->lm_head.entry->dtype == DType::AFFINE8_G64 &&
+        (impl_->lm_head.entry->dtype == DType::AFFINE8_G64 ||
+         impl_->lm_head.entry->dtype == DType::AFFINE8_PROG_G64) &&
         impl_->lm_head.entry->shape.size() == 2) {
-        const uint32_t N = static_cast<uint32_t>(impl_->lm_head.entry->shape[0]);
+        const uint32_t full_N = static_cast<uint32_t>(impl_->lm_head.entry->shape[0]);
         const uint32_t K = static_cast<uint32_t>(impl_->lm_head.entry->shape[1]);
-        if (N > 0u && K > 0u && (K % 64u) == 0u) {
-            impl_->b_lm_head_q4 = alloc_private(dev, size_t(N) * (size_t(K) / 2u));
-            impl_->b_lm_head_sb4 = alloc_private(dev, size_t(N) * (size_t(K) / 64u) * 4u);
-            impl_->lm_head_a4.w_q4_buf = (__bridge void*)impl_->b_lm_head_q4;
-            impl_->lm_head_a4.w_sb_buf = (__bridge void*)impl_->b_lm_head_sb4;
-            impl_->lm_head_a4.w_q4_off = 0ull;
-            impl_->lm_head_a4.w_sb_off = 0ull;
-            impl_->lm_head_a4.N = N;
-            impl_->lm_head_a4.K = K;
-            do_lm_head_q4 = true;
+        if (full_N > 0u && K > 0u && (K % 64u) == 0u) {
+            if (!impl_->cfg.draft_vocab_core_ids.empty()) {
+                impl_->core_vocab_mask.assign(full_N, 0u);
+                impl_->extra_dedup_mark.assign(full_N, 0u);
+                impl_->core_vocab_ids.reserve(impl_->cfg.draft_vocab_core_ids.size());
+                for (int32_t id : impl_->cfg.draft_vocab_core_ids) {
+                    if (id >= 0 && static_cast<uint32_t>(id) < full_N &&
+                        impl_->core_vocab_mask[static_cast<size_t>(id)] == 0u) {
+                        impl_->core_vocab_mask[static_cast<size_t>(id)] = 1u;
+                        impl_->core_vocab_ids.push_back(id);
+                    }
+                }
+                if (!impl_->core_vocab_ids.empty() && impl_->core_vocab_ids.size() < size_t(full_N)) {
+                    const uint32_t V_core = static_cast<uint32_t>(impl_->core_vocab_ids.size());
+                    const uint32_t max_ext = std::min<uint32_t>(
+                        impl_->cfg.max_dynamic_extra_vocab,
+                        full_N - V_core);
+                    impl_->core_vocab_size = V_core;
+                    impl_->max_extra_vocab = max_ext;
+                    impl_->has_shortlist = true;
+                    impl_->b_shortlist_ids = alloc_shared(dev, size_t(V_core + max_ext) * sizeof(int32_t));
+                    std::memcpy([impl_->b_shortlist_ids contents],
+                                impl_->core_vocab_ids.data(),
+                                size_t(V_core) * sizeof(int32_t));
+                    if (impl_->cfg.lite_core_vocab_size > 0u && impl_->cfg.lite_core_vocab_size <= V_core) {
+                        const uint32_t V_lite = impl_->cfg.lite_core_vocab_size;
+                        impl_->lite_core_vocab_size = V_lite;
+                        impl_->lite_core_vocab_mask.assign(full_N, 0u);
+                        for (uint32_t i = 0; i < V_lite; ++i) {
+                            impl_->lite_core_vocab_mask[static_cast<size_t>(impl_->core_vocab_ids[i])] = 1u;
+                        }
+                        impl_->b_lite_shortlist_ids = alloc_shared(dev, size_t(V_lite + max_ext) * sizeof(int32_t));
+                        std::memcpy([impl_->b_lite_shortlist_ids contents],
+                                    impl_->core_vocab_ids.data(),
+                                    size_t(V_lite) * sizeof(int32_t));
+                    }
+                    impl_->b_lm_head_q4 = alloc_private(dev, size_t(V_core) * (size_t(K) / 2u));
+                    impl_->b_lm_head_sb4 = alloc_private(dev, size_t(V_core) * (size_t(K) / 64u) * 4u);
+                    impl_->lm_head_a4.w_q4_buf = (__bridge void*)impl_->b_lm_head_q4;
+                    impl_->lm_head_a4.w_sb_buf = (__bridge void*)impl_->b_lm_head_sb4;
+                    impl_->lm_head_a4.w_q4_off = 0ull;
+                    impl_->lm_head_a4.w_sb_off = 0ull;
+                    impl_->lm_head_a4.N = V_core;
+                    impl_->lm_head_a4.K = K;
+                    do_lm_head_q4_indexed = true;
+                }
+            }
+            if (!do_lm_head_q4_indexed) {
+                impl_->b_lm_head_q4 = alloc_private(dev, size_t(full_N) * (size_t(K) / 2u));
+                impl_->b_lm_head_sb4 = alloc_private(dev, size_t(full_N) * (size_t(K) / 64u) * 4u);
+                impl_->lm_head_a4.w_q4_buf = (__bridge void*)impl_->b_lm_head_q4;
+                impl_->lm_head_a4.w_sb_buf = (__bridge void*)impl_->b_lm_head_sb4;
+                impl_->lm_head_a4.w_q4_off = 0ull;
+                impl_->lm_head_a4.w_sb_off = 0ull;
+                impl_->lm_head_a4.N = full_N;
+                impl_->lm_head_a4.K = K;
+                do_lm_head_q4 = true;
+            }
         }
     }
 
@@ -1559,7 +1921,8 @@ void Mtp3Drafter::init(const MetalContext& ctx, const HmqModelLoader& loader, Mt
                                       impl_->final_mixer.mix_up_sb,
                                       impl_->final_mixer.mix_up_a8);
 
-    if (do_lm_head_q4 || q_attn_di || q_attn_up || q_mlp_di || q_mlp_up || q_fin_di || q_fin_up) {
+    if (do_lm_head_q4 || do_lm_head_q4_indexed ||
+        q_attn_di || q_attn_up || q_mlp_di || q_mlp_up || q_fin_di || q_fin_up) {
         @autoreleasepool {
             id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx.mtl_queue_raw();
             id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -1567,7 +1930,10 @@ void Mtp3Drafter::init(const MetalContext& ctx, const HmqModelLoader& loader, Mt
                 [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
             void* e_raw = (__bridge void*)enc;
 
-            if (do_lm_head_q4) {
+            if (do_lm_head_q4_indexed) {
+                impl_->kd->encode_requant_affine8_to_affine4_indexed(
+                    e_raw, impl_->lm_head, (__bridge void*)impl_->b_shortlist_ids, 0, impl_->lm_head_a4);
+            } else if (do_lm_head_q4) {
                 impl_->kd->encode_requant_affine8_to_affine4(e_raw, impl_->lm_head, impl_->lm_head_a4);
             }
             if (q_attn_di) {
@@ -1630,6 +1996,21 @@ void Mtp3Drafter::init(const MetalContext& ctx, const HmqModelLoader& loader, Mt
 bool Mtp3Drafter::is_initialized() const noexcept { return impl_->initialized; }
 const Mtp3Config& Mtp3Drafter::config() const noexcept { return impl_->cfg; }
 uint32_t Mtp3Drafter::vocab_size() const noexcept { return static_cast<uint32_t>(impl_->model_cfg.vocab_size); }
+bool Mtp3Drafter::has_vocab_shortlist() const noexcept { return impl_->has_shortlist; }
+uint32_t Mtp3Drafter::core_shortlist_size() const noexcept { return impl_->core_vocab_size; }
+bool Mtp3Drafter::is_in_core_shortlist(int32_t token_id) const noexcept {
+    if (!impl_->has_shortlist || token_id < 0) return false;
+    const size_t uid = static_cast<size_t>(token_id);
+    return uid < impl_->core_vocab_mask.size() && impl_->core_vocab_mask[uid] != 0u;
+}
+uint32_t Mtp3Drafter::lite_core_shortlist_size() const noexcept { return impl_->lite_core_vocab_size; }
+bool Mtp3Drafter::is_in_lite_core_shortlist(int32_t token_id) const noexcept {
+    if (impl_->lite_core_vocab_size == 0u || token_id < 0) return false;
+    const size_t uid = static_cast<size_t>(token_id);
+    return uid < impl_->lite_core_vocab_mask.size() && impl_->lite_core_vocab_mask[uid] != 0u;
+}
+const QuantizedAffine4Matrix& Mtp3Drafter::shared_lm_head_a4() const noexcept { return impl_->lm_head_a4; }
+const std::vector<int32_t>& Mtp3Drafter::core_vocab_ids() const noexcept { return impl_->core_vocab_ids; }
 
 void Mtp3Drafter::reset(uint32_t slot_id) {
     impl_->check_slot(slot_id);
@@ -1658,7 +2039,8 @@ void Mtp3Drafter::prefill_mtp(
     uint32_t M,
     uint32_t past_len,
     uint32_t slot_id,
-    const int32_t* rope_pos_3d
+    const int32_t* rope_pos_3d,
+    ModelProfile profile
 ) {
     if (M == 0u) return;
     impl_->check_slot(slot_id);
@@ -1697,7 +2079,7 @@ void Mtp3Drafter::prefill_mtp(
                 chunk_r3d = chunk_r3d_buf.data();
             }
         }
-        prefill_mtp_gpu((__bridge void*)impl_->b_h_in, 0, next_tokens + off, c, past_len + off, slot_id, chunk_r3d);
+        prefill_mtp_gpu((__bridge void*)impl_->b_h_in, 0, next_tokens + off, c, past_len + off, slot_id, chunk_r3d, profile);
     }
 }
 
@@ -1708,7 +2090,8 @@ void Mtp3Drafter::prefill_mtp_gpu(
     uint32_t M,
     uint32_t past_len,
     uint32_t slot_id,
-    const int32_t* rope_pos_3d
+    const int32_t* rope_pos_3d,
+    ModelProfile profile
 ) {
     if (M == 0u) return;
     impl_->check_slot(slot_id);
@@ -1761,7 +2144,8 @@ void Mtp3Drafter::prefill_mtp_gpu(
                 r3d_buf, 0,
                 c, cur_past,
                 /*run_head=*/false,
-                nullptr, 0
+                nullptr, 0,
+                false, 0u, profile
             );
 
             [enc endEncoding];
@@ -1827,6 +2211,7 @@ std::vector<MtpDraftResult> Mtp3Drafter::draft_k_batch(std::span<const MtpBatchD
     sync_indices.reserve(items.size());
     uint32_t max_k = 0u;
     bool all_greedy_no_pen = true;
+    bool all_fused_gpu_stoch = true;
     bool any_want_logits = false;
     bool any_gpu_h = false;
     bool any_need_logprobs = false;
@@ -1862,6 +2247,12 @@ std::vector<MtpDraftResult> Mtp3Drafter::draft_k_batch(std::span<const MtpBatchD
         const bool is_greedy_no_pen = (it.sampling == nullptr ||
                                        (it.sampling->temperature <= 0.0f && !has_pen));
         if (!is_greedy_no_pen) all_greedy_no_pen = false;
+        const bool is_gpu_stoch = (it.sampling != nullptr &&
+                                   it.sampling->temperature > 0.0f &&
+                                   !has_pen &&
+                                   it.sampling->top_k > 0 &&
+                                   it.sampling->top_k <= static_cast<int32_t>(Impl::kGpuTopKStride));
+        if (!is_gpu_stoch) all_fused_gpu_stoch = false;
         if (it.return_logits && !it.return_dists) any_want_logits = true;
         if (it.h_last_buf != nullptr) any_gpu_h = true;
         if (it.need_logprobs) any_need_logprobs = true;
@@ -1879,13 +2270,33 @@ std::vector<MtpDraftResult> Mtp3Drafter::draft_k_batch(std::span<const MtpBatchD
             it.committed_token, it.pos, it.k,
             want_logits, it.sampling, it.rng, it.seen_counts, it.slot_id,
             it.has_sync_step, it.sync_h_4stream, it.sync_token, it.sync_pos,
-            it.need_logprobs);
+            it.need_logprobs, it.extra_vocab_ids, it.profile);
         return results;
     }
 
     const uint32_t C = static_cast<uint32_t>(active_indices.size());
     const uint32_t C_sync = static_cast<uint32_t>(sync_indices.size());
+    const ModelProfile batch_profile = items[active_indices[0]].profile;
     const size_t vocab = static_cast<size_t>(impl_->model_cfg.vocab_size);
+    const bool use_shortlist = impl_->has_shortlist && !any_want_logits;
+    const bool use_lite_sub = (use_shortlist && batch_profile == ModelProfile::Lite &&
+                               impl_->lite_core_vocab_size > 0u && impl_->b_lite_shortlist_ids != nil);
+    id<MTLBuffer> active_sl_buf = use_lite_sub ? impl_->b_lite_shortlist_ids : impl_->b_shortlist_ids;
+    const uint32_t active_core = use_lite_sub ? impl_->lite_core_vocab_size : impl_->core_vocab_size;
+    uint32_t shortlist_extra = 0u;
+    if (use_shortlist) {
+        std::vector<std::span<const int32_t>> extra_lists;
+        extra_lists.reserve(C);
+        for (uint32_t i = 0; i < C; ++i) {
+            const auto& it = items[active_indices[i]];
+            if (!it.extra_vocab_ids.empty()) extra_lists.push_back(it.extra_vocab_ids);
+        }
+        if (!extra_lists.empty()) {
+            shortlist_extra = impl_->prepare_dynamic_extra(extra_lists, batch_profile);
+        }
+    }
+    const uint32_t active_vocab = use_shortlist ? (active_core + shortlist_extra)
+                                                : static_cast<uint32_t>(vocab);
 
     // Align every active slot's MTP QSA KV cache to sync_pos (if fused sync) or item.pos
     for (uint32_t i = 0; i < C; ++i) {
@@ -1977,7 +2388,8 @@ std::vector<MtpDraftResult> Mtp3Drafter::draft_k_batch(std::span<const MtpBatchD
                     (__bridge void*)impl_->b_sync_tok_ids, 0,
                     (__bridge void*)impl_->b_sync_kv_pos, 0,
                     /*run_head=*/false,
-                    nullptr, 0
+                    nullptr, 0,
+                    false, 0u, batch_profile
                 );
                 Impl::enc_barrier(e_raw);
             }
@@ -2006,18 +2418,31 @@ std::vector<MtpDraftResult> Mtp3Drafter::draft_k_batch(std::span<const MtpBatchD
                     (__bridge void*)impl_->b_tok_ids, tok_in_off,
                     (__bridge void*)impl_->b_kv_pos, kv_off,
                     /*run_head=*/true,
-                    (__bridge void*)impl_->b_logits_f32, logits_off
+                    (__bridge void*)impl_->b_logits_f32, logits_off,
+                    use_shortlist, shortlist_extra, batch_profile
                 );
                 Impl::enc_barrier(e_raw);
 
-                impl_->qd->encode_argmax_f32(
-                    e_raw,
-                    (__bridge void*)impl_->b_logits_f32, logits_off,
-                    (__bridge void*)impl_->b_tok_ids, tok_out_off,
-                    any_need_logprobs ? (__bridge void*)impl_->b_draft_max_vals : nullptr,
-                    any_need_logprobs ? lp_off : 0ull,
-                    C, static_cast<uint32_t>(vocab)
-                );
+                if (use_shortlist) {
+                    impl_->qd->encode_argmax_mapped_f32(
+                        e_raw,
+                        (__bridge void*)impl_->b_logits_f32, logits_off,
+                        (__bridge void*)active_sl_buf, 0,
+                        (__bridge void*)impl_->b_tok_ids, tok_out_off,
+                        any_need_logprobs ? (__bridge void*)impl_->b_draft_max_vals : nullptr,
+                        any_need_logprobs ? lp_off : 0ull,
+                        C, active_vocab
+                    );
+                } else {
+                    impl_->qd->encode_argmax_f32(
+                        e_raw,
+                        (__bridge void*)impl_->b_logits_f32, logits_off,
+                        (__bridge void*)impl_->b_tok_ids, tok_out_off,
+                        any_need_logprobs ? (__bridge void*)impl_->b_draft_max_vals : nullptr,
+                        any_need_logprobs ? lp_off : 0ull,
+                        C, active_vocab
+                    );
+                }
 
                 if (any_need_logprobs) {
                     Impl::enc_barrier(e_raw);
@@ -2027,7 +2452,7 @@ std::vector<MtpDraftResult> Mtp3Drafter::draft_k_batch(std::span<const MtpBatchD
                         (__bridge void*)impl_->b_tok_ids, tok_out_off,
                         (__bridge void*)impl_->b_draft_max_vals, lp_off,
                         (__bridge void*)impl_->b_draft_logprobs, lp_off,
-                        C, static_cast<uint32_t>(vocab)
+                        C, active_vocab, use_shortlist
                     );
                 }
 
@@ -2074,6 +2499,176 @@ std::vector<MtpDraftResult> Mtp3Drafter::draft_k_batch(std::span<const MtpBatchD
                     std::memcpy(res.draft_logits.data() + size_t(k) * vocab,
                                 logits_base + (size_t(k) * C + i) * vocab,
                                 vocab * 4u);
+                }
+            }
+        }
+    } else if (all_fused_gpu_stoch && !any_want_logits) {
+        // ULTRA-FAST BATCHED 1-CB STOCHASTIC PATH:
+        // Encode optional fused sync (M = C_sync) + ALL max_k chained stochastic MTP steps
+        // across ALL C slots into ONE SINGLE Metal command buffer (ZERO 98K CPU scans!)
+        impl_->ensure_scratch(C, C, C * (max_k + 1u));
+
+        auto* h_in_dst = static_cast<bf16_t*>([impl_->b_h_in contents]);
+        auto* tok_ids = static_cast<int32_t*>([impl_->b_tok_ids contents]);
+        auto* kvp = static_cast<int32_t*>([impl_->b_kv_pos contents]);
+        auto* rand_u = static_cast<float*>([impl_->b_topk_rand_u contents]);
+        auto* rparams = static_cast<QsaPleDispatcher::RowSamplingParams*>([impl_->b_topk_row_params contents]);
+        std::vector<std::mt19937_64> local_rngs(C);
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+        for (uint32_t i = 0; i < C; ++i) {
+            const auto& it = items[active_indices[i]];
+            auto& sl = impl_->slots[it.slot_id];
+            if (!it.h_last_buf) {
+                std::memcpy(h_in_dst + size_t(i) * 8192u, it.h_last_4stream, 8192u * sizeof(bf16_t));
+            }
+            tok_ids[i] = it.committed_token;
+            local_rngs[i].seed(it.sampling->seed);
+            std::mt19937_64& active_rng = it.rng ? *it.rng : local_rngs[i];
+            rparams[i] = QsaPleDispatcher::RowSamplingParams{
+                1.0f / std::max(it.sampling->temperature, 1e-6f),
+                it.sampling->top_p,
+                static_cast<uint32_t>(it.sampling->top_k),
+                0u
+            };
+            for (uint32_t k = 0; k < max_k; ++k) {
+                kvp[size_t(k) * C + i] = (k < it.k) ? static_cast<int32_t>(it.pos + k) : 0;
+                rand_u[size_t(k) * C + i] =
+                    (k < it.k) ? std::min(0.99999994f, static_cast<float>(u01(active_rng))) : 0.0f;
+            }
+            impl_->record_rope_positions(sl, it.pos, it.k, nullptr);
+        }
+
+        std::vector<Impl::BatchSlotStep> step_slots(C);
+
+        @autoreleasepool {
+            id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)impl_->ctx->mtl_queue_raw();
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+
+            if (any_gpu_h) {
+                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                for (uint32_t i = 0; i < C; ++i) {
+                    const auto& it = items[active_indices[i]];
+                    if (it.h_last_buf != nullptr) {
+                        [blit copyFromBuffer:(__bridge id<MTLBuffer>)it.h_last_buf
+                                sourceOffset:it.h_last_off
+                                    toBuffer:impl_->b_h_in
+                           destinationOffset:NSUInteger(i) * 8192u * sizeof(bf16_t)
+                                        size:8192u * sizeof(bf16_t)];
+                    }
+                }
+                [blit endEncoding];
+            }
+
+            id<MTLComputeCommandEncoder> enc =
+                [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+            void* e_raw = (__bridge void*)enc;
+
+            if (C_sync > 0u) {
+                impl_->encode_mtp_forward_batch(
+                    e_raw, sync_step_slots,
+                    (__bridge void*)impl_->b_h_sync, 0,
+                    (__bridge void*)impl_->b_sync_tok_ids, 0,
+                    (__bridge void*)impl_->b_sync_kv_pos, 0,
+                    /*run_head=*/false,
+                    nullptr, 0,
+                    false, 0u, batch_profile
+                );
+                Impl::enc_barrier(e_raw);
+            }
+
+            for (uint32_t k = 0; k < max_k; ++k) {
+                for (uint32_t i = 0; i < C; ++i) {
+                    const auto& it = items[active_indices[i]];
+                    step_slots[i].slot = &impl_->slots[it.slot_id];
+                    step_slots[i].past_len = it.pos + k;
+                    step_slots[i].active = (k < it.k);
+                }
+
+                void* step_h_buf = (k == 0u) ? (__bridge void*)impl_->b_h_in
+                                             : (__bridge void*)impl_->b_h_streams;
+                const uint64_t tok_in_off = uint64_t(k) * uint64_t(C) * 4ull;
+                const uint64_t tok_out_off = uint64_t(k + 1u) * uint64_t(C) * 4ull;
+                const uint64_t kv_off = uint64_t(k) * uint64_t(C) * 4ull;
+                const uint64_t step_row_off = uint64_t(k) * uint64_t(C);
+
+                impl_->encode_mtp_forward_batch(
+                    e_raw, step_slots,
+                    step_h_buf, 0,
+                    (__bridge void*)impl_->b_tok_ids, tok_in_off,
+                    (__bridge void*)impl_->b_kv_pos, kv_off,
+                    /*run_head=*/true,
+                    (__bridge void*)impl_->b_logits_f32, 0ull,
+                    use_shortlist, shortlist_extra, batch_profile
+                );
+                Impl::enc_barrier(e_raw);
+
+                impl_->qd->encode_topk_sample_f32(
+                    e_raw,
+                    (__bridge void*)impl_->b_logits_f32, 0ull,
+                    use_shortlist ? (__bridge void*)active_sl_buf : nullptr, 0ull,
+                    (__bridge void*)impl_->b_topk_rand_u, step_row_off * sizeof(float),
+                    (__bridge void*)impl_->b_topk_row_params, 0ull,
+                    (__bridge void*)impl_->b_topk_ids, step_row_off * uint64_t(Impl::kGpuTopKStride) * sizeof(int32_t),
+                    (__bridge void*)impl_->b_topk_probs, step_row_off * uint64_t(Impl::kGpuTopKStride) * sizeof(float),
+                    (__bridge void*)impl_->b_topk_keep, step_row_off * sizeof(uint32_t),
+                    (__bridge void*)impl_->b_tok_ids, tok_out_off,
+                    C, active_vocab, active_vocab, Impl::kGpuTopKStride,
+                    Impl::kGpuTopKStride,
+                    /*do_sample=*/true
+                );
+
+                if (k + 1u < max_k) {
+                    Impl::enc_barrier(e_raw);
+                }
+            }
+
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                NSError* err = [cb error];
+                std::string msg = err ? [[err localizedDescription] UTF8String] : "command buffer failed";
+                throw std::runtime_error("Mtp3Drafter draft_k_batch (fused stochastic) failed: " + msg);
+            }
+        }
+
+        const int32_t* out_ids = static_cast<const int32_t*>([impl_->b_tok_ids contents]);
+        const int32_t* tk_ids = static_cast<const int32_t*>([impl_->b_topk_ids contents]);
+        const float* tk_probs = static_cast<const float*>([impl_->b_topk_probs contents]);
+        const uint32_t* tk_keep = static_cast<const uint32_t*>([impl_->b_topk_keep contents]);
+
+        for (uint32_t i = 0; i < C; ++i) {
+            const size_t idx = active_indices[i];
+            const auto& it = items[idx];
+            auto& sl = impl_->slots[it.slot_id];
+            auto& res = results[idx];
+
+            sl.cur_seq_len = it.pos + it.k;
+            res.end_pos = it.pos + it.k;
+            res.draft_tokens.resize(it.k);
+            res.draft_logprobs.resize(it.k);
+            res.draft_dists.resize(it.k);
+
+            for (uint32_t k = 0; k < it.k; ++k) {
+                const size_t row_idx = size_t(k) * C + i;
+                const int32_t sampled = out_ids[size_t(k + 1u) * C + i];
+                res.draft_tokens[k] = sampled;
+                const uint32_t keep = std::min<uint32_t>(tk_keep[row_idx], Impl::kGpuTopKStride);
+                auto& qd_k = res.draft_dists[k];
+                qd_k.dense = false;
+                qd_k.ids.resize(keep);
+                qd_k.probs.resize(keep);
+                const size_t base = row_idx * size_t(Impl::kGpuTopKStride);
+                for (uint32_t j = 0; j < keep; ++j) {
+                    qd_k.ids[j] = tk_ids[base + j];
+                    qd_k.probs[j] = static_cast<double>(tk_probs[base + j]);
+                }
+                if (it.need_logprobs) {
+                    const double p_s = qd_k.prob_of(sampled);
+                    res.draft_logprobs[k] = static_cast<float>(std::log(std::max(p_s, 1e-30)));
+                } else {
+                    res.draft_logprobs[k] = 0.0f;
                 }
             }
         }
@@ -2168,7 +2763,8 @@ std::vector<MtpDraftResult> Mtp3Drafter::draft_k_batch(std::span<const MtpBatchD
                         (__bridge void*)impl_->b_sync_tok_ids, 0,
                         (__bridge void*)impl_->b_sync_kv_pos, 0,
                         /*run_head=*/false,
-                        nullptr, 0
+                        nullptr, 0,
+                        false, 0u, batch_profile
                     );
                     Impl::enc_barrier(e_raw);
                 }
@@ -2179,7 +2775,8 @@ std::vector<MtpDraftResult> Mtp3Drafter::draft_k_batch(std::span<const MtpBatchD
                     (__bridge void*)impl_->b_tok_ids, 0,
                     (__bridge void*)impl_->b_kv_pos, 0,
                     /*run_head=*/true,
-                    (__bridge void*)impl_->b_logits_f32, 0
+                    (__bridge void*)impl_->b_logits_f32, 0,
+                    use_shortlist, shortlist_extra, batch_profile
                 );
                 [enc endEncoding];
                 [cb commit];
@@ -2192,6 +2789,9 @@ std::vector<MtpDraftResult> Mtp3Drafter::draft_k_batch(std::span<const MtpBatchD
             }
 
             const float* logits_base = static_cast<const float*>([impl_->b_logits_f32 contents]);
+            const int32_t* id_map = use_shortlist
+                                        ? static_cast<const int32_t*>([active_sl_buf contents])
+                                        : nullptr;
             const SamplingParams default_greedy{};
 
             for (uint32_t i = 0; i < C; ++i) {
@@ -2201,7 +2801,7 @@ std::vector<MtpDraftResult> Mtp3Drafter::draft_k_batch(std::span<const MtpBatchD
 
                 auto& sl = impl_->slots[it.slot_id];
                 auto& res = results[idx];
-                const float* row = logits_base + size_t(i) * vocab;
+                const float* row = logits_base + size_t(i) * size_t(active_vocab);
 
                 if (want_logits[i]) {
                     std::memcpy(res.draft_logits.data() + size_t(k) * vocab, row, vocab * 4u);
@@ -2214,11 +2814,11 @@ std::vector<MtpDraftResult> Mtp3Drafter::draft_k_batch(std::span<const MtpBatchD
 
                 if (!it.sampling || it.sampling->temperature <= 0.0f) {
                     const SamplingParams& sp = it.sampling ? *it.sampling : default_greedy;
-                    sampled = detail::greedy_argmax_penalized(row, vocab, sp, active_seen);
+                    sampled = detail::greedy_argmax_penalized(row, active_vocab, sp, active_seen, id_map);
                     lp = 0.0f;
                 } else {
                     std::mt19937_64& active_rng = it.rng ? *it.rng : local_rngs[i];
-                    auto q_dist = detail::build_filtered_distribution(row, vocab, *it.sampling, active_seen);
+                    auto q_dist = detail::build_filtered_distribution(row, active_vocab, *it.sampling, active_seen, id_map);
                     sampled = q_dist.sample(active_rng);
                     const double p_s = q_dist.prob_of(sampled);
                     lp = static_cast<float>(std::log(std::max(p_s, 1e-30)));

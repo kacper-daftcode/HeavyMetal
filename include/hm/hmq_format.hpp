@@ -12,8 +12,10 @@ namespace hm {
 
 inline constexpr char kHmqMagic[8] = {'H', 'M', 'Q', '1', '\0', '\0', '\0', '\0'};
 inline constexpr uint32_t kHmqFormatVersion = 1;
+inline constexpr char kHmqMagicV2[8] = {'H', 'M', 'Q', '2', '\0', '\0', '\0', '\0'};
+inline constexpr uint32_t kHmqFormatVersionV2 = 2;
 
-// 64-byte binary header at offset 0 of weights.hmq
+// 64-byte binary header at offset 0 of weights.hmq / weights_base.hmq / weights_delta.hmq
 struct HmqFileHeader {
     char magic[8];
     uint32_t version;
@@ -34,21 +36,31 @@ struct HmqSplitInfo {
 struct HmqTensorEntry {
     std::string name;
     std::string role;          // "routed", "dense", "head", "micro_bf16", "norm", "embed", "vision", "ple", "mtp_routed", "mtp_dense", "const"
-    std::string file;          // "weights.hmq" or "ple.bin"
+    std::string file;          // "weights.hmq" (v1), "weights_base.hmq" (v2), or "ple.bin"
     DType dtype = DType::BF16;
     std::vector<int64_t> shape;
 
-    uint64_t data_offset = 0;  // Byte offset of raw/quantized data in `file`
-    uint64_t data_bytes = 0;   // Byte size of raw/quantized data
-    uint64_t sb_offset = 0;    // Byte offset of AffineScaleBias array (0 if non-quantized)
+    uint64_t data_offset = 0;  // Byte offset of raw/quantized/base data in `file`
+    uint64_t data_bytes = 0;   // Byte size of raw/quantized/base data
+    uint64_t sb_offset = 0;    // Byte offset of AffineScaleBias array in `file` (0 if non-quantized)
     uint64_t sb_bytes = 0;     // Byte size of AffineScaleBias array (0 if non-quantized)
-    uint32_t group_size = 0;   // 64 for affine6/8, 0 otherwise
+    uint32_t group_size = 0;   // 64 for affine6/8/prog, 0 otherwise
+
+    // HMQ v2 progressive delta plane ("weights_delta.hmq"), unused (0/empty) in v1 or non-progressive tensors
+    std::string delta_file;
+    uint64_t delta_offset = 0;
+    uint64_t delta_bytes = 0;
 
     // For Shared-X fused tensors, records original sub-tensors along axis 0 (N)
     std::vector<HmqSplitInfo> splits;
 
+    bool is_progressive() const noexcept {
+        return dtype == DType::AFFINE6_PROG_G64 || dtype == DType::AFFINE8_PROG_G64;
+    }
+
     bool is_quantized() const noexcept {
-        return dtype == DType::AFFINE6_G64 || dtype == DType::AFFINE8_G64;
+        return dtype == DType::AFFINE4_G64 || dtype == DType::AFFINE6_G64 ||
+               dtype == DType::AFFINE8_G64 || is_progressive();
     }
 
     int64_t numel() const noexcept {
@@ -115,19 +127,84 @@ struct Qwen4Config {
     std::vector<std::string> layer_types;
 };
 
+struct BailingConfig {
+    int num_hidden_layers = 24;
+    int hidden_size = 1536;
+    int intermediate_size = 4608;
+    int vocab_size = 157184;
+    int first_k_dense_replace = 1;
+    int layer_group_size = 4;
+
+    // Attention (18L KDA + 6L MLA)
+    int num_attention_heads = 16;
+    int num_key_value_heads = 16;
+    int head_dim = 128;
+
+    // MLA
+    int q_lora_rank = 256;
+    int kv_lora_rank = 512;
+    int qk_nope_head_dim = 128;
+    int qk_rope_head_dim = 64;
+    int v_head_dim = 128;
+    double rope_theta = 6000000.0;
+    bool rope_interleave = true;
+    std::string gated_attention = "head_wise";
+
+    // KDA (Kimi Delta Attention)
+    int short_conv_kernel_size = 4;
+    float kda_lower_bound = -5.0f;
+    bool kda_safe_gate = true;
+
+    // MoE
+    int num_experts = 128;
+    int num_experts_per_tok = 8;
+    int n_group = 8;
+    int topk_group = 4;
+    int moe_intermediate_size = 512;
+    int moe_shared_expert_intermediate_size = 512;
+    int num_shared_experts = 1;
+    float routed_scaling_factor = 2.5f;
+
+    // Recover-LoRA
+    bool lora_enabled = false;
+    int lora_rank = 16;
+    float lora_alpha = 32.0f;
+
+    float rms_norm_eps = 1e-6f;
+    int max_position_embeddings = 131072;
+    int bos_token_id = 156891;
+    int pad_token_id = 156892;
+    int eos_token_id = 156895;
+
+    bool is_mla_layer(int layer_idx) const noexcept {
+        return ((layer_idx + 1) % layer_group_size == 0) ||
+               (layer_idx >= (num_hidden_layers / layer_group_size) * layer_group_size);
+    }
+};
+
 struct HmqManifest {
     uint32_t format_version = kHmqFormatVersion;
     std::string model_type = "qwen4_moe";
     QuantMode quant_mode = QuantMode::Affine6b8b;
     uint32_t group_size = kGroupSize;
     bool head_bf16 = false;
-    uint64_t weights_file_bytes = 0;
+    uint64_t weights_file_bytes = 0; // weights.hmq (v1) or weights_base.hmq (v2)
+    uint64_t delta_file_bytes = 0;   // weights_delta.hmq (v2 only; 0 in v1)
     uint64_t ple_file_bytes = 0;
     Qwen4Config config;
+    BailingConfig bailing_config;
     std::vector<HmqTensorEntry> tensors;
 
     // Lookup helper (built on load / rebuild_index)
     std::unordered_map<std::string, size_t> index;
+
+    bool is_bailing() const noexcept {
+        return model_type == "bailing_moe_v3";
+    }
+
+    bool is_progressive_v2() const noexcept {
+        return format_version == kHmqFormatVersionV2 && delta_file_bytes > 0;
+    }
 
     void rebuild_index();
     const HmqTensorEntry* find(const std::string& name) const noexcept;
@@ -137,5 +214,8 @@ struct HmqManifest {
 };
 
 Qwen4Config parse_qwen4_config_file(const std::filesystem::path& config_json_path);
+BailingConfig parse_bailing_config_file(const std::filesystem::path& config_json_path);
+// Detect model architecture from config.json ("bailing_moe_v3" or "qwen4_moe").
+std::string detect_source_model_type(const std::filesystem::path& config_json_path);
 
 } // namespace hm

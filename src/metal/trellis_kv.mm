@@ -325,6 +325,7 @@ struct TrellisKvPool::Impl {
     size_t page_bytes_layer = 0;
     size_t layer_nbytes = 0;
     size_t total_nbytes = 0;
+    size_t max_q_heads = 0;
     uint32_t page_stride_words = 0;
 
     std::vector<uint16_t> lut_host;
@@ -388,9 +389,9 @@ struct TrellisKvPool::Impl {
                 throw std::runtime_error("Failed to allocate Trellis-KV 4 KiB LUT MTLBuffer");
             }
 
-            const uint32_t chunk_cap = std::min(cfg.max_batch_tokens, 32u);
-            const size_t max_q_heads = std::max<size_t>(kTrellisDefaultQHeads, cfg.num_kv_heads * 8u);
-            const size_t slots = static_cast<size_t>(chunk_cap) * max_q_heads * static_cast<size_t>(cfg.max_splits);
+            max_q_heads = std::max<size_t>(kTrellisDefaultQHeads, cfg.num_kv_heads * 8u);
+            const size_t slots =
+                static_cast<size_t>(cfg.max_batch_tokens) * max_q_heads * static_cast<size_t>(cfg.max_splits);
 
             partial_o_buf = [dev newBufferWithLength:slots * kTrellisHeadDim * sizeof(uint16_t)
                                              options:MTLResourceStorageModePrivate];
@@ -399,6 +400,9 @@ struct TrellisKvPool::Impl {
             }
             partial_ml_buf = [dev newBufferWithLength:slots * 2u * sizeof(float)
                                               options:MTLResourceStorageModePrivate];
+            if (!partial_ml_buf) {
+                throw std::runtime_error("Failed to allocate Trellis-KV FP32 Split-K partial_ml scratch MTLBuffer");
+            }
             ht_keys_buf = [dev newBufferWithLength:kDevHtCapacity * sizeof(uint32_t)
                                            options:MTLResourceStorageModePrivate];
             ht_masks_buf = [dev newBufferWithLength:kDevHtCapacity * sizeof(uint32_t)
@@ -558,11 +562,16 @@ void TrellisKvPool::encode_attention(
     void* positions_buf, uint64_t positions_off,
     void* topk_blocks_buf, uint64_t topk_off,
     void* out_buf, uint64_t out_off,
-    const TrellisAttnParams& p
+    const TrellisAttnParams& p,
+    uint32_t* out_num_splits
 ) const {
-    if (p.M == 0u || p.kv_len == 0u) return;
+    if (out_num_splits) *out_num_splits = 0u;
+    if (p.M == 0u || (p.splitk_phase != 2u && p.kv_len == 0u)) return;
     if (p.layer >= impl_->cfg.num_layers) {
         throw std::out_of_range("TrellisKvPool::encode_attention layer out of range");
+    }
+    if (p.splitk_phase > 2u) {
+        throw std::invalid_argument("TrellisKvPool::encode_attention splitk_phase must be 0, 1, or 2");
     }
     const uint32_t h_kv = impl_->cfg.num_kv_heads;
     if (p.num_q_heads == 0u || (p.num_q_heads % h_kv) != 0u || (p.num_q_heads / h_kv) > 8u) {
@@ -575,16 +584,81 @@ void TrellisKvPool::encode_attention(
     const uint32_t gate_tok_stride = (p.gate_tok_stride != 0u) ? p.gate_tok_stride : (p.num_q_heads * kTrellisHeadDim);
     const uint32_t out_tok_stride = (p.out_tok_stride != 0u) ? p.out_tok_stride : (p.num_q_heads * kTrellisHeadDim);
 
-    const bool is_sparse = (topk_blocks_buf != nullptr && p.num_topk_blocks > 0u);
-    const uint32_t max_chunk = std::min(impl_->cfg.max_batch_tokens, 32u);
+    // Partition Split-K scratch across concurrent Wave 3 slots by token offset using fixed
+    // per-token stride (max_q_heads * max_splits) so slots with different num_splits never collide.
+    const uint64_t partial_slot_base =
+        static_cast<uint64_t>(p.scratch_m_offset) *
+        static_cast<uint64_t>(impl_->max_q_heads) *
+        static_cast<uint64_t>(impl_->cfg.max_splits);
+    const uint64_t partial_o_off =
+        partial_slot_base * static_cast<uint64_t>(kTrellisHeadDim) * sizeof(uint16_t);
+    const uint64_t partial_ml_off =
+        partial_slot_base * 2ull * sizeof(float);
 
     id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
-    id<MTLBuffer> bQ = (__bridge id<MTLBuffer>)q_buf;
     id<MTLBuffer> bGate = gate_buf ? (__bridge id<MTLBuffer>)gate_buf : impl_->dummy_buf;
+    id<MTLBuffer> bOut = (__bridge id<MTLBuffer>)out_buf;
+
+    // Phase 2: reduce-only pass using caller-provided p.force_splits (Wave 3b concurrent multi-slot decode)
+    if (p.splitk_phase == 2u) {
+        const uint32_t num_splits = std::min(p.force_splits, impl_->cfg.max_splits);
+        if (out_num_splits) *out_num_splits = num_splits;
+        if (num_splits <= 1u) return;
+        if (p.M > impl_->cfg.max_batch_tokens || p.scratch_m_offset > impl_->cfg.max_batch_tokens - p.M) {
+            throw std::out_of_range("TrellisKvPool::encode_attention scratch_m_offset + M exceeds max_batch_tokens");
+        }
+        TrellisAttnArgs aa{
+            p.M,
+            p.num_q_heads,
+            h_kv,
+            p.kv_len,
+            impl_->cfg.page_size,
+            impl_->page_stride_words,
+            num_splits,
+            0u,
+            0u,
+            p.topk_stride,
+            q_tok_stride,
+            p.q_head_stride,
+            gate_tok_stride,
+            p.gate_head_stride,
+            out_tok_stride,
+            p.base_pos,
+            (positions_buf != nullptr) ? 1u : 0u,
+            (gate_buf != nullptr) ? 1u : 0u,
+            0u,
+            p.scale
+        };
+        [enc setComputePipelineState:impl_->pso_reduce];
+        [enc setBuffer:impl_->partial_o_buf offset:partial_o_off atIndex:0];
+        [enc setBuffer:impl_->partial_ml_buf offset:partial_ml_off atIndex:1];
+        [enc setBuffer:bGate offset:(gate_buf ? gate_off : 0ull) atIndex:2];
+        [enc setBuffer:bOut offset:out_off atIndex:3];
+        [enc setBytes:&aa length:sizeof(aa) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(p.num_q_heads, p.M, 1)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        return;
+    }
+
+    const bool is_sparse = (topk_blocks_buf != nullptr && p.num_topk_blocks > 0u);
+    const bool direct_sparse_full = is_sparse && (p.dedup_mode == 1u);
+    // Phase 1.2: Zero-barrier single-launch prefill for M >= 128 when neither unique_* nor partial_*
+    // scratch is needed (dense causal mode=0 or direct sparse mode=1 with num_splits=1).
+    const bool single_launch_prefill =
+        (p.force_splits == 0u && p.M >= 128u) && (!is_sparse || direct_sparse_full);
+    const uint32_t max_chunk = single_launch_prefill
+                                   ? p.M
+                                   : std::min(impl_->cfg.max_batch_tokens, 32u);
+
+    if (p.splitk_phase == 1u && p.M > max_chunk) {
+        throw std::invalid_argument(
+            "TrellisKvPool::encode_attention splitk_phase=1 requires single chunk (M <= max_chunk)");
+    }
+
+    id<MTLBuffer> bQ = (__bridge id<MTLBuffer>)q_buf;
     id<MTLBuffer> bPT = (__bridge id<MTLBuffer>)page_table_buf;
     id<MTLBuffer> bPos = positions_buf ? (__bridge id<MTLBuffer>)positions_buf : impl_->dummy_buf;
     id<MTLBuffer> bTopk = is_sparse ? (__bridge id<MTLBuffer>)topk_blocks_buf : impl_->dummy_buf;
-    id<MTLBuffer> bOut = (__bridge id<MTLBuffer>)out_buf;
 
     for (uint32_t m_off = 0u; m_off < p.M; m_off += max_chunk) {
         if (m_off > 0u) {
@@ -601,7 +675,7 @@ void TrellisKvPool::encode_attention(
         //   Path 3 (device hash dedup, m4): 32768-slot global L2 lock-free hash table
         const bool use_direct_sparse =
             is_sparse && (chunk_M == 1u || p.dedup_mode == 1u ||
-                          (p.dedup_mode == 0u && chunk_M <= 4u && p.num_topk_blocks <= 512u));
+                          (p.dedup_mode == 0u && chunk_M <= 4u && p.num_topk_blocks <= 513u)); // 512 top-k + 1 tail block
         const bool force_dev = (p.dedup_mode == 3u);
         const uint32_t m_tile = (!is_sparse) ? ((chunk_M > 1u) ? 4u : 1u)
                                              : (use_direct_sparse ? 1u : 4u);
@@ -672,7 +746,9 @@ void TrellisKvPool::encode_attention(
         const uint32_t base_tgs = num_tiles * h_kv;
 
         uint32_t num_splits = 1u;
-        if (p.force_splits > 0u) {
+        if (single_launch_prefill) {
+            num_splits = 1u;
+        } else if (p.force_splits > 0u) {
             num_splits = std::min(p.force_splits, impl_->cfg.max_splits);
         } else if (approx_blocks >= 32u) {
             // M5 Max 40-core wave-aligned split-K targets:
@@ -686,6 +762,17 @@ void TrellisKvPool::encode_attention(
             num_splits = std::min({target_sp, impl_->cfg.max_splits, max_by_blks});
         }
         num_splits = std::max(1u, num_splits);
+
+        if (out_num_splits) *out_num_splits = num_splits;
+
+        if (num_splits > 1u &&
+            (chunk_M > impl_->cfg.max_batch_tokens ||
+             p.scratch_m_offset > impl_->cfg.max_batch_tokens - chunk_M)) {
+            throw std::out_of_range(
+                "TrellisKvPool::encode_attention scratch_m_offset + chunk_M exceeds max_batch_tokens");
+        }
+        const uint64_t bind_po_off = (num_splits > 1u) ? partial_o_off : 0ull;
+        const uint64_t bind_pml_off = (num_splits > 1u) ? partial_ml_off : 0ull;
 
         TrellisAttnArgs aa{
             chunk_M,
@@ -725,20 +812,20 @@ void TrellisKvPool::encode_attention(
         [enc setBuffer:impl_->unique_blocks_buf offset:0 atIndex:8];
         [enc setBuffer:impl_->unique_masks_buf offset:0 atIndex:9];
         [enc setBuffer:impl_->unique_count_buf offset:0 atIndex:10];
-        [enc setBuffer:impl_->partial_o_buf offset:0 atIndex:11];
-        [enc setBuffer:impl_->partial_ml_buf offset:0 atIndex:12];
+        [enc setBuffer:impl_->partial_o_buf offset:bind_po_off atIndex:11];
+        [enc setBuffer:impl_->partial_ml_buf offset:bind_pml_off atIndex:12];
         [enc setBuffer:bOut offset:out_off atIndex:13];
         [enc setBytes:&aa length:sizeof(aa) atIndex:14];
         [enc dispatchThreadgroups:MTLSizeMake(h_kv, num_splits, num_tiles)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        if (num_splits > 1u) {
+        if (num_splits > 1u && p.splitk_phase == 0u) {
             // Concurrent-safe barrier: reduce reads partial_o_buf & partial_ml_buf written by attn.
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
             [enc setComputePipelineState:impl_->pso_reduce];
-            [enc setBuffer:impl_->partial_o_buf offset:0 atIndex:0];
-            [enc setBuffer:impl_->partial_ml_buf offset:0 atIndex:1];
+            [enc setBuffer:impl_->partial_o_buf offset:bind_po_off atIndex:0];
+            [enc setBuffer:impl_->partial_ml_buf offset:bind_pml_off atIndex:1];
             [enc setBuffer:bGate offset:(gate_buf ? gate_off : 0ull) atIndex:2];
             [enc setBuffer:bOut offset:out_off atIndex:3];
             [enc setBytes:&aa length:sizeof(aa) atIndex:4];

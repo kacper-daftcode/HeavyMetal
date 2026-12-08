@@ -13,6 +13,8 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -458,6 +460,339 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
     if (opts.verbose) {
         std::printf("[HeavyMetal] Done in %.2f s -> %s\n",
                     stats.elapsed_total_sec, opts.dst_dir.c_str());
+    }
+    return stats;
+}
+
+ConvertStats repack_hmq_v1_to_v2(const RepackV2Options& opts) {
+    const auto t_start = std::chrono::steady_clock::now();
+    ConvertStats stats;
+
+    const auto src_manifest_path = opts.src_hmq_dir / "manifest.json";
+    const auto src_weights_path = opts.src_hmq_dir / "weights.hmq";
+    if (!std::filesystem::exists(src_manifest_path) || !std::filesystem::exists(src_weights_path)) {
+        throw std::runtime_error("Source HMQ v1 directory missing manifest.json or weights.hmq: " +
+                                 opts.src_hmq_dir.string());
+    }
+    std::filesystem::create_directories(opts.dst_hmq_dir);
+
+    const HmqManifest v1 = HmqManifest::load_from_file(src_manifest_path);
+    if (v1.format_version != kHmqFormatVersion) {
+        throw std::runtime_error("repack_hmq_v1_to_v2 requires HMQ v1 source (got version " +
+                                 std::to_string(v1.format_version) + ")");
+    }
+    stats.source_tensor_count = v1.tensors.size();
+    stats.output_tensor_count = v1.tensors.size();
+
+    // Read-only mmap of source weights.hmq
+    int sfd = ::open(src_weights_path.c_str(), O_RDONLY);
+    if (sfd < 0) {
+        throw std::runtime_error("Cannot open source weights.hmq: " + src_weights_path.string());
+    }
+    struct stat st{};
+    if (::fstat(sfd, &st) != 0) {
+        ::close(sfd);
+        throw std::runtime_error("fstat failed on source weights.hmq");
+    }
+    const size_t src_size = static_cast<size_t>(st.st_size);
+    void* src_map = ::mmap(nullptr, src_size, PROT_READ, MAP_PRIVATE, sfd, 0);
+    if (src_map == MAP_FAILED) {
+        ::close(sfd);
+        throw std::runtime_error("mmap failed on source weights.hmq");
+    }
+    ::madvise(src_map, src_size, MADV_SEQUENTIAL);
+
+    struct MmapGuard {
+        void* p;
+        size_t n;
+        int fd;
+        ~MmapGuard() {
+            if (p && p != MAP_FAILED) ::munmap(p, n);
+            if (fd >= 0) ::close(fd);
+        }
+    } src_guard{src_map, src_size, sfd};
+
+    const auto* src_hdr = static_cast<const HmqFileHeader*>(src_map);
+    if (std::memcmp(src_hdr->magic, kHmqMagic, sizeof(kHmqMagic)) != 0 ||
+        src_hdr->version != kHmqFormatVersion) {
+        throw std::runtime_error("Invalid HMQ v1 binary header in " + src_weights_path.string());
+    }
+
+    // Build HMQ v2 manifest layout:
+    //   weights_base.hmq : BF16/norm/embed/micro_bf16/vision + W_base(hi4, 32 B/grp) + W_sb(4 B/grp)
+    //   weights_delta.hmq: W_delta(lo2 16 B/grp for 6b; lo4 32 B/grp for 8b)
+    uint64_t base_cursor = align_up(sizeof(HmqFileHeader), kTensorAlign);
+    uint64_t delta_cursor = align_up(sizeof(HmqFileHeader), kTensorAlign);
+
+    HmqManifest v2 = v1;
+    v2.format_version = kHmqFormatVersionV2;
+    v2.tensors.clear();
+    v2.tensors.reserve(v1.tensors.size());
+
+    for (const auto& e1 : v1.tensors) {
+        HmqTensorEntry e2 = e1;
+        if (e1.file == "ple.bin") {
+            v2.tensors.push_back(std::move(e2));
+            continue;
+        }
+        e2.file = "weights_base.hmq";
+        if (e1.dtype == DType::AFFINE6_G64 || e1.dtype == DType::AFFINE8_G64) {
+            const uint64_t K = static_cast<uint64_t>(e1.shape.back());
+            const uint64_t rows = static_cast<uint64_t>(e1.numel()) / K;
+            const uint64_t groups = rows * (K / kGroupSize);
+            const bool is_6b = (e1.dtype == DType::AFFINE6_G64);
+
+            e2.dtype = is_6b ? DType::AFFINE6_PROG_G64 : DType::AFFINE8_PROG_G64;
+            e2.data_bytes = groups * kAffine4GroupBytes; // 32 B/group hi4
+            e2.sb_bytes = groups * sizeof(AffineScaleBias);
+            e2.group_size = kGroupSize;
+
+            base_cursor = align_up(base_cursor, kTensorAlign);
+            e2.data_offset = base_cursor;
+            base_cursor += e2.data_bytes;
+
+            base_cursor = align_up(base_cursor, kTensorAlign);
+            e2.sb_offset = base_cursor;
+            base_cursor += e2.sb_bytes;
+
+            e2.delta_file = "weights_delta.hmq";
+            e2.delta_bytes = groups * (is_6b ? kAffine2GroupBytes : kAffine4GroupBytes);
+            delta_cursor = align_up(delta_cursor, kTensorAlign);
+            e2.delta_offset = delta_cursor;
+            delta_cursor += e2.delta_bytes;
+        } else {
+            base_cursor = align_up(base_cursor, kTensorAlign);
+            e2.data_offset = base_cursor;
+            base_cursor += e2.data_bytes;
+            e2.sb_offset = 0;
+            e2.sb_bytes = 0;
+            e2.delta_file.clear();
+            e2.delta_offset = 0;
+            e2.delta_bytes = 0;
+        }
+        v2.tensors.push_back(std::move(e2));
+    }
+
+    const uint64_t total_base_bytes = align_up(base_cursor, kPageSize);
+    const uint64_t total_delta_bytes = align_up(delta_cursor, kPageSize);
+    v2.weights_file_bytes = total_base_bytes;
+    v2.delta_file_bytes = total_delta_bytes;
+    stats.weights_bytes = total_base_bytes;
+    stats.delta_bytes = total_delta_bytes;
+    stats.ple_bytes = v2.ple_file_bytes;
+
+    const int nthreads = (opts.num_threads > 0)
+                             ? opts.num_threads
+                             : std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+
+    if (opts.verbose) {
+        std::printf("[HeavyMetal] Repacking HMQ v1 -> HMQ v2 (lossless progressive MSB-first) using %d CPU threads\n",
+                    nthreads);
+        std::printf("  Source          : %s (%.2f GiB)\n",
+                    opts.src_hmq_dir.c_str(),
+                    static_cast<double>(v1.weights_file_bytes) / (1024.0 * 1024.0 * 1024.0));
+        std::printf("  weights_base.hmq: %.2f GiB (%llu B, Lite + shared base)\n",
+                    static_cast<double>(total_base_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<unsigned long long>(total_base_bytes));
+        std::printf("  weights_delta.hmq: %.2f GiB (%llu B, Full refinement)\n",
+                    static_cast<double>(total_delta_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    static_cast<unsigned long long>(total_delta_bytes));
+        std::fflush(stdout);
+    }
+
+    struct RepackChunk {
+        size_t tensor_idx = 0;
+        uint64_t group_begin = 0;
+        uint64_t group_count = 0;
+    };
+    std::vector<RepackChunk> chunks;
+    chunks.reserve(4096);
+
+    for (size_t i = 0; i < v1.tensors.size(); ++i) {
+        const auto& e1 = v1.tensors[i];
+        if (e1.file == "ple.bin") continue;
+        if (e1.dtype == DType::AFFINE6_G64 || e1.dtype == DType::AFFINE8_G64) {
+            const uint64_t K = static_cast<uint64_t>(e1.shape.back());
+            const uint64_t rows = static_cast<uint64_t>(e1.numel()) / K;
+            const uint64_t groups = rows * (K / kGroupSize);
+            constexpr uint64_t kGroupsPerChunk = 262144; // ~12-16 MiB per chunk
+            for (uint64_t g0 = 0; g0 < groups; g0 += kGroupsPerChunk) {
+                uint64_t gc = std::min(kGroupsPerChunk, groups - g0);
+                chunks.push_back({i, g0, gc});
+            }
+        } else {
+            chunks.push_back({i, 0, 0});
+        }
+    }
+
+    const auto t_w0 = std::chrono::steady_clock::now();
+    int base_fd = open_output_file(opts.dst_hmq_dir / "weights_base.hmq", total_base_bytes);
+    int delta_fd = open_output_file(opts.dst_hmq_dir / "weights_delta.hmq", total_delta_bytes);
+
+    std::atomic<size_t> next_chunk{0};
+    std::atomic<size_t> done_chunks{0};
+    std::atomic<bool> has_err{false};
+    std::mutex err_mtx;
+    std::exception_ptr first_err = nullptr;
+    const auto* src_bytes = static_cast<const uint8_t*>(src_map);
+
+    auto worker_fn = [&]() {
+        std::vector<uint8_t> base_buf;
+        std::vector<uint8_t> delta_buf;
+        while (true) {
+            if (has_err.load(std::memory_order_acquire)) return;
+            const size_t ci = next_chunk.fetch_add(1, std::memory_order_relaxed);
+            if (ci >= chunks.size()) break;
+            try {
+                const auto& ch = chunks[ci];
+                const auto& e1 = v1.tensors[ch.tensor_idx];
+                const auto& e2 = v2.tensors[ch.tensor_idx];
+                if (e1.dtype == DType::AFFINE6_G64) {
+                    const size_t base_nbytes = static_cast<size_t>(ch.group_count * kAffine4GroupBytes);
+                    const size_t delta_nbytes = static_cast<size_t>(ch.group_count * kAffine2GroupBytes);
+                    const size_t sb_nbytes = static_cast<size_t>(ch.group_count * sizeof(AffineScaleBias));
+                    base_buf.resize(base_nbytes);
+                    delta_buf.resize(delta_nbytes);
+
+                    const uint8_t* s_ptr = src_bytes + e1.data_offset + ch.group_begin * kAffine6GroupBytes;
+                    for (uint64_t g = 0; g < ch.group_count; ++g) {
+                        repack_affine6_v1_to_prog_group(
+                            s_ptr + g * kAffine6GroupBytes,
+                            base_buf.data() + g * kAffine4GroupBytes,
+                            delta_buf.data() + g * kAffine2GroupBytes);
+                    }
+                    pwrite_all(base_fd, base_buf.data(), base_nbytes,
+                               e2.data_offset + ch.group_begin * kAffine4GroupBytes);
+                    pwrite_all(base_fd,
+                               src_bytes + e1.sb_offset + ch.group_begin * sizeof(AffineScaleBias),
+                               sb_nbytes,
+                               e2.sb_offset + ch.group_begin * sizeof(AffineScaleBias));
+                    pwrite_all(delta_fd, delta_buf.data(), delta_nbytes,
+                               e2.delta_offset + ch.group_begin * kAffine2GroupBytes);
+                } else if (e1.dtype == DType::AFFINE8_G64) {
+                    const size_t base_nbytes = static_cast<size_t>(ch.group_count * kAffine4GroupBytes);
+                    const size_t delta_nbytes = static_cast<size_t>(ch.group_count * kAffine4GroupBytes);
+                    const size_t sb_nbytes = static_cast<size_t>(ch.group_count * sizeof(AffineScaleBias));
+                    base_buf.resize(base_nbytes);
+                    delta_buf.resize(delta_nbytes);
+
+                    const uint8_t* s_ptr = src_bytes + e1.data_offset + ch.group_begin * kAffine8GroupBytes;
+                    for (uint64_t g = 0; g < ch.group_count; ++g) {
+                        repack_affine8_v1_to_prog_group(
+                            s_ptr + g * kAffine8GroupBytes,
+                            base_buf.data() + g * kAffine4GroupBytes,
+                            delta_buf.data() + g * kAffine4GroupBytes);
+                    }
+                    pwrite_all(base_fd, base_buf.data(), base_nbytes,
+                               e2.data_offset + ch.group_begin * kAffine4GroupBytes);
+                    pwrite_all(base_fd,
+                               src_bytes + e1.sb_offset + ch.group_begin * sizeof(AffineScaleBias),
+                               sb_nbytes,
+                               e2.sb_offset + ch.group_begin * sizeof(AffineScaleBias));
+                    pwrite_all(delta_fd, delta_buf.data(), delta_nbytes,
+                               e2.delta_offset + ch.group_begin * kAffine4GroupBytes);
+                } else {
+                    pwrite_all(base_fd, src_bytes + e1.data_offset, static_cast<size_t>(e1.data_bytes),
+                               e2.data_offset);
+                }
+
+                const size_t d = done_chunks.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (opts.verbose && (d % 50 == 0 || d == chunks.size())) {
+                    std::printf("\r  repack progress: %zu / %zu chunks (%.0f%%)",
+                                d, chunks.size(),
+                                100.0 * static_cast<double>(d) / static_cast<double>(chunks.size()));
+                    std::fflush(stdout);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(err_mtx);
+                if (!first_err) first_err = std::current_exception();
+                has_err.store(true, std::memory_order_release);
+                return;
+            }
+        }
+    };
+
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<size_t>(nthreads));
+    for (int t = 0; t < nthreads; ++t) pool.emplace_back(worker_fn);
+    for (auto& th : pool) th.join();
+    if (opts.verbose) std::printf("\n");
+
+    if (first_err) {
+        ::close(base_fd);
+        ::close(delta_fd);
+        std::rethrow_exception(first_err);
+    }
+
+    auto write_v2_hdr = [&](int fd, uint64_t payload_bytes) {
+        HmqFileHeader hdr{};
+        std::memcpy(hdr.magic, kHmqMagicV2, sizeof(hdr.magic));
+        hdr.version = kHmqFormatVersionV2;
+        hdr.group_size = kGroupSize;
+        hdr.quant_mode = static_cast<uint32_t>(v2.quant_mode);
+        hdr.tensor_align = static_cast<uint32_t>(kTensorAlign);
+        hdr.tensor_count = v2.tensors.size();
+        hdr.payload_bytes = payload_bytes;
+        pwrite_all(fd, &hdr, sizeof(hdr), 0);
+    };
+    try {
+        write_v2_hdr(base_fd, total_base_bytes);
+        write_v2_hdr(delta_fd, total_delta_bytes);
+    } catch (...) {
+        ::close(base_fd);
+        ::close(delta_fd);
+        throw;
+    }
+    ::close(base_fd);
+    ::close(delta_fd);
+
+    const auto t_w1 = std::chrono::steady_clock::now();
+    stats.elapsed_weights_sec = std::chrono::duration<double>(t_w1 - t_w0).count();
+
+    // Link or copy ple.bin (unchanged 38 GiB BF16 table)
+    const auto src_ple = opts.src_hmq_dir / "ple.bin";
+    const auto dst_ple = opts.dst_hmq_dir / "ple.bin";
+    if (std::filesystem::exists(src_ple)) {
+        if (opts.symlink_ple) {
+            std::error_code ec;
+            std::filesystem::remove(dst_ple, ec);
+            std::filesystem::create_symlink(std::filesystem::canonical(src_ple), dst_ple);
+        } else {
+            std::filesystem::copy_file(src_ple, dst_ple,
+                                       std::filesystem::copy_options::overwrite_existing);
+        }
+    }
+
+    // Copy small metadata & tokenizer files so dst_dir is self-contained
+    static const char* kAuxFiles[] = {
+        "config.json",
+        "generation_config.json",
+        "tiktoken.model",
+        "tokenizer_config.json",
+        "preprocessor_config.json",
+        "processor_config.json",
+        "video_preprocessor_config.json",
+        "encoding_qwen4.py",
+        "tokenization_qwen4.py",
+    };
+    for (const char* f : kAuxFiles) {
+        auto src_f = opts.src_hmq_dir / f;
+        if (std::filesystem::exists(src_f)) {
+            std::filesystem::copy_file(src_f, opts.dst_hmq_dir / f,
+                                       std::filesystem::copy_options::overwrite_existing);
+        }
+    }
+
+    v2.save_to_file(opts.dst_hmq_dir / "manifest.json");
+
+    const auto t_end = std::chrono::steady_clock::now();
+    stats.elapsed_total_sec = std::chrono::duration<double>(t_end - t_start).count();
+    if (opts.verbose) {
+        std::printf("[HeavyMetal] Repack HMQ v2 done in %.2f s (%.2f GB/s out) -> %s\n",
+                    stats.elapsed_total_sec,
+                    static_cast<double>(total_base_bytes + total_delta_bytes) / 1e9 /
+                        std::max(1e-6, stats.elapsed_weights_sec),
+                    opts.dst_hmq_dir.c_str());
     }
     return stats;
 }

@@ -71,4 +71,21 @@ private:
     double last_load_ms_ = 0.0;
 };
 
+// Build a deterministic, language-aware Core vocabulary shortlist of `target_size` original Qwen4
+// token IDs for pruned draft/lite lm_head projections:
+//   - Mandatory: all special tokens (276), all single-byte / non-UTF-8 raw-byte fallback tokens (~1,072),
+//     all Polish diacritic tokens (1,693 — 88% of which sit at ranks 150K..248K!), and common
+//     typographic/currency/math symbols (~358).
+//   - Remaining budget: highest-frequency (lowest BPE rank) ASCII (EN/code/JSON/numbers), then Latin-ext.
+//   - When `priority_prefix_size > 0 && priority_prefix_size < target_size`, places the exact
+//     `priority_prefix_size` shortlist first (sorted ascending), followed by the remaining
+//     `target_size - priority_prefix_size` tokens (sorted ascending). This allows Lite trunk+draft
+//     to read the first `priority_prefix_size` rows (e.g. Core 48K) of Full MTP3's Core 96K 4-bit
+//     lm_head buffer with +0 B extra weight RAM!
+std::vector<int32_t> build_qwen4_vocab_shortlist(
+    const Qwen4Tokenizer& tokenizer,
+    uint32_t target_size = 98304u,
+    uint32_t priority_prefix_size = 0u
+);
+
 } // namespace hm

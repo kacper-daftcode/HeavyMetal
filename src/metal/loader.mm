@@ -124,7 +124,8 @@ void map_file_nocopy(
 
 struct HmqModelLoader::Impl {
     HmqManifest manifest;
-    MappedRegion weights_region;
+    MappedRegion weights_region; // weights.hmq (v1) or weights_base.hmq (v2)
+    MappedRegion delta_region;   // weights_delta.hmq (v2 only)
     MappedRegion ple_region;
     double last_load_ms = 0.0;
 };
@@ -134,6 +135,7 @@ HmqModelLoader::~HmqModelLoader() = default;
 
 void HmqModelLoader::unload() {
     impl_->weights_region.release();
+    impl_->delta_region.release();
     impl_->ple_region.release();
     impl_->manifest = HmqManifest{};
     impl_->last_load_ms = 0.0;
@@ -152,16 +154,38 @@ void HmqModelLoader::load(
         id<MTLDevice> device = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
         impl_->manifest = HmqManifest::load_from_file(model_dir / "manifest.json");
 
-        // Map weights.hmq as zero-copy MTLBuffer
-        map_file_nocopy(device, model_dir / "weights.hmq",
-                        impl_->manifest.weights_file_bytes, true, true, impl_->weights_region);
+        if (impl_->manifest.format_version == kHmqFormatVersionV2) {
+            // HMQ v2: map weights_base.hmq + weights_delta.hmq as separate zero-copy MTLBuffers
+            map_file_nocopy(device, model_dir / "weights_base.hmq",
+                            impl_->manifest.weights_file_bytes, true, true, impl_->weights_region);
+            const auto* bhdr = static_cast<const HmqFileHeader*>(impl_->weights_region.addr);
+            if (std::memcmp(bhdr->magic, kHmqMagicV2, sizeof(kHmqMagicV2)) != 0 ||
+                bhdr->version != kHmqFormatVersionV2) {
+                unload();
+                throw std::runtime_error("Invalid HMQ v2 magic/version header in weights_base.hmq");
+            }
+            if (impl_->manifest.delta_file_bytes > 0) {
+                map_file_nocopy(device, model_dir / "weights_delta.hmq",
+                                impl_->manifest.delta_file_bytes, true, true, impl_->delta_region);
+                const auto* dhdr = static_cast<const HmqFileHeader*>(impl_->delta_region.addr);
+                if (std::memcmp(dhdr->magic, kHmqMagicV2, sizeof(kHmqMagicV2)) != 0 ||
+                    dhdr->version != kHmqFormatVersionV2) {
+                    unload();
+                    throw std::runtime_error("Invalid HMQ v2 magic/version header in weights_delta.hmq");
+                }
+            }
+        } else {
+            // HMQ v1: map single weights.hmq as zero-copy MTLBuffer
+            map_file_nocopy(device, model_dir / "weights.hmq",
+                            impl_->manifest.weights_file_bytes, true, true, impl_->weights_region);
 
-        // Validate 64-byte HMQ header
-        const auto* hdr = static_cast<const HmqFileHeader*>(impl_->weights_region.addr);
-        if (std::memcmp(hdr->magic, kHmqMagic, sizeof(kHmqMagic)) != 0 ||
-            hdr->version != kHmqFormatVersion) {
-            unload();
-            throw std::runtime_error("Invalid HMQ magic/version header in weights.hmq");
+            // Validate 64-byte HMQ header
+            const auto* hdr = static_cast<const HmqFileHeader*>(impl_->weights_region.addr);
+            if (std::memcmp(hdr->magic, kHmqMagic, sizeof(kHmqMagic)) != 0 ||
+                hdr->version != kHmqFormatVersion) {
+                unload();
+                throw std::runtime_error("Invalid HMQ magic/version header in weights.hmq");
+            }
         }
 
         // Map ple.bin (pure CPU mmap when ple_gpu_nocopy == false, or GPU NoCopy when true)
@@ -192,6 +216,10 @@ bool HmqModelLoader::ple_cpu_mapped() const noexcept {
     return impl_->ple_region.addr != nullptr;
 }
 
+bool HmqModelLoader::is_progressive_v2() const noexcept {
+    return impl_->manifest.is_progressive_v2() && impl_->delta_region.mtl_buf != nil;
+}
+
 LoadedTensor HmqModelLoader::get_tensor(const std::string& name) const {
     const HmqTensorEntry* e = impl_->manifest.find(name);
     if (!e) {
@@ -211,6 +239,15 @@ LoadedTensor HmqModelLoader::get_tensor(const std::string& name) const {
     lt.mtl_buffer_raw = (__bridge void*)reg.mtl_buf;
     lt.data_offset = e->data_offset;
     lt.sb_offset = e->sb_offset;
+    if (e->delta_bytes > 0) {
+        if (!impl_->delta_region.addr) {
+            throw std::runtime_error("Delta backing file not mapped for progressive tensor: " + name);
+        }
+        const auto* dbase = static_cast<const uint8_t*>(impl_->delta_region.addr);
+        lt.delta_cpu = dbase + e->delta_offset;
+        lt.delta_mtl_buffer_raw = (__bridge void*)impl_->delta_region.mtl_buf;
+        lt.delta_offset = e->delta_offset;
+    }
     return lt;
 }
 
@@ -230,26 +267,44 @@ size_t HmqModelLoader::verify_tensor_gpu_vs_cpu(
     const size_t rows = std::min(total_rows, max_rows);
     const size_t groups_per_row = K / kGroupSize;
     const uint32_t num_groups = static_cast<uint32_t>(rows * groups_per_row);
-    const size_t grp_bytes = (e.dtype == DType::AFFINE6_G64) ? kAffine6GroupBytes : kAffine8GroupBytes;
+    const size_t grp_bytes = (e.dtype == DType::AFFINE6_G64)
+                                 ? kAffine6GroupBytes
+                                 : ((e.dtype == DType::AFFINE4_G64 || e.is_progressive())
+                                        ? kAffine4GroupBytes
+                                        : kAffine8GroupBytes);
+    const size_t delta_grp_bytes = (e.dtype == DType::AFFINE6_PROG_G64)
+                                       ? kAffine2GroupBytes
+                                       : kAffine4GroupBytes;
 
     // CPU reference dequantization
     std::vector<bf16_t> cpu_out(rows * K);
     for (size_t g = 0; g < num_groups; ++g) {
-        if (e.dtype == DType::AFFINE6_G64) {
+        if (e.dtype == DType::AFFINE4_G64) {
+            dequantize_affine4_group(lt.data_cpu + g * grp_bytes, lt.sb_cpu[g], cpu_out.data() + g * kGroupSize);
+        } else if (e.dtype == DType::AFFINE6_G64) {
             dequantize_affine6_group(lt.data_cpu + g * grp_bytes, lt.sb_cpu[g], cpu_out.data() + g * kGroupSize);
-        } else {
+        } else if (e.dtype == DType::AFFINE8_G64) {
             dequantize_affine8_group(lt.data_cpu + g * grp_bytes, lt.sb_cpu[g], cpu_out.data() + g * kGroupSize);
+        } else if (e.dtype == DType::AFFINE6_PROG_G64) {
+            dequantize_affine6_prog_full(lt.data_cpu + g * grp_bytes, lt.delta_cpu + g * delta_grp_bytes,
+                                         lt.sb_cpu[g], cpu_out.data() + g * kGroupSize);
+        } else {
+            dequantize_affine8_prog_full(lt.data_cpu + g * grp_bytes, lt.delta_cpu + g * delta_grp_bytes,
+                                         lt.sb_cpu[g], cpu_out.data() + g * kGroupSize);
         }
     }
 
-    // GPU dequantization reading directly from the zero-copy mmap MTLBuffer at exact offsets!
+    // GPU dequantization reading directly from the zero-copy mmap MTLBuffer(s) at exact offsets!
     std::vector<bf16_t> gpu_out(rows * K);
     @autoreleasepool {
         id<MTLDevice> device = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx.mtl_queue_raw();
-        const std::string kname = (e.dtype == DType::AFFINE6_G64)
-                                      ? "hm_dequant_affine6_g64"
-                                      : "hm_dequant_affine8_g64";
+        std::string kname;
+        if (e.dtype == DType::AFFINE4_G64) kname = "hm_dequant_affine4_g64";
+        else if (e.dtype == DType::AFFINE6_G64) kname = "hm_dequant_affine6_g64";
+        else if (e.dtype == DType::AFFINE8_G64) kname = "hm_dequant_affine8_g64";
+        else if (e.dtype == DType::AFFINE6_PROG_G64) kname = "hm_dequant_affine6_prog_g64";
+        else kname = "hm_dequant_affine8_prog_g64";
         id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw(kname);
         id<MTLBuffer> backing_buf = (__bridge id<MTLBuffer>)lt.mtl_buffer_raw;
 
@@ -259,10 +314,19 @@ size_t HmqModelLoader::verify_tensor_gpu_vs_cpu(
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
         [enc setComputePipelineState:pso];
-        [enc setBuffer:backing_buf offset:lt.data_offset atIndex:0];
-        [enc setBuffer:backing_buf offset:lt.sb_offset atIndex:1];
-        [enc setBuffer:out_buf offset:0 atIndex:2];
-        [enc setBytes:&num_groups length:sizeof(num_groups) atIndex:3];
+        if (e.is_progressive()) {
+            id<MTLBuffer> delta_buf = (__bridge id<MTLBuffer>)lt.delta_mtl_buffer_raw;
+            [enc setBuffer:backing_buf offset:lt.data_offset atIndex:0];
+            [enc setBuffer:delta_buf offset:lt.delta_offset atIndex:1];
+            [enc setBuffer:backing_buf offset:lt.sb_offset atIndex:2];
+            [enc setBuffer:out_buf offset:0 atIndex:3];
+            [enc setBytes:&num_groups length:sizeof(num_groups) atIndex:4];
+        } else {
+            [enc setBuffer:backing_buf offset:lt.data_offset atIndex:0];
+            [enc setBuffer:backing_buf offset:lt.sb_offset atIndex:1];
+            [enc setBuffer:out_buf offset:0 atIndex:2];
+            [enc setBytes:&num_groups length:sizeof(num_groups) atIndex:3];
+        }
 
         const NSUInteger tg = 256;
         const NSUInteger grid = ((num_groups + tg - 1) / tg) * tg;

@@ -31,8 +31,9 @@ struct PrefillScratchBuffers {
     void* w_bf16 = nullptr; // max [12288, 2048] bf16 (~48 MiB) for lossless full-K NAX prefill
     void* x_i8 = nullptr;   // [M, max_K] int8
     void* w_i8 = nullptr;   // [max_N, max_K] int8
-    void* s_a = nullptr;    // [M] float
+    void* s_a = nullptr;    // [M, max_K/64] float (per-group-64) or [M] float (per-row fallback)
     void* s_w = nullptr;    // [max_N] float
+    void* sum_a = nullptr;  // [M, max_K/64] float (per-group-64 activation sum for lossless INT8 NAX)
 };
 
 struct QuantizedAffine4Matrix {
@@ -59,8 +60,9 @@ class KernelDispatcher {
 public:
     explicit KernelDispatcher(const MetalContext& ctx);
 
-    // Engine 2: Affine 8b g=64 linear projection Y = X @ W^T
-    // Automatically selects GEMV (M<=4), NAX bf16xu8 (5<=M<=32), or full-K NAX (M>=33).
+    // Engine 2: Affine 8b g=64 (v1 or progressive v2) linear projection Y = X @ W^T.
+    // Automatically selects GEMV (M<=8), NAX bf16xu8 m16 (9<=M<=31), or full-K/g64 NAX (M>=32).
+    // On HMQ v2 progressive tensors with profile == Lite, reads ONLY W_base (4-bit) + W_sb!
     void encode_affine8_linear(
         void* mtl_encoder_raw,
         void* x_buf, uint64_t x_off,
@@ -70,13 +72,22 @@ public:
         uint32_t M,
         bool out_is_f32,
         const PrefillScratchBuffers* scratch = nullptr,
-        bool fast_i8_prefill = false
+        bool fast_i8_prefill = false,
+        ModelProfile profile = ModelProfile::Full
     ) const;
 
     // Engine 2: Runtime AFFINE8_G64 -> AFFINE4_G64 re-quantizer & 4-bit GEMV (e.g. draft lm_head)
     void encode_requant_affine8_to_affine4(
         void* mtl_encoder_raw,
         const LoadedTensor& src_a8,
+        const QuantizedAffine4Matrix& dst_a4
+    ) const;
+
+    // Engine 2: Indexed AFFINE8_G64 -> compact AFFINE4_G64 re-quantizer for vocab shortlist rows
+    void encode_requant_affine8_to_affine4_indexed(
+        void* mtl_encoder_raw,
+        const LoadedTensor& src_a8,
+        void* row_ids_buf, uint64_t row_ids_off,
         const QuantizedAffine4Matrix& dst_a4
     ) const;
 
@@ -87,10 +98,26 @@ public:
         void* y_bf16_buf, uint64_t y_bf16_off,
         void* y_f32_buf, uint64_t y_f32_off,
         uint32_t M,
-        bool out_is_f32
+        bool out_is_f32,
+        uint32_t out_stride = 0,
+        uint32_t col_offset = 0
     ) const;
 
-    // Engine 1: Full 5-stage deduplicated fused MoE (Affine 6b or 8b) + optional shared expert add
+    // Engine 2: Indexed AFFINE8_G64 / AFFINE8_PROG_G64 GEMV -> FP32 for prompt-augmented dynamic shortlist rows
+    void encode_affine8_indexed_gemv_f32(
+        void* mtl_encoder_raw,
+        void* x_buf, uint64_t x_off,
+        const LoadedTensor& src_a8,
+        void* row_ids_buf, uint64_t row_ids_off,
+        void* y_f32_buf, uint64_t y_f32_off,
+        uint32_t M,
+        uint32_t num_rows,
+        uint32_t out_stride,
+        uint32_t col_offset,
+        ModelProfile profile = ModelProfile::Full
+    ) const;
+
+    // Engine 1: Full 5-stage deduplicated fused MoE (Affine 6b/8b v1 or progressive v2) + optional shared expert add
     void encode_moe_block(
         void* mtl_encoder_raw,
         void* x_buf, uint64_t x_off,
@@ -105,7 +132,9 @@ public:
         uint32_t hidden = 2048,
         uint32_t inter = 512,
         uint32_t num_experts = 256,
-        uint32_t nax_thresh = 8
+        uint32_t nax_thresh = 8,
+        uint32_t top_k = 8,
+        ModelProfile profile = ModelProfile::Full
     ) const;
 
     // Engine 1+2: Concurrent-encoder-friendly fused Shared Expert + Routed MoE
@@ -132,7 +161,8 @@ public:
         uint32_t inter = 512,
         uint32_t num_experts = 256,
         uint32_t top_k = 8,
-        uint32_t nax_thresh = 8
+        uint32_t nax_thresh = 8,
+        ModelProfile profile = ModelProfile::Full
     ) const;
 
     // Engine 3: Exact BF16 micro-linear projection Y = X @ W^T (GEMV M<=4, NAX M>=5)
@@ -320,6 +350,8 @@ private:
         void* affine8_gemv_m1 = nullptr;
         void* affine8_gemv_m4 = nullptr;
         void* affine8_gemv_m8 = nullptr;
+        void* affine8_nax_bf16_m16 = nullptr;
+        void* affine8_nax_i8_m64 = nullptr;
         void* quantize_rows_sym_i8 = nullptr;
         void* dequant_affine8_to_row_i8 = nullptr;
         void* nax_i8_dynamic = nullptr;
@@ -327,12 +359,31 @@ private:
         void* nax_bf16_dynamic = nullptr;
         void* quantize_act_i8_g64 = nullptr;
         void* requant_affine8_to_affine4_g64 = nullptr;
+        void* requant_affine8_to_affine4_g64_indexed = nullptr;
         void* affine4_gemv_m1 = nullptr;
         void* affine4_gemv_m4 = nullptr;
         void* affine4_gemv_m8 = nullptr;
+        void* affine8_indexed_gemv_f32 = nullptr;
+
+        // HMQ v2 Progressive Dense PSOs (Full W_base+W_delta & Lite W_base-only)
+        void* dequant_affine8_prog_g64_fast = nullptr;
+        void* dequant_affine4_prog_g64_fast = nullptr;
+        void* affine8_prog_gemv_m1 = nullptr;
+        void* affine8_prog_gemv_m4 = nullptr;
+        void* affine8_prog_gemv_m8 = nullptr;
+        void* affine8_prog_nax_bf16_m16 = nullptr;
+        void* affine8_prog_nax_i8_m64 = nullptr;
+        void* affine8_prog_indexed_gemv_f32 = nullptr;
+        void* requant_affine8_prog_to_affine4_g64_indexed = nullptr;
+        void* affine4_prog_gemv_m1 = nullptr;
+        void* affine4_prog_gemv_m4 = nullptr;
+        void* affine4_prog_gemv_m8 = nullptr;
+        void* affine4_prog_indexed_gemv_f32 = nullptr;
 
         void* moe_router_logits = nullptr;
         void* moe_topk8_dedup_sort = nullptr;
+        void* moe_topk_softmax_parallel = nullptr;
+        void* moe_dedup_scatter_from_topk = nullptr;
         void* moe_gu_a6_gemv = nullptr;
         void* moe_gu_a8_gemv = nullptr;
         void* moe_gu_a6_nax_preq = nullptr;
@@ -345,6 +396,19 @@ private:
         void* moe_dn_a8_nax = nullptr;
         void* moe_dn_a6_nax_m16 = nullptr;
         void* moe_dn_a8_nax_m16 = nullptr;
+        // HMQ v2 Progressive MoE PSOs (Full 6b prog + Lite 4b base-only)
+        void* moe_gu_a6_prog_gemv = nullptr;
+        void* moe_gu_a6_prog_nax_preq = nullptr;
+        void* moe_gu_a6_prog_nax_preq_m16 = nullptr;
+        void* moe_dn_a6_prog_gemv = nullptr;
+        void* moe_dn_a6_prog_nax = nullptr;
+        void* moe_dn_a6_prog_nax_m16 = nullptr;
+        void* moe_gu_a4_prog_gemv = nullptr;
+        void* moe_gu_a4_prog_nax_preq = nullptr;
+        void* moe_gu_a4_prog_nax_preq_m16 = nullptr;
+        void* moe_dn_a4_prog_gemv = nullptr;
+        void* moe_dn_a4_prog_nax = nullptr;
+        void* moe_dn_a4_prog_nax_m16 = nullptr;
         void* moe_gather_add_shared = nullptr;
 
         void* bf16_gemv_m1 = nullptr;

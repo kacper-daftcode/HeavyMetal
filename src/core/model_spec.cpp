@@ -105,14 +105,19 @@ void compute_tensor_storage_bytes(
         numel *= static_cast<uint64_t>(d);
     }
 
-    if (dtype == DType::AFFINE6_G64 || dtype == DType::AFFINE8_G64) {
+    if (dtype == DType::AFFINE4_G64 || dtype == DType::AFFINE6_G64 || dtype == DType::AFFINE8_G64 ||
+        dtype == DType::AFFINE6_PROG_G64 || dtype == DType::AFFINE8_PROG_G64) {
         const uint64_t K = static_cast<uint64_t>(shape.back());
         if (K % kGroupSize != 0) {
             throw std::runtime_error("Quantized tensor last dim " + std::to_string(K) + " not divisible by 64");
         }
         const uint64_t rows = numel / K;
         const uint64_t groups = rows * (K / kGroupSize);
-        const uint64_t grp_bytes = (dtype == DType::AFFINE6_G64) ? kAffine6GroupBytes : kAffine8GroupBytes;
+        uint64_t grp_bytes = kAffine8GroupBytes;
+        if (dtype == DType::AFFINE6_G64) grp_bytes = kAffine6GroupBytes;
+        else if (dtype == DType::AFFINE4_G64 || dtype == DType::AFFINE6_PROG_G64 || dtype == DType::AFFINE8_PROG_G64) {
+            grp_bytes = kAffine4GroupBytes;
+        }
         out_data_bytes = groups * grp_bytes;
         out_sb_bytes = groups * sizeof(AffineScaleBias);
         return;
@@ -125,6 +130,7 @@ void compute_tensor_storage_bytes(
             out_data_bytes = numel * 2;
             return;
         case DType::FP32:
+        case DType::UINT32:
             out_data_bytes = numel * 4;
             return;
         case DType::INT64:

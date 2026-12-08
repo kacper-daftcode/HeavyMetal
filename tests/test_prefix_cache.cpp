@@ -837,6 +837,77 @@ void test_nvme_100k_benchmark() {
     std::printf("      PASS (100K NVMe cold restore < 0.20 s, write_through < 1 ms, 100%% bit-exact)\n");
 }
 
+void test_profile_root_hash_isolation() {
+    std::printf("  [7] Full vs Lite profile root-hash isolation (L1 + L2)...\n");
+    TempDirGuard tmp("hm_prof_iso");
+
+    hm::PrefixCacheConfig cfg{};
+    cfg.max_l1_pages = 32;
+    cfg.kv_page_bytes = 4096;
+    cfg.gdn_snapshot_budget = 8;
+    cfg.anchor_interval = 64;
+    cfg.enable_l2 = true;
+    cfg.cache_dir = tmp.path;
+
+    hm::MemoryKvPageStorage storage(cfg.max_l1_pages, cfg.kv_page_bytes);
+    hm::PrefixCache cache(cfg, &storage);
+
+    const auto tokens = make_tokens(192, 4242);
+    const hm::Hash256 full_root = hm::compute_profile_root_hash(hm::ModelProfile::Full);
+    const hm::Hash256 lite_root = hm::compute_profile_root_hash(hm::ModelProfile::Lite);
+    CHECK(full_root.is_zero());
+    CHECK(!lite_root.is_zero());
+    CHECK(full_root != lite_root);
+
+    // Commit 2 pages + GDN anchor under Full profile
+    auto full_pages = cache.allocate_pages(2);
+    CHECK(full_pages.size() == 2);
+    fill_pattern(storage.direct_page_ptr(full_pages[0]), cfg.kv_page_bytes, 1001);
+    fill_pattern(storage.direct_page_ptr(full_pages[1]), cfg.kv_page_bytes, 1002);
+    auto cres_full = cache.commit_pages(full_root, 0,
+                                        std::span<const int32_t>(tokens).first(128),
+                                        full_pages, {}, false, false);
+    std::vector<uint8_t> full_anc(256, 0xAA);
+    cache.save_anchor(cres_full.last_page_hash, 128, full_anc);
+
+    // Lookup SAME tokens under Lite profile -> MUST be 0 matched tokens!
+    auto miss_lite = cache.match_prefix(tokens, {}, lite_root);
+    CHECK(miss_lite.matched_tokens == 0);
+    CHECK(miss_lite.kv_page_ids.empty());
+
+    // Commit 2 pages + DIFFERENT GDN anchor under Lite profile (same tokens!)
+    auto lite_pages = cache.allocate_pages(2);
+    CHECK(lite_pages.size() == 2);
+    fill_pattern(storage.direct_page_ptr(lite_pages[0]), cfg.kv_page_bytes, 2001);
+    fill_pattern(storage.direct_page_ptr(lite_pages[1]), cfg.kv_page_bytes, 2002);
+    auto cres_lite = cache.commit_pages(lite_root, 0,
+                                        std::span<const int32_t>(tokens).first(128),
+                                        lite_pages, {}, false, false);
+    CHECK(cres_lite.last_page_hash != cres_full.last_page_hash);
+    std::vector<uint8_t> lite_anc(256, 0x55);
+    cache.save_anchor(cres_lite.last_page_hash, 128, lite_anc);
+
+    // Flush to L2, clear L1, verify cold L2 restore keeps Full & Lite 100% isolated!
+    cache.flush();
+    cache.clear_l1();
+
+    auto hit_full = cache.match_prefix(tokens, {}, full_root);
+    CHECK(hit_full.matched_tokens == 128);
+    CHECK(hit_full.anchor_state != nullptr && (*hit_full.anchor_state)[0] == 0xAA);
+    CHECK(verify_pattern(storage.direct_page_ptr(hit_full.kv_page_ids[0]), cfg.kv_page_bytes, 1001));
+    CHECK(verify_pattern(storage.direct_page_ptr(hit_full.kv_page_ids[1]), cfg.kv_page_bytes, 1002));
+    cache.release_pages(hit_full.kv_page_ids);
+
+    auto hit_lite = cache.match_prefix(tokens, {}, lite_root);
+    CHECK(hit_lite.matched_tokens == 128);
+    CHECK(hit_lite.anchor_state != nullptr && (*hit_lite.anchor_state)[0] == 0x55);
+    CHECK(verify_pattern(storage.direct_page_ptr(hit_lite.kv_page_ids[0]), cfg.kv_page_bytes, 2001));
+    CHECK(verify_pattern(storage.direct_page_ptr(hit_lite.kv_page_ids[1]), cfg.kv_page_bytes, 2002));
+    cache.release_pages(hit_lite.kv_page_ids);
+
+    std::printf("      PASS (Full & Lite chains isolated in both L1 & L2 with shared KV pool)\n");
+}
+
 } // namespace
 
 int main() {
@@ -847,6 +918,7 @@ int main() {
     test_gdn_anchor_rollback();
     test_l2_persistence_and_recovery();
     test_nvme_100k_benchmark();
+    test_profile_root_hash_isolation();
     std::printf("=== ALL TESTS PASSED ===\n");
     return 0;
 }

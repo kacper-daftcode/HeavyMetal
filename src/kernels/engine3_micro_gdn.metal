@@ -2443,8 +2443,9 @@ static inline __attribute__((always_inline)) float hm_e3_dot_bf16_16(const uint4
     return s0 + s1;
 }
 
-// Fused HC down+inject with AFFINE8_G64 weights (16 weights/lane via uint4, 512 cols/iter)
-// Grid: ((N + 3) / 4, 1, 1), TG: (128, 1, 1)
+// Fused HC down+inject with AFFINE8_G64 weights:
+//   1 row per 128-thread TG (4-way split-K across 4 simdgroups) -> Grid: (N, 1, 1), TG: (128, 1, 1)
+//   2x unrolled coalesced uint4 DRAM MLP on W_q4 + W_sb (16 weights/thread, 2048 cols/step).
 kernel void hm_hc_down_inject_a8_fused_m1(
     const device bfloat* h_norm [[buffer(0)]],
     const device uint4* W_q4 [[buffer(1)]],
@@ -2453,33 +2454,62 @@ kernel void hm_hc_down_inject_a8_fused_m1(
     device float* inject_w [[buffer(4)]],
     constant HcDownInjectArgs& a [[buffer(5)]],
     uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    const uint row = tgid * 4u + sgid;
+    const uint row = tgid;
     if (row >= a.N || a.M == 0u) return;
 
     const uint K = a.K;
     const uint n_grp = K >> 6u;
-    const size_t stride_u4 = size_t(K >> 4u);
-    const device uint4* w_row4 = W_q4 + size_t(row) * stride_u4;
+    const uint n_u4 = K >> 4u;
+    const device uint4* w_row4 = W_q4 + size_t(row) * size_t(n_u4);
     const device HmScaleBias* sb_row = W_sb + size_t(row) * size_t(n_grp);
+    const device uint4* x4 = (const device uint4*)h_norm;
 
-    float acc = 0.0f;
-    for (uint kbase = 0u; kbase < K; kbase += 512u) {
-        const uint k0 = kbase + lane * 16u;
-        if (k0 < K) {
-            const uint4 raw = w_row4[k0 >> 4u];
-            const float2 sb = hm_unpack_sb(sb_row[k0 >> 6u]);
-            const HmE3Reg16 w = hm_e3_a8_unpack_16(raw, sb.x, sb.y);
-            const device bfloat* xm = h_norm + k0;
-            acc += hm_e3_dot_bf16_16(*(const device uint4*)(xm), *(const device uint4*)(xm + 8u), w);
-        }
+    float a0 = 0.0f;
+    uint kv = tid;
+    for (; kv + 128u < n_u4; kv += 256u) {
+        const uint kv1 = kv + 128u;
+        const uint4 raw0 = w_row4[kv];
+        const uint4 raw1 = w_row4[kv1];
+        const HmScaleBias sb_raw0 = sb_row[kv >> 2u];
+        const HmScaleBias sb_raw1 = sb_row[kv1 >> 2u];
+        const size_t xk0 = size_t(kv) << 1u;
+        const size_t xk1 = size_t(kv1) << 1u;
+        const uint4 x0_lo = x4[xk0];
+        const uint4 x0_hi = x4[xk0 + 1u];
+        const uint4 x1_lo = x4[xk1];
+        const uint4 x1_hi = x4[xk1 + 1u];
+
+        const float2 sb0 = hm_unpack_sb(sb_raw0);
+        const HmE3Reg16 w0 = hm_e3_a8_unpack_16(raw0, sb0.x, sb0.y);
+        a0 += hm_e3_dot_bf16_16(x0_lo, x0_hi, w0);
+
+        const float2 sb1 = hm_unpack_sb(sb_raw1);
+        const HmE3Reg16 w1 = hm_e3_a8_unpack_16(raw1, sb1.x, sb1.y);
+        a0 += hm_e3_dot_bf16_16(x1_lo, x1_hi, w1);
+    }
+    if (kv < n_u4) {
+        const uint4 raw0 = w_row4[kv];
+        const HmScaleBias sb_raw0 = sb_row[kv >> 2u];
+        const size_t xk0 = size_t(kv) << 1u;
+        const uint4 x0_lo = x4[xk0];
+        const uint4 x0_hi = x4[xk0 + 1u];
+        const float2 sb0 = hm_unpack_sb(sb_raw0);
+        const HmE3Reg16 w0 = hm_e3_a8_unpack_16(raw0, sb0.x, sb0.y);
+        a0 += hm_e3_dot_bf16_16(x0_lo, x0_hi, w0);
     }
 
-    const float inv_hc = 1.0f / float(a.hc_count);
-    const float sum = simd_sum(acc);
-    if (lane == 0u) {
+    threadgroup float sg_red[4];
+    const float sg_s = simd_sum(a0);
+    if (lane == 0u) sg_red[sgid] = sg_s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgid == 0u && lane == 0u) {
+        const float sum = sg_red[0] + sg_red[1] + sg_red[2] + sg_red[3];
+        const float inv_hc = 1.0f / float(a.hc_count);
         hm_hc_down_inject_epilogue(sum, 0u, row, inv_hc, down_act, inject_w, a);
     }
 }
@@ -2492,39 +2522,70 @@ kernel void hm_hc_down_inject_a8_fused_m4(
     device float* inject_w [[buffer(4)]],
     constant HcDownInjectArgs& a [[buffer(5)]],
     uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    const uint row = tgid * 4u + sgid;
+    const uint row = tgid;
     if (row >= a.N || a.M == 0u) return;
 
     const uint K = a.K;
     const uint n_grp = K >> 6u;
-    const size_t stride_u4 = size_t(K >> 4u);
-    const size_t stride_x = size_t(K);
-    const device uint4* w_row4 = W_q4 + size_t(row) * stride_u4;
+    const uint n_u4 = K >> 4u;
+    const size_t stride_x4 = size_t(K >> 3u);
+    const device uint4* w_row4 = W_q4 + size_t(row) * size_t(n_u4);
     const device HmScaleBias* sb_row = W_sb + size_t(row) * size_t(n_grp);
+    const device uint4* x4 = (const device uint4*)h_norm;
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (uint kbase = 0u; kbase < K; kbase += 512u) {
-        const uint k0 = kbase + lane * 16u;
-        if (k0 < K) {
-            const uint4 raw = w_row4[k0 >> 4u];
-            const float2 sb = hm_unpack_sb(sb_row[k0 >> 6u]);
-            const HmE3Reg16 w = hm_e3_a8_unpack_16(raw, sb.x, sb.y);
-            const device bfloat* xp = h_norm + k0;
-            a0 += hm_e3_dot_bf16_16(*(const device uint4*)(xp), *(const device uint4*)(xp + 8u), w);
-            if (1u < a.M) { const device bfloat* xm = xp + stride_x * 1u; a1 += hm_e3_dot_bf16_16(*(const device uint4*)(xm), *(const device uint4*)(xm + 8u), w); }
-            if (2u < a.M) { const device bfloat* xm = xp + stride_x * 2u; a2 += hm_e3_dot_bf16_16(*(const device uint4*)(xm), *(const device uint4*)(xm + 8u), w); }
-            if (3u < a.M) { const device bfloat* xm = xp + stride_x * 3u; a3 += hm_e3_dot_bf16_16(*(const device uint4*)(xm), *(const device uint4*)(xm + 8u), w); }
-        }
+    uint kv = tid;
+    for (; kv + 128u < n_u4; kv += 256u) {
+        const uint kv1 = kv + 128u;
+        const uint4 raw0 = w_row4[kv];
+        const uint4 raw1 = w_row4[kv1];
+        const HmScaleBias sb_raw0 = sb_row[kv >> 2u];
+        const HmScaleBias sb_raw1 = sb_row[kv1 >> 2u];
+
+        const size_t xk0 = size_t(kv) << 1u;
+        const float2 sb0 = hm_unpack_sb(sb_raw0);
+        const HmE3Reg16 w0 = hm_e3_a8_unpack_16(raw0, sb0.x, sb0.y);
+        a0 += hm_e3_dot_bf16_16(x4[xk0], x4[xk0 + 1u], w0);
+        if (1u < a.M) { const size_t o = stride_x4 * 1u + xk0; a1 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
+        if (2u < a.M) { const size_t o = stride_x4 * 2u + xk0; a2 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
+        if (3u < a.M) { const size_t o = stride_x4 * 3u + xk0; a3 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
+
+        const size_t xk1 = size_t(kv1) << 1u;
+        const float2 sb1 = hm_unpack_sb(sb_raw1);
+        const HmE3Reg16 w1 = hm_e3_a8_unpack_16(raw1, sb1.x, sb1.y);
+        a0 += hm_e3_dot_bf16_16(x4[xk1], x4[xk1 + 1u], w1);
+        if (1u < a.M) { const size_t o = stride_x4 * 1u + xk1; a1 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w1); }
+        if (2u < a.M) { const size_t o = stride_x4 * 2u + xk1; a2 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w1); }
+        if (3u < a.M) { const size_t o = stride_x4 * 3u + xk1; a3 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w1); }
+    }
+    if (kv < n_u4) {
+        const uint4 raw0 = w_row4[kv];
+        const HmScaleBias sb_raw0 = sb_row[kv >> 2u];
+        const size_t xk0 = size_t(kv) << 1u;
+        const float2 sb0 = hm_unpack_sb(sb_raw0);
+        const HmE3Reg16 w0 = hm_e3_a8_unpack_16(raw0, sb0.x, sb0.y);
+        a0 += hm_e3_dot_bf16_16(x4[xk0], x4[xk0 + 1u], w0);
+        if (1u < a.M) { const size_t o = stride_x4 * 1u + xk0; a1 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
+        if (2u < a.M) { const size_t o = stride_x4 * 2u + xk0; a2 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
+        if (3u < a.M) { const size_t o = stride_x4 * 3u + xk0; a3 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
     }
 
-    const float inv_hc = 1.0f / float(a.hc_count);
-    { const float s = simd_sum(a0); if (lane == 0u) hm_hc_down_inject_epilogue(s, 0u, row, inv_hc, down_act, inject_w, a); }
-    if (1u < a.M) { const float s = simd_sum(a1); if (lane == 0u) hm_hc_down_inject_epilogue(s, 1u, row, inv_hc, down_act, inject_w, a); }
-    if (2u < a.M) { const float s = simd_sum(a2); if (lane == 0u) hm_hc_down_inject_epilogue(s, 2u, row, inv_hc, down_act, inject_w, a); }
-    if (3u < a.M) { const float s = simd_sum(a3); if (lane == 0u) hm_hc_down_inject_epilogue(s, 3u, row, inv_hc, down_act, inject_w, a); }
+    threadgroup float sg_red[4][4];
+    { const float s = simd_sum(a0); if (lane == 0u) sg_red[0][sgid] = s; }
+    if (1u < a.M) { const float s = simd_sum(a1); if (lane == 0u) sg_red[1][sgid] = s; }
+    if (2u < a.M) { const float s = simd_sum(a2); if (lane == 0u) sg_red[2][sgid] = s; }
+    if (3u < a.M) { const float s = simd_sum(a3); if (lane == 0u) sg_red[3][sgid] = s; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgid == 0u && lane < min(a.M, 4u)) {
+        const float sum = sg_red[lane][0] + sg_red[lane][1] + sg_red[lane][2] + sg_red[lane][3];
+        const float inv_hc = 1.0f / float(a.hc_count);
+        hm_hc_down_inject_epilogue(sum, lane, row, inv_hc, down_act, inject_w, a);
+    }
 }
 
 kernel void hm_hc_down_inject_a8_fused_m8(
@@ -2535,52 +2596,93 @@ kernel void hm_hc_down_inject_a8_fused_m8(
     device float* inject_w [[buffer(4)]],
     constant HcDownInjectArgs& a [[buffer(5)]],
     uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    const uint row = tgid * 4u + sgid;
+    const uint row = tgid;
     if (row >= a.N || a.M == 0u) return;
 
     const uint K = a.K;
     const uint n_grp = K >> 6u;
-    const size_t stride_u4 = size_t(K >> 4u);
-    const size_t stride_x = size_t(K);
-    const device uint4* w_row4 = W_q4 + size_t(row) * stride_u4;
+    const uint n_u4 = K >> 4u;
+    const size_t stride_x4 = size_t(K >> 3u);
+    const device uint4* w_row4 = W_q4 + size_t(row) * size_t(n_u4);
     const device HmScaleBias* sb_row = W_sb + size_t(row) * size_t(n_grp);
+    const device uint4* x4 = (const device uint4*)h_norm;
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-    for (uint kbase = 0u; kbase < K; kbase += 512u) {
-        const uint k0 = kbase + lane * 16u;
-        if (k0 < K) {
-            const uint4 raw = w_row4[k0 >> 4u];
-            const float2 sb = hm_unpack_sb(sb_row[k0 >> 6u]);
-            const HmE3Reg16 w = hm_e3_a8_unpack_16(raw, sb.x, sb.y);
-            const device bfloat* xp = h_norm + k0;
-            a0 += hm_e3_dot_bf16_16(*(const device uint4*)(xp), *(const device uint4*)(xp + 8u), w);
-            if (1u < a.M) { const device bfloat* xm = xp + stride_x * 1u; a1 += hm_e3_dot_bf16_16(*(const device uint4*)(xm), *(const device uint4*)(xm + 8u), w); }
-            if (2u < a.M) { const device bfloat* xm = xp + stride_x * 2u; a2 += hm_e3_dot_bf16_16(*(const device uint4*)(xm), *(const device uint4*)(xm + 8u), w); }
-            if (3u < a.M) { const device bfloat* xm = xp + stride_x * 3u; a3 += hm_e3_dot_bf16_16(*(const device uint4*)(xm), *(const device uint4*)(xm + 8u), w); }
-            if (4u < a.M) { const device bfloat* xm = xp + stride_x * 4u; a4 += hm_e3_dot_bf16_16(*(const device uint4*)(xm), *(const device uint4*)(xm + 8u), w); }
-            if (5u < a.M) { const device bfloat* xm = xp + stride_x * 5u; a5 += hm_e3_dot_bf16_16(*(const device uint4*)(xm), *(const device uint4*)(xm + 8u), w); }
-            if (6u < a.M) { const device bfloat* xm = xp + stride_x * 6u; a6 += hm_e3_dot_bf16_16(*(const device uint4*)(xm), *(const device uint4*)(xm + 8u), w); }
-            if (7u < a.M) { const device bfloat* xm = xp + stride_x * 7u; a7 += hm_e3_dot_bf16_16(*(const device uint4*)(xm), *(const device uint4*)(xm + 8u), w); }
-        }
+    uint kv = tid;
+    for (; kv + 128u < n_u4; kv += 256u) {
+        const uint kv1 = kv + 128u;
+        const uint4 raw0 = w_row4[kv];
+        const uint4 raw1 = w_row4[kv1];
+        const HmScaleBias sb_raw0 = sb_row[kv >> 2u];
+        const HmScaleBias sb_raw1 = sb_row[kv1 >> 2u];
+
+        const size_t xk0 = size_t(kv) << 1u;
+        const float2 sb0 = hm_unpack_sb(sb_raw0);
+        const HmE3Reg16 w0 = hm_e3_a8_unpack_16(raw0, sb0.x, sb0.y);
+        a0 += hm_e3_dot_bf16_16(x4[xk0], x4[xk0 + 1u], w0);
+        if (1u < a.M) { const size_t o = stride_x4 * 1u + xk0; a1 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
+        if (2u < a.M) { const size_t o = stride_x4 * 2u + xk0; a2 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
+        if (3u < a.M) { const size_t o = stride_x4 * 3u + xk0; a3 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
+        if (4u < a.M) { const size_t o = stride_x4 * 4u + xk0; a4 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
+        if (5u < a.M) { const size_t o = stride_x4 * 5u + xk0; a5 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
+        if (6u < a.M) { const size_t o = stride_x4 * 6u + xk0; a6 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
+        if (7u < a.M) { const size_t o = stride_x4 * 7u + xk0; a7 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
+
+        const size_t xk1 = size_t(kv1) << 1u;
+        const float2 sb1 = hm_unpack_sb(sb_raw1);
+        const HmE3Reg16 w1 = hm_e3_a8_unpack_16(raw1, sb1.x, sb1.y);
+        a0 += hm_e3_dot_bf16_16(x4[xk1], x4[xk1 + 1u], w1);
+        if (1u < a.M) { const size_t o = stride_x4 * 1u + xk1; a1 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w1); }
+        if (2u < a.M) { const size_t o = stride_x4 * 2u + xk1; a2 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w1); }
+        if (3u < a.M) { const size_t o = stride_x4 * 3u + xk1; a3 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w1); }
+        if (4u < a.M) { const size_t o = stride_x4 * 4u + xk1; a4 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w1); }
+        if (5u < a.M) { const size_t o = stride_x4 * 5u + xk1; a5 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w1); }
+        if (6u < a.M) { const size_t o = stride_x4 * 6u + xk1; a6 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w1); }
+        if (7u < a.M) { const size_t o = stride_x4 * 7u + xk1; a7 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w1); }
+    }
+    if (kv < n_u4) {
+        const uint4 raw0 = w_row4[kv];
+        const HmScaleBias sb_raw0 = sb_row[kv >> 2u];
+        const size_t xk0 = size_t(kv) << 1u;
+        const float2 sb0 = hm_unpack_sb(sb_raw0);
+        const HmE3Reg16 w0 = hm_e3_a8_unpack_16(raw0, sb0.x, sb0.y);
+        a0 += hm_e3_dot_bf16_16(x4[xk0], x4[xk0 + 1u], w0);
+        if (1u < a.M) { const size_t o = stride_x4 * 1u + xk0; a1 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
+        if (2u < a.M) { const size_t o = stride_x4 * 2u + xk0; a2 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
+        if (3u < a.M) { const size_t o = stride_x4 * 3u + xk0; a3 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
+        if (4u < a.M) { const size_t o = stride_x4 * 4u + xk0; a4 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
+        if (5u < a.M) { const size_t o = stride_x4 * 5u + xk0; a5 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
+        if (6u < a.M) { const size_t o = stride_x4 * 6u + xk0; a6 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
+        if (7u < a.M) { const size_t o = stride_x4 * 7u + xk0; a7 += hm_e3_dot_bf16_16(x4[o], x4[o + 1u], w0); }
     }
 
-    const float inv_hc = 1.0f / float(a.hc_count);
-    { const float s = simd_sum(a0); if (lane == 0u) hm_hc_down_inject_epilogue(s, 0u, row, inv_hc, down_act, inject_w, a); }
-    if (1u < a.M) { const float s = simd_sum(a1); if (lane == 0u) hm_hc_down_inject_epilogue(s, 1u, row, inv_hc, down_act, inject_w, a); }
-    if (2u < a.M) { const float s = simd_sum(a2); if (lane == 0u) hm_hc_down_inject_epilogue(s, 2u, row, inv_hc, down_act, inject_w, a); }
-    if (3u < a.M) { const float s = simd_sum(a3); if (lane == 0u) hm_hc_down_inject_epilogue(s, 3u, row, inv_hc, down_act, inject_w, a); }
-    if (4u < a.M) { const float s = simd_sum(a4); if (lane == 0u) hm_hc_down_inject_epilogue(s, 4u, row, inv_hc, down_act, inject_w, a); }
-    if (5u < a.M) { const float s = simd_sum(a5); if (lane == 0u) hm_hc_down_inject_epilogue(s, 5u, row, inv_hc, down_act, inject_w, a); }
-    if (6u < a.M) { const float s = simd_sum(a6); if (lane == 0u) hm_hc_down_inject_epilogue(s, 6u, row, inv_hc, down_act, inject_w, a); }
-    if (7u < a.M) { const float s = simd_sum(a7); if (lane == 0u) hm_hc_down_inject_epilogue(s, 7u, row, inv_hc, down_act, inject_w, a); }
+    threadgroup float sg_red[8][4];
+    { const float s = simd_sum(a0); if (lane == 0u) sg_red[0][sgid] = s; }
+    if (1u < a.M) { const float s = simd_sum(a1); if (lane == 0u) sg_red[1][sgid] = s; }
+    if (2u < a.M) { const float s = simd_sum(a2); if (lane == 0u) sg_red[2][sgid] = s; }
+    if (3u < a.M) { const float s = simd_sum(a3); if (lane == 0u) sg_red[3][sgid] = s; }
+    if (4u < a.M) { const float s = simd_sum(a4); if (lane == 0u) sg_red[4][sgid] = s; }
+    if (5u < a.M) { const float s = simd_sum(a5); if (lane == 0u) sg_red[5][sgid] = s; }
+    if (6u < a.M) { const float s = simd_sum(a6); if (lane == 0u) sg_red[6][sgid] = s; }
+    if (7u < a.M) { const float s = simd_sum(a7); if (lane == 0u) sg_red[7][sgid] = s; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgid == 0u && lane < min(a.M, 8u)) {
+        const float sum = sg_red[lane][0] + sg_red[lane][1] + sg_red[lane][2] + sg_red[lane][3];
+        const float inv_hc = 1.0f / float(a.hc_count);
+        hm_hc_down_inject_epilogue(sum, lane, row, inv_hc, down_act, inject_w, a);
+    }
 }
 
 // Fused HC up+mix with AFFINE8_G64 weights:
 //   Specialized 0-loop K=256 path: 1 uint2 (8 uint8 weights) per lane, g = lane >> 3 in 0..3!
+//   When hc_count == 4: hoists ALL 4 streams' W_q2 and W_sb loads upfront (4x DRAM MLP!)
+//   while preserving exact s = 0, 1, 2, 3 FMA order (100% 0-ULP bit-exact!).
 //   General fallback: any K multiple of 64 via coalesced uint4 (16 weights/lane, 512 cols/iter).
 // Grid: ((hidden + 3) / 4, 1, 1), TG: (128, 1, 1)
 kernel void hm_hc_up_mix_a8_fused_m1(
@@ -2598,7 +2700,7 @@ kernel void hm_hc_up_mix_a8_fused_m1(
     if (d >= a.hidden || a.M == 0u) return;
 
     const uint K = a.K;
-    const uint total_h = a.hc_count * a.hidden;
+    const size_t H = size_t(a.hidden);
     const float inv_hc = 1.0f / float(a.hc_count);
     float mix0 = 0.0f;
 
@@ -2611,27 +2713,52 @@ kernel void hm_hc_up_mix_a8_fused_m1(
         const device uint2* W_q2 = (const device uint2*)W_q4;
         const uint g = lane >> 3u;
 
-        for (uint s = 0u; s < a.hc_count; ++s) {
-            const size_t w_row = size_t(s) * size_t(a.hidden) + size_t(d);
-            const uint2 raw = W_q2[w_row * 32u + size_t(lane)];
-            const float2 sb = hm_unpack_sb(W_sb[w_row * 4u + size_t(g)]);
-            const uchar4 u0 = as_type<uchar4>(raw.x);
-            const uchar4 u1 = as_type<uchar4>(raw.y);
-            const float4 wlo = float4(fma(float(u0.x), sb.x, sb.y), fma(float(u0.y), sb.x, sb.y),
-                                      fma(float(u0.z), sb.x, sb.y), fma(float(u0.w), sb.x, sb.y));
-            const float4 whi = float4(fma(float(u1.x), sb.x, sb.y), fma(float(u1.y), sb.x, sb.y),
-                                      fma(float(u1.z), sb.x, sb.y), fma(float(u1.w), sb.x, sb.y));
-            const float logit = float(bfloat(simd_sum(hm_e3_dot_f4_8(xlo, xhi, wlo, whi))));
-            if (lane == 0u) {
-                const float hn = float(h_norm[size_t(s) * size_t(a.hidden) + size_t(d)]);
-                mix0 = fma(hm_e3_sigmoid(logit), hn, mix0);
+        #define HM_UP_A8_M1_STREAM(RAW, SB_RAW, ROW)                                                   \
+            do {                                                                                       \
+                const float2 sb = hm_unpack_sb((SB_RAW));                                              \
+                const uchar4 u0 = as_type<uchar4>((RAW).x);                                            \
+                const uchar4 u1 = as_type<uchar4>((RAW).y);                                            \
+                const float4 wlo = float4(fma(float(u0.x), sb.x, sb.y), fma(float(u0.y), sb.x, sb.y),  \
+                                          fma(float(u0.z), sb.x, sb.y), fma(float(u0.w), sb.x, sb.y)); \
+                const float4 whi = float4(fma(float(u1.x), sb.x, sb.y), fma(float(u1.y), sb.x, sb.y),  \
+                                          fma(float(u1.z), sb.x, sb.y), fma(float(u1.w), sb.x, sb.y)); \
+                const float logit = float(bfloat(simd_sum(hm_e3_dot_f4_8(xlo, xhi, wlo, whi))));       \
+                if (lane == 0u) mix0 = fma(hm_e3_sigmoid(logit), float(h_norm[(ROW)]), mix0);          \
+            } while (0)
+
+        if (a.hc_count == 4u) {
+            // Issue ALL 4 cold streams' W_q2 and W_sb loads upfront before ANY dot product (4x DRAM MLP!)
+            const size_t r0 = size_t(d);
+            const size_t r1 = H + r0;
+            const size_t r2 = H * 2u + r0;
+            const size_t r3 = H * 3u + r0;
+            const uint2 raw0 = W_q2[r0 * 32u + size_t(lane)];
+            const uint2 raw1 = W_q2[r1 * 32u + size_t(lane)];
+            const uint2 raw2 = W_q2[r2 * 32u + size_t(lane)];
+            const uint2 raw3 = W_q2[r3 * 32u + size_t(lane)];
+            const HmScaleBias sb0 = W_sb[r0 * 4u + size_t(g)];
+            const HmScaleBias sb1 = W_sb[r1 * 4u + size_t(g)];
+            const HmScaleBias sb2 = W_sb[r2 * 4u + size_t(g)];
+            const HmScaleBias sb3 = W_sb[r3 * 4u + size_t(g)];
+
+            HM_UP_A8_M1_STREAM(raw0, sb0, r0);
+            HM_UP_A8_M1_STREAM(raw1, sb1, r1);
+            HM_UP_A8_M1_STREAM(raw2, sb2, r2);
+            HM_UP_A8_M1_STREAM(raw3, sb3, r3);
+        } else {
+            for (uint s = 0u; s < a.hc_count; ++s) {
+                const size_t w_row = size_t(s) * H + size_t(d);
+                const uint2 raw = W_q2[w_row * 32u + size_t(lane)];
+                const HmScaleBias sb_raw = W_sb[w_row * 4u + size_t(g)];
+                HM_UP_A8_M1_STREAM(raw, sb_raw, w_row);
             }
         }
+        #undef HM_UP_A8_M1_STREAM
     } else {
         const uint n_grp = K >> 6u;
         const size_t stride_u4 = size_t(K >> 4u);
         for (uint s = 0u; s < a.hc_count; ++s) {
-            const size_t w_row = size_t(s) * size_t(a.hidden) + size_t(d);
+            const size_t w_row = size_t(s) * H + size_t(d);
             const device uint4* w_row4 = W_q4 + w_row * stride_u4;
             const device HmScaleBias* sb_row = W_sb + w_row * size_t(n_grp);
             float acc = 0.0f;
@@ -2647,13 +2774,12 @@ kernel void hm_hc_up_mix_a8_fused_m1(
             }
             const float logit = float(bfloat(simd_sum(acc)));
             if (lane == 0u) {
-                const float hn = float(h_norm[size_t(s) * size_t(a.hidden) + size_t(d)]);
+                const float hn = float(h_norm[w_row]);
                 mix0 = fma(hm_e3_sigmoid(logit), hn, mix0);
             }
         }
     }
 
-    (void)total_h;
     if (lane == 0u) {
         mixed_out[size_t(d)] = bfloat(mix0 * inv_hc);
     }
@@ -2674,7 +2800,8 @@ kernel void hm_hc_up_mix_a8_fused_m4(
     if (d >= a.hidden || a.M == 0u) return;
 
     const uint K = a.K;
-    const uint total_h = a.hc_count * a.hidden;
+    const size_t H = size_t(a.hidden);
+    const size_t total_h = size_t(a.hc_count) * H;
     const float inv_hc = 1.0f / float(a.hc_count);
     float mix0 = 0.0f, mix1 = 0.0f, mix2 = 0.0f, mix3 = 0.0f;
 
@@ -2701,40 +2828,55 @@ kernel void hm_hc_up_mix_a8_fused_m4(
         const device uint2* W_q2 = (const device uint2*)W_q4;
         const uint g = lane >> 3u;
 
-        for (uint s = 0u; s < a.hc_count; ++s) {
-            const size_t w_row = size_t(s) * size_t(a.hidden) + size_t(d);
-            const uint2 raw = W_q2[w_row * 32u + size_t(lane)];
-            const float2 sb = hm_unpack_sb(W_sb[w_row * 4u + size_t(g)]);
-            const uchar4 u0 = as_type<uchar4>(raw.x);
-            const uchar4 u1 = as_type<uchar4>(raw.y);
-            const float4 wlo = float4(fma(float(u0.x), sb.x, sb.y), fma(float(u0.y), sb.x, sb.y),
-                                      fma(float(u0.z), sb.x, sb.y), fma(float(u0.w), sb.x, sb.y));
-            const float4 whi = float4(fma(float(u1.x), sb.x, sb.y), fma(float(u1.y), sb.x, sb.y),
-                                      fma(float(u1.z), sb.x, sb.y), fma(float(u1.w), sb.x, sb.y));
+        #define HM_UP_A8_M4_STREAM(RAW, SB_RAW, WROW)                                                                 \
+            do {                                                                                                      \
+                const float2 sb = hm_unpack_sb((SB_RAW));                                                             \
+                const uchar4 u0 = as_type<uchar4>((RAW).x);                                                           \
+                const uchar4 u1 = as_type<uchar4>((RAW).y);                                                           \
+                const float4 wlo = float4(fma(float(u0.x), sb.x, sb.y), fma(float(u0.y), sb.x, sb.y),                 \
+                                          fma(float(u0.z), sb.x, sb.y), fma(float(u0.w), sb.x, sb.y));                \
+                const float4 whi = float4(fma(float(u1.x), sb.x, sb.y), fma(float(u1.y), sb.x, sb.y),                 \
+                                          fma(float(u1.z), sb.x, sb.y), fma(float(u1.w), sb.x, sb.y));                \
+                { const float l = float(bfloat(simd_sum(hm_e3_dot_f4_8(x0lo, x0hi, wlo, whi)))); if (lane == 0u) mix0 = fma(hm_e3_sigmoid(l), float(h_norm[(WROW)]), mix0); } \
+                if (1u < a.M) { const float l = float(bfloat(simd_sum(hm_e3_dot_f4_8(x1lo, x1hi, wlo, whi)))); if (lane == 0u) mix1 = fma(hm_e3_sigmoid(l), float(h_norm[total_h * 1u + (WROW)]), mix1); } \
+                if (2u < a.M) { const float l = float(bfloat(simd_sum(hm_e3_dot_f4_8(x2lo, x2hi, wlo, whi)))); if (lane == 0u) mix2 = fma(hm_e3_sigmoid(l), float(h_norm[total_h * 2u + (WROW)]), mix2); } \
+                if (3u < a.M) { const float l = float(bfloat(simd_sum(hm_e3_dot_f4_8(x3lo, x3hi, wlo, whi)))); if (lane == 0u) mix3 = fma(hm_e3_sigmoid(l), float(h_norm[total_h * 3u + (WROW)]), mix3); } \
+            } while (0)
 
-            {
-                const float logit = float(bfloat(simd_sum(hm_e3_dot_f4_8(x0lo, x0hi, wlo, whi))));
-                if (lane == 0u) mix0 = fma(hm_e3_sigmoid(logit), float(h_norm[w_row]), mix0);
-            }
-            if (1u < a.M) {
-                const float logit = float(bfloat(simd_sum(hm_e3_dot_f4_8(x1lo, x1hi, wlo, whi))));
-                if (lane == 0u) mix1 = fma(hm_e3_sigmoid(logit), float(h_norm[size_t(total_h) * 1u + w_row]), mix1);
-            }
-            if (2u < a.M) {
-                const float logit = float(bfloat(simd_sum(hm_e3_dot_f4_8(x2lo, x2hi, wlo, whi))));
-                if (lane == 0u) mix2 = fma(hm_e3_sigmoid(logit), float(h_norm[size_t(total_h) * 2u + w_row]), mix2);
-            }
-            if (3u < a.M) {
-                const float logit = float(bfloat(simd_sum(hm_e3_dot_f4_8(x3lo, x3hi, wlo, whi))));
-                if (lane == 0u) mix3 = fma(hm_e3_sigmoid(logit), float(h_norm[size_t(total_h) * 3u + w_row]), mix3);
+        if (a.hc_count == 4u) {
+            // Issue ALL 4 cold streams' W_q2 and W_sb loads upfront before ANY dot product (4x DRAM MLP!)
+            const size_t r0 = size_t(d);
+            const size_t r1 = H + r0;
+            const size_t r2 = H * 2u + r0;
+            const size_t r3 = H * 3u + r0;
+            const uint2 raw0 = W_q2[r0 * 32u + size_t(lane)];
+            const uint2 raw1 = W_q2[r1 * 32u + size_t(lane)];
+            const uint2 raw2 = W_q2[r2 * 32u + size_t(lane)];
+            const uint2 raw3 = W_q2[r3 * 32u + size_t(lane)];
+            const HmScaleBias sb0 = W_sb[r0 * 4u + size_t(g)];
+            const HmScaleBias sb1 = W_sb[r1 * 4u + size_t(g)];
+            const HmScaleBias sb2 = W_sb[r2 * 4u + size_t(g)];
+            const HmScaleBias sb3 = W_sb[r3 * 4u + size_t(g)];
+
+            HM_UP_A8_M4_STREAM(raw0, sb0, r0);
+            HM_UP_A8_M4_STREAM(raw1, sb1, r1);
+            HM_UP_A8_M4_STREAM(raw2, sb2, r2);
+            HM_UP_A8_M4_STREAM(raw3, sb3, r3);
+        } else {
+            for (uint s = 0u; s < a.hc_count; ++s) {
+                const size_t w_row = size_t(s) * H + size_t(d);
+                const uint2 raw = W_q2[w_row * 32u + size_t(lane)];
+                const HmScaleBias sb_raw = W_sb[w_row * 4u + size_t(g)];
+                HM_UP_A8_M4_STREAM(raw, sb_raw, w_row);
             }
         }
+        #undef HM_UP_A8_M4_STREAM
     } else {
         const uint n_grp = K >> 6u;
         const size_t stride_u4 = size_t(K >> 4u);
         const size_t stride_x = size_t(K);
         for (uint s = 0u; s < a.hc_count; ++s) {
-            const size_t w_row = size_t(s) * size_t(a.hidden) + size_t(d);
+            const size_t w_row = size_t(s) * H + size_t(d);
             const device uint4* w_row4 = W_q4 + w_row * stride_u4;
             const device HmScaleBias* sb_row = W_sb + w_row * size_t(n_grp);
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
@@ -2752,17 +2894,17 @@ kernel void hm_hc_up_mix_a8_fused_m4(
                 }
             }
             { const float logit = float(bfloat(simd_sum(a0))); if (lane == 0u) mix0 = fma(hm_e3_sigmoid(logit), float(h_norm[w_row]), mix0); }
-            if (1u < a.M) { const float logit = float(bfloat(simd_sum(a1))); if (lane == 0u) mix1 = fma(hm_e3_sigmoid(logit), float(h_norm[size_t(total_h) * 1u + w_row]), mix1); }
-            if (2u < a.M) { const float logit = float(bfloat(simd_sum(a2))); if (lane == 0u) mix2 = fma(hm_e3_sigmoid(logit), float(h_norm[size_t(total_h) * 2u + w_row]), mix2); }
-            if (3u < a.M) { const float logit = float(bfloat(simd_sum(a3))); if (lane == 0u) mix3 = fma(hm_e3_sigmoid(logit), float(h_norm[size_t(total_h) * 3u + w_row]), mix3); }
+            if (1u < a.M) { const float logit = float(bfloat(simd_sum(a1))); if (lane == 0u) mix1 = fma(hm_e3_sigmoid(logit), float(h_norm[total_h * 1u + w_row]), mix1); }
+            if (2u < a.M) { const float logit = float(bfloat(simd_sum(a2))); if (lane == 0u) mix2 = fma(hm_e3_sigmoid(logit), float(h_norm[total_h * 2u + w_row]), mix2); }
+            if (3u < a.M) { const float logit = float(bfloat(simd_sum(a3))); if (lane == 0u) mix3 = fma(hm_e3_sigmoid(logit), float(h_norm[total_h * 3u + w_row]), mix3); }
         }
     }
 
     if (lane == 0u) {
         mixed_out[size_t(d)] = bfloat(mix0 * inv_hc);
-        if (1u < a.M) mixed_out[size_t(a.hidden) * 1u + size_t(d)] = bfloat(mix1 * inv_hc);
-        if (2u < a.M) mixed_out[size_t(a.hidden) * 2u + size_t(d)] = bfloat(mix2 * inv_hc);
-        if (3u < a.M) mixed_out[size_t(a.hidden) * 3u + size_t(d)] = bfloat(mix3 * inv_hc);
+        if (1u < a.M) mixed_out[H * 1u + size_t(d)] = bfloat(mix1 * inv_hc);
+        if (2u < a.M) mixed_out[H * 2u + size_t(d)] = bfloat(mix2 * inv_hc);
+        if (3u < a.M) mixed_out[H * 3u + size_t(d)] = bfloat(mix3 * inv_hc);
     }
 }
 
@@ -2781,7 +2923,8 @@ kernel void hm_hc_up_mix_a8_fused_m8(
     if (d >= a.hidden || a.M == 0u) return;
 
     const uint K = a.K;
-    const uint total_h = a.hc_count * a.hidden;
+    const size_t H = size_t(a.hidden);
+    const size_t total_h = size_t(a.hc_count) * H;
     const float inv_hc = 1.0f / float(a.hc_count);
     float mix0 = 0.0f, mix1 = 0.0f, mix2 = 0.0f, mix3 = 0.0f;
     float mix4 = 0.0f, mix5 = 0.0f, mix6 = 0.0f, mix7 = 0.0f;
@@ -2801,32 +2944,59 @@ kernel void hm_hc_up_mix_a8_fused_m8(
         const device uint2* W_q2 = (const device uint2*)W_q4;
         const uint g = lane >> 3u;
 
-        for (uint s = 0u; s < a.hc_count; ++s) {
-            const size_t w_row = size_t(s) * size_t(a.hidden) + size_t(d);
-            const uint2 raw = W_q2[w_row * 32u + size_t(lane)];
-            const float2 sb = hm_unpack_sb(W_sb[w_row * 4u + size_t(g)]);
-            const uchar4 u0 = as_type<uchar4>(raw.x);
-            const uchar4 u1 = as_type<uchar4>(raw.y);
-            const float4 wlo = float4(fma(float(u0.x), sb.x, sb.y), fma(float(u0.y), sb.x, sb.y),
-                                      fma(float(u0.z), sb.x, sb.y), fma(float(u0.w), sb.x, sb.y));
-            const float4 whi = float4(fma(float(u1.x), sb.x, sb.y), fma(float(u1.y), sb.x, sb.y),
-                                      fma(float(u1.z), sb.x, sb.y), fma(float(u1.w), sb.x, sb.y));
+        #define HM_UP_A8_M8_STREAM(RAW, SB_RAW, WROW)                                                                 \
+            do {                                                                                                      \
+                const float2 sb = hm_unpack_sb((SB_RAW));                                                             \
+                const uchar4 u0 = as_type<uchar4>((RAW).x);                                                           \
+                const uchar4 u1 = as_type<uchar4>((RAW).y);                                                           \
+                const float4 wlo = float4(fma(float(u0.x), sb.x, sb.y), fma(float(u0.y), sb.x, sb.y),                 \
+                                          fma(float(u0.z), sb.x, sb.y), fma(float(u0.w), sb.x, sb.y));                \
+                const float4 whi = float4(fma(float(u1.x), sb.x, sb.y), fma(float(u1.y), sb.x, sb.y),                 \
+                                          fma(float(u1.z), sb.x, sb.y), fma(float(u1.w), sb.x, sb.y));                \
+                { const float l = float(bfloat(simd_sum(hm_e3_dot_bf16_8_reg(xv0, wlo, whi)))); if (lane == 0u) mix0 = fma(hm_e3_sigmoid(l), float(h_norm[(WROW)]), mix0); } \
+                if (1u < a.M) { const float l = float(bfloat(simd_sum(hm_e3_dot_bf16_8_reg(xv1, wlo, whi)))); if (lane == 0u) mix1 = fma(hm_e3_sigmoid(l), float(h_norm[total_h * 1u + (WROW)]), mix1); } \
+                if (2u < a.M) { const float l = float(bfloat(simd_sum(hm_e3_dot_bf16_8_reg(xv2, wlo, whi)))); if (lane == 0u) mix2 = fma(hm_e3_sigmoid(l), float(h_norm[total_h * 2u + (WROW)]), mix2); } \
+                if (3u < a.M) { const float l = float(bfloat(simd_sum(hm_e3_dot_bf16_8_reg(xv3, wlo, whi)))); if (lane == 0u) mix3 = fma(hm_e3_sigmoid(l), float(h_norm[total_h * 3u + (WROW)]), mix3); } \
+                if (4u < a.M) { const float l = float(bfloat(simd_sum(hm_e3_dot_bf16_8_reg(xv4, wlo, whi)))); if (lane == 0u) mix4 = fma(hm_e3_sigmoid(l), float(h_norm[total_h * 4u + (WROW)]), mix4); } \
+                if (5u < a.M) { const float l = float(bfloat(simd_sum(hm_e3_dot_bf16_8_reg(xv5, wlo, whi)))); if (lane == 0u) mix5 = fma(hm_e3_sigmoid(l), float(h_norm[total_h * 5u + (WROW)]), mix5); } \
+                if (6u < a.M) { const float l = float(bfloat(simd_sum(hm_e3_dot_bf16_8_reg(xv6, wlo, whi)))); if (lane == 0u) mix6 = fma(hm_e3_sigmoid(l), float(h_norm[total_h * 6u + (WROW)]), mix6); } \
+                if (7u < a.M) { const float l = float(bfloat(simd_sum(hm_e3_dot_bf16_8_reg(xv7, wlo, whi)))); if (lane == 0u) mix7 = fma(hm_e3_sigmoid(l), float(h_norm[total_h * 7u + (WROW)]), mix7); } \
+            } while (0)
 
-            { const float l = float(bfloat(simd_sum(hm_e3_dot_bf16_8_reg(xv0, wlo, whi)))); if (lane == 0u) mix0 = fma(hm_e3_sigmoid(l), float(h_norm[w_row]), mix0); }
-            if (1u < a.M) { const float l = float(bfloat(simd_sum(hm_e3_dot_bf16_8_reg(xv1, wlo, whi)))); if (lane == 0u) mix1 = fma(hm_e3_sigmoid(l), float(h_norm[size_t(total_h) * 1u + w_row]), mix1); }
-            if (2u < a.M) { const float l = float(bfloat(simd_sum(hm_e3_dot_bf16_8_reg(xv2, wlo, whi)))); if (lane == 0u) mix2 = fma(hm_e3_sigmoid(l), float(h_norm[size_t(total_h) * 2u + w_row]), mix2); }
-            if (3u < a.M) { const float l = float(bfloat(simd_sum(hm_e3_dot_bf16_8_reg(xv3, wlo, whi)))); if (lane == 0u) mix3 = fma(hm_e3_sigmoid(l), float(h_norm[size_t(total_h) * 3u + w_row]), mix3); }
-            if (4u < a.M) { const float l = float(bfloat(simd_sum(hm_e3_dot_bf16_8_reg(xv4, wlo, whi)))); if (lane == 0u) mix4 = fma(hm_e3_sigmoid(l), float(h_norm[size_t(total_h) * 4u + w_row]), mix4); }
-            if (5u < a.M) { const float l = float(bfloat(simd_sum(hm_e3_dot_bf16_8_reg(xv5, wlo, whi)))); if (lane == 0u) mix5 = fma(hm_e3_sigmoid(l), float(h_norm[size_t(total_h) * 5u + w_row]), mix5); }
-            if (6u < a.M) { const float l = float(bfloat(simd_sum(hm_e3_dot_bf16_8_reg(xv6, wlo, whi)))); if (lane == 0u) mix6 = fma(hm_e3_sigmoid(l), float(h_norm[size_t(total_h) * 6u + w_row]), mix6); }
-            if (7u < a.M) { const float l = float(bfloat(simd_sum(hm_e3_dot_bf16_8_reg(xv7, wlo, whi)))); if (lane == 0u) mix7 = fma(hm_e3_sigmoid(l), float(h_norm[size_t(total_h) * 7u + w_row]), mix7); }
+        if (a.hc_count == 4u) {
+            // Issue ALL 4 cold streams' W_q2 and W_sb loads upfront before ANY dot product (4x DRAM MLP!)
+            const size_t r0 = size_t(d);
+            const size_t r1 = H + r0;
+            const size_t r2 = H * 2u + r0;
+            const size_t r3 = H * 3u + r0;
+            const uint2 raw0 = W_q2[r0 * 32u + size_t(lane)];
+            const uint2 raw1 = W_q2[r1 * 32u + size_t(lane)];
+            const uint2 raw2 = W_q2[r2 * 32u + size_t(lane)];
+            const uint2 raw3 = W_q2[r3 * 32u + size_t(lane)];
+            const HmScaleBias sb0 = W_sb[r0 * 4u + size_t(g)];
+            const HmScaleBias sb1 = W_sb[r1 * 4u + size_t(g)];
+            const HmScaleBias sb2 = W_sb[r2 * 4u + size_t(g)];
+            const HmScaleBias sb3 = W_sb[r3 * 4u + size_t(g)];
+
+            HM_UP_A8_M8_STREAM(raw0, sb0, r0);
+            HM_UP_A8_M8_STREAM(raw1, sb1, r1);
+            HM_UP_A8_M8_STREAM(raw2, sb2, r2);
+            HM_UP_A8_M8_STREAM(raw3, sb3, r3);
+        } else {
+            for (uint s = 0u; s < a.hc_count; ++s) {
+                const size_t w_row = size_t(s) * H + size_t(d);
+                const uint2 raw = W_q2[w_row * 32u + size_t(lane)];
+                const HmScaleBias sb_raw = W_sb[w_row * 4u + size_t(g)];
+                HM_UP_A8_M8_STREAM(raw, sb_raw, w_row);
+            }
         }
+        #undef HM_UP_A8_M8_STREAM
     } else {
         const uint n_grp = K >> 6u;
         const size_t stride_u4 = size_t(K >> 4u);
         const size_t stride_x = size_t(K);
         for (uint s = 0u; s < a.hc_count; ++s) {
-            const size_t w_row = size_t(s) * size_t(a.hidden) + size_t(d);
+            const size_t w_row = size_t(s) * H + size_t(d);
             const device uint4* w_row4 = W_q4 + w_row * stride_u4;
             const device HmScaleBias* sb_row = W_sb + w_row * size_t(n_grp);
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
@@ -2849,25 +3019,25 @@ kernel void hm_hc_up_mix_a8_fused_m8(
                 }
             }
             { const float l = float(bfloat(simd_sum(a0))); if (lane == 0u) mix0 = fma(hm_e3_sigmoid(l), float(h_norm[w_row]), mix0); }
-            if (1u < a.M) { const float l = float(bfloat(simd_sum(a1))); if (lane == 0u) mix1 = fma(hm_e3_sigmoid(l), float(h_norm[size_t(total_h) * 1u + w_row]), mix1); }
-            if (2u < a.M) { const float l = float(bfloat(simd_sum(a2))); if (lane == 0u) mix2 = fma(hm_e3_sigmoid(l), float(h_norm[size_t(total_h) * 2u + w_row]), mix2); }
-            if (3u < a.M) { const float l = float(bfloat(simd_sum(a3))); if (lane == 0u) mix3 = fma(hm_e3_sigmoid(l), float(h_norm[size_t(total_h) * 3u + w_row]), mix3); }
-            if (4u < a.M) { const float l = float(bfloat(simd_sum(a4))); if (lane == 0u) mix4 = fma(hm_e3_sigmoid(l), float(h_norm[size_t(total_h) * 4u + w_row]), mix4); }
-            if (5u < a.M) { const float l = float(bfloat(simd_sum(a5))); if (lane == 0u) mix5 = fma(hm_e3_sigmoid(l), float(h_norm[size_t(total_h) * 5u + w_row]), mix5); }
-            if (6u < a.M) { const float l = float(bfloat(simd_sum(a6))); if (lane == 0u) mix6 = fma(hm_e3_sigmoid(l), float(h_norm[size_t(total_h) * 6u + w_row]), mix6); }
-            if (7u < a.M) { const float l = float(bfloat(simd_sum(a7))); if (lane == 0u) mix7 = fma(hm_e3_sigmoid(l), float(h_norm[size_t(total_h) * 7u + w_row]), mix7); }
+            if (1u < a.M) { const float l = float(bfloat(simd_sum(a1))); if (lane == 0u) mix1 = fma(hm_e3_sigmoid(l), float(h_norm[total_h * 1u + w_row]), mix1); }
+            if (2u < a.M) { const float l = float(bfloat(simd_sum(a2))); if (lane == 0u) mix2 = fma(hm_e3_sigmoid(l), float(h_norm[total_h * 2u + w_row]), mix2); }
+            if (3u < a.M) { const float l = float(bfloat(simd_sum(a3))); if (lane == 0u) mix3 = fma(hm_e3_sigmoid(l), float(h_norm[total_h * 3u + w_row]), mix3); }
+            if (4u < a.M) { const float l = float(bfloat(simd_sum(a4))); if (lane == 0u) mix4 = fma(hm_e3_sigmoid(l), float(h_norm[total_h * 4u + w_row]), mix4); }
+            if (5u < a.M) { const float l = float(bfloat(simd_sum(a5))); if (lane == 0u) mix5 = fma(hm_e3_sigmoid(l), float(h_norm[total_h * 5u + w_row]), mix5); }
+            if (6u < a.M) { const float l = float(bfloat(simd_sum(a6))); if (lane == 0u) mix6 = fma(hm_e3_sigmoid(l), float(h_norm[total_h * 6u + w_row]), mix6); }
+            if (7u < a.M) { const float l = float(bfloat(simd_sum(a7))); if (lane == 0u) mix7 = fma(hm_e3_sigmoid(l), float(h_norm[total_h * 7u + w_row]), mix7); }
         }
     }
 
     if (lane == 0u) {
         mixed_out[size_t(d)] = bfloat(mix0 * inv_hc);
-        if (1u < a.M) mixed_out[size_t(a.hidden) * 1u + size_t(d)] = bfloat(mix1 * inv_hc);
-        if (2u < a.M) mixed_out[size_t(a.hidden) * 2u + size_t(d)] = bfloat(mix2 * inv_hc);
-        if (3u < a.M) mixed_out[size_t(a.hidden) * 3u + size_t(d)] = bfloat(mix3 * inv_hc);
-        if (4u < a.M) mixed_out[size_t(a.hidden) * 4u + size_t(d)] = bfloat(mix4 * inv_hc);
-        if (5u < a.M) mixed_out[size_t(a.hidden) * 5u + size_t(d)] = bfloat(mix5 * inv_hc);
-        if (6u < a.M) mixed_out[size_t(a.hidden) * 6u + size_t(d)] = bfloat(mix6 * inv_hc);
-        if (7u < a.M) mixed_out[size_t(a.hidden) * 7u + size_t(d)] = bfloat(mix7 * inv_hc);
+        if (1u < a.M) mixed_out[H * 1u + size_t(d)] = bfloat(mix1 * inv_hc);
+        if (2u < a.M) mixed_out[H * 2u + size_t(d)] = bfloat(mix2 * inv_hc);
+        if (3u < a.M) mixed_out[H * 3u + size_t(d)] = bfloat(mix3 * inv_hc);
+        if (4u < a.M) mixed_out[H * 4u + size_t(d)] = bfloat(mix4 * inv_hc);
+        if (5u < a.M) mixed_out[H * 5u + size_t(d)] = bfloat(mix5 * inv_hc);
+        if (6u < a.M) mixed_out[H * 6u + size_t(d)] = bfloat(mix6 * inv_hc);
+        if (7u < a.M) mixed_out[H * 7u + size_t(d)] = bfloat(mix7 * inv_hc);
     }
 }
 

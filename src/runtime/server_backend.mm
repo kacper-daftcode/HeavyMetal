@@ -3,7 +3,9 @@
 #include <dispatch/dispatch.h>
 #include <malloc/malloc.h>
 
+#include "hm/config.hpp"
 #include "hm/server_backend.hpp"
+#include "hm/structured_output.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -292,6 +294,11 @@ struct BatchSlotState {
     uint64_t bound_request_id = 0;
     bool has_multimodal = false;
     HeavyMetalBatchEngine::SlotMultimodalInput mm;
+
+    // Prompt-augmented dynamic MTP3 shortlist (unique tokens outside Core 48K)
+    std::vector<int32_t> mtp_extra_vocab_ids;
+    std::unordered_set<int32_t> mtp_extra_vocab_set;
+    size_t mtp_extra_scanned_prompt = 0;
 };
 
 } // namespace
@@ -315,6 +322,19 @@ struct HeavyMetalBatchEngine::Impl {
 
     LoadedTensor embed_tokens;
     LoadedTensor lm_head;
+    // Lite trunk Core 48K 4-bit lm_head (+0 B weight RAM when shared with Mtp3Drafter!) + prompt-unique dynamic shortlist
+    QuantizedAffine4Matrix lite_head_a4{};
+    id<MTLBuffer> b_lite_head_q4_owned = nil; // Only allocated if Mtp3Drafter does not own shared Core 48K prefix
+    id<MTLBuffer> b_lite_head_sb_owned = nil;
+    std::vector<int32_t> lite_core_ids;
+    std::vector<uint8_t> lite_core_mask;      // [vocab_size] 1 if in Lite Core 48K shortlist
+    id<MTLBuffer> b_lite_shortlist_ids = nil; // Shared [lite_core_ids.size() + kMaxLiteExtraVocab] int32
+    id<MTLBuffer> b_lite_logits_f32 = nil;    // Shared [lite_logits_cap, lite_core_ids.size() + kMaxLiteExtraVocab] float
+    uint32_t lite_logits_cap = 0;
+    uint32_t last_lite_active_v = 0;          // Active shortlist vocab stride of most recent Lite forward
+    bool last_used_lite_head = false;         // Whether most recent forward wrote compact Lite shortlist logits
+    static constexpr uint32_t kMaxLiteExtraVocab = 4096u;
+    static constexpr uint32_t kGpuTopKStride = 64u;
     id<MTLBuffer> b_hc_a8_pool = nil; // Single contiguous Private pool for all 81 HC AFFINE8_G64 W_q + W_sb
     HcWeights final_mixer;
     PleWeights ple;
@@ -370,6 +390,10 @@ struct HeavyMetalBatchEngine::Impl {
     id<MTLBuffer> b_sh_out = nil;        // Private
     id<MTLBuffer> b_logits_f32 = nil;    // Shared: zero-copy target_logits_view / last_logits_view
     id<MTLBuffer> b_argmax_ids = nil;    // Shared: GPU hm_argmax_f32 token IDs
+    id<MTLBuffer> b_topk_ids = nil;      // Shared: [logits_cap * 64] GPU sorted top-K orig vocab IDs
+    id<MTLBuffer> b_topk_vals = nil;     // Shared: [logits_cap * 64] GPU sorted top-K raw logits
+    id<MTLBuffer> b_topk_keep = nil;     // Shared: [logits_cap] GPU top-K count per row (0 = overflow/fallback)
+    id<MTLBuffer> b_topk_row_params = nil; // Shared: [logits_cap] per-row top-K params for mixed C>1 batches
 
     // QSA scratch
     id<MTLBuffer> b_qsa_q = nil;
@@ -400,6 +424,7 @@ struct HeavyMetalBatchEngine::Impl {
     id<MTLBuffer> b_pf_x_i8 = nil;
     id<MTLBuffer> b_pf_w_i8 = nil;
     id<MTLBuffer> b_pf_s_a = nil;
+    id<MTLBuffer> b_pf_sum_a = nil;
     id<MTLBuffer> b_pf_s_w = nil;
 
     VisionEncoder& ensure_vision() {
@@ -538,7 +563,8 @@ struct HeavyMetalBatchEngine::Impl {
             }
             b_qsa_topk = alloc_private(dev, size_t(cap) * 513 * 4);
             const uint32_t max_blocks = (cfg.max_seq_len + 3u) / 4u;
-            b_qsa_idx_scores = alloc_private(dev, 8ull * std::max<uint32_t>(max_blocks, 64u) * 4);
+            // Size idx_scores for up to 32 concurrent decode tokens (disjoint per-slot slices in Wave 3!)
+            b_qsa_idx_scores = alloc_private(dev, 32ull * std::max<uint32_t>(max_blocks, 64u) * 4);
 
             b_moe_logits = alloc_private(dev, size_t(cap) * 256 * 4);
             b_moe_topk_ids = alloc_private(dev, size_t(cap) * 8 * 2);
@@ -554,15 +580,29 @@ struct HeavyMetalBatchEngine::Impl {
             b_moe_slot_out = alloc_private(dev, size_t(cap) * 8 * 2048 * 2);
 
             b_pf_w_bf16 = alloc_private(dev, 12288ull * 2048 * 2);
-            b_pf_x_i8 = alloc_private(dev, size_t(cap) * 4096);
-            b_pf_w_i8 = alloc_private(dev, 12288ull * 2048);
-            b_pf_s_a = alloc_private(dev, size_t(cap) * 4);
-            b_pf_s_w = alloc_private(dev, 12288ull * 4);
+            if (cfg.fast_i8_prefill) {
+                b_pf_x_i8 = alloc_private(dev, size_t(cap) * 4096);
+                b_pf_w_i8 = alloc_private(dev, 12288ull * 2048);
+                b_pf_s_a = alloc_private(dev, size_t(cap) * 64u * sizeof(float));
+                b_pf_sum_a = alloc_private(dev, size_t(cap) * 64u * sizeof(float));
+                b_pf_s_w = alloc_private(dev, 12288ull * 4);
+            } else {
+                b_pf_x_i8 = nil;
+                b_pf_w_i8 = nil;
+                b_pf_s_a = nil;
+                b_pf_sum_a = nil;
+                b_pf_s_w = nil;
+            }
         }
         if (need_logits_rows > logits_cap) {
             logits_cap = std::max<uint32_t>(need_logits_rows, 32u);
             b_logits_f32 = alloc_shared(dev, size_t(logits_cap) * size_t(mcfg.vocab_size) * 4);
             b_argmax_ids = alloc_shared(dev, size_t(logits_cap) * sizeof(int32_t));
+            b_topk_ids = alloc_shared(dev, size_t(logits_cap) * size_t(kGpuTopKStride) * sizeof(int32_t));
+            b_topk_vals = alloc_shared(dev, size_t(logits_cap) * size_t(kGpuTopKStride) * sizeof(float));
+            b_topk_keep = alloc_shared(dev, size_t(logits_cap) * sizeof(uint32_t));
+            b_topk_row_params = alloc_shared(
+                dev, size_t(logits_cap) * sizeof(QsaPleDispatcher::RowSamplingParams));
         }
     }
 
@@ -731,19 +771,26 @@ struct HeavyMetalBatchEngine::Impl {
             const int64_t mixed2 = static_cast<int64_t>(mixed2_u);
             const int64_t mixed3 = static_cast<int64_t>(mixed3_u);
 
+            // Precompute all 16 random row indices and issue software prefetches upfront to hide DRAM/page latency!
+            uint64_t row_idx[16];
             for (uint32_t h = 0u; h < 8u; ++h) {
                 const int64_t vs = vsizes[h];
                 int64_t rem = mixed2 % vs;
                 if (rem < 0) rem += vs;
-                const uint64_t row_idx = static_cast<uint64_t>(rem + offs[h]);
-                std::memcpy(dst_row + size_t(h) * 128u, ple_tbl + row_idx * 128ull, 128u * sizeof(bf16_t));
+                row_idx[h] = static_cast<uint64_t>(rem + offs[h]);
+                __builtin_prefetch(ple_tbl + row_idx[h] * 128ull, 0, 0);
+                __builtin_prefetch(ple_tbl + row_idx[h] * 128ull + 64u, 0, 0);
             }
             for (uint32_t h = 8u; h < 16u; ++h) {
                 const int64_t vs = vsizes[h];
                 int64_t rem = mixed3 % vs;
                 if (rem < 0) rem += vs;
-                const uint64_t row_idx = static_cast<uint64_t>(rem + offs[h]);
-                std::memcpy(dst_row + size_t(h) * 128u, ple_tbl + row_idx * 128ull, 128u * sizeof(bf16_t));
+                row_idx[h] = static_cast<uint64_t>(rem + offs[h]);
+                __builtin_prefetch(ple_tbl + row_idx[h] * 128ull, 0, 0);
+                __builtin_prefetch(ple_tbl + row_idx[h] * 128ull + 64u, 0, 0);
+            }
+            for (uint32_t h = 0u; h < 16u; ++h) {
+                std::memcpy(dst_row + size_t(h) * 128u, ple_tbl + row_idx[h] * 128ull, 128u * sizeof(bf16_t));
             }
         };
 
@@ -764,6 +811,41 @@ struct HeavyMetalBatchEngine::Impl {
         }
     }
 
+    bool has_lite_shortlist() const noexcept {
+        return !lite_core_ids.empty() && lite_head_a4.w_q4_buf != nullptr && b_lite_shortlist_ids != nil;
+    }
+
+    bool is_in_lite_core_shortlist(int32_t tid) const noexcept {
+        return tid >= 0 && static_cast<size_t>(tid) < lite_core_mask.size() &&
+               lite_core_mask[static_cast<size_t>(tid)] != 0u;
+    }
+
+    void add_slot_extra_vocab(BatchSlotState& sl, int32_t tid, ModelProfile prof, int32_t vocab_i) const {
+        if (tid < 0 || tid >= vocab_i) return;
+        if (prof == ModelProfile::Lite) {
+            if (!has_lite_shortlist()) return;
+            if (sl.mtp_extra_vocab_ids.size() >= size_t(kMaxLiteExtraVocab)) return;
+            if (!is_in_lite_core_shortlist(tid) && sl.mtp_extra_vocab_set.insert(tid).second) {
+                sl.mtp_extra_vocab_ids.push_back(tid);
+            }
+        } else {
+            if (!mtp_drafter || !mtp_drafter->has_vocab_shortlist()) return;
+            const uint32_t max_ext = mtp_drafter->config().max_dynamic_extra_vocab;
+            if (sl.mtp_extra_vocab_ids.size() >= size_t(max_ext)) return;
+            if (!mtp_drafter->is_in_core_shortlist(tid) && sl.mtp_extra_vocab_set.insert(tid).second) {
+                sl.mtp_extra_vocab_ids.push_back(tid);
+            }
+        }
+    }
+
+    void ensure_lite_logits_scratch(uint32_t rows_needed) {
+        if (!has_lite_shortlist() || rows_needed <= lite_logits_cap) return;
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->mtl_device_raw();
+        lite_logits_cap = std::max<uint32_t>(rows_needed, 32u);
+        const size_t max_cols = lite_core_ids.size() + size_t(kMaxLiteExtraVocab);
+        b_lite_logits_f32 = alloc_shared(dev, size_t(lite_logits_cap) * max_cols * sizeof(float));
+    }
+
     void encode_hc_pre(
         id<MTLComputeCommandEncoder> enc,
         const HcWeights& hc,
@@ -771,7 +853,8 @@ struct HeavyMetalBatchEngine::Impl {
         uint32_t M,
         float eps,
         uint64_t h_streams_off = 0ull,
-        bool skip_rmsnorm = false
+        bool skip_rmsnorm = false,
+        ModelProfile profile = ModelProfile::Full
     ) {
         void* e = (__bridge void*)enc;
         if (!skip_rmsnorm) {
@@ -779,7 +862,8 @@ struct HeavyMetalBatchEngine::Impl {
                                (__bridge void*)b_h_norm, 0, M, 8192, 2048, eps, true);
             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
         }
-        if (M <= 8u && hc.mix_down_inject_a8.w_q_buf != nullptr) {
+        const bool use_hc_a8 = cfg.quantize_hc_affine8 || (profile == ModelProfile::Lite);
+        if (M <= 8u && use_hc_a8 && hc.mix_down_inject_a8.w_q_buf != nullptr) {
             kd->encode_hc_down_inject_fused_a8(e, (__bridge void*)b_h_norm, 0, hc.mix_down_inject_a8,
                                                (__bridge void*)b_hc_down_act, 0,
                                                has_inject ? (__bridge void*)b_hc_inj_w : nullptr, 0,
@@ -791,7 +875,7 @@ struct HeavyMetalBatchEngine::Impl {
                                             M, has_inject);
         }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-        if (M <= 8u && hc.mix_up_a8.w_q_buf != nullptr) {
+        if (M <= 4u && use_hc_a8 && hc.mix_up_a8.w_q_buf != nullptr) {
             kd->encode_hc_up_mix_fused_a8(e, (__bridge void*)b_hc_down_act, 0, hc.mix_up_a8,
                                           (__bridge void*)b_h_norm, 0,
                                           (__bridge void*)b_x_mid, 0, M);
@@ -808,7 +892,9 @@ struct HeavyMetalBatchEngine::Impl {
         uint32_t num_slots,
         uint32_t total_M,
         bool save_spec_hist,
-        float eps
+        float eps,
+        uint32_t single_slot_id,
+        uint32_t single_ring_idx
     ) {
         const auto& gp = gdn_pools[static_cast<size_t>(lw.sub_idx)];
         const uint32_t conv_dim = 8192u;
@@ -831,22 +917,36 @@ struct HeavyMetalBatchEngine::Impl {
         [enc dispatchThreads:MTLSizeMake(conv_dim, num_slots, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-        GdnStepBatchedRingArgs sa{
-            num_slots, 16u, num_v_heads, 128u, conv_dim, 64u,
-            num_v_heads * 128u * 128u, eps, ring_stride, do_hist, 0u, 0u
-        };
-        [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_gdn_delta_recurrent_batched_ring];
-        [enc setBuffer:b_gdn_qkv_conv offset:0 atIndex:0];
-        [enc setBuffer:b_gdn_ab offset:0 atIndex:1];
-        [enc setBuffer:(__bridge id<MTLBuffer>)lw.gdn.a_log.mtl_buffer_raw offset:lw.gdn.a_log.data_offset atIndex:2];
-        [enc setBuffer:(__bridge id<MTLBuffer>)lw.gdn.dt_bias.mtl_buffer_raw offset:lw.gdn.dt_bias.data_offset atIndex:3];
-        [enc setBuffer:gp.s_state_pool offset:0 atIndex:4];
-        [enc setBuffer:b_gdn_core offset:0 atIndex:5];
-        [enc setBuffer:b_slot_ids offset:0 atIndex:6];
-        [enc setBuffer:b_slot_rings offset:0 atIndex:7];
-        [enc setBuffer:b_slot_offsets offset:0 atIndex:8];
-        [enc setBytes:&sa length:sizeof(sa) atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(4, num_v_heads, num_slots) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (num_slots == 1u && !save_spec_hist && total_M >= 32u) {
+            // Fast Chunked WY-Transform NAX prefill (C=32, pure FP32 matmuls, zero scratch!)
+            const uint64_t active_entry = uint64_t(single_slot_id) * uint64_t(ring_stride) + uint64_t(single_ring_idx);
+            const uint64_t s_byte_off = active_entry * 32ull * 128ull * 128ull * sizeof(float);
+            kd->encode_gdn_delta_wy_prefill(
+                (__bridge void*)enc,
+                (__bridge void*)b_gdn_qkv_conv, 0,
+                (__bridge void*)b_gdn_ab, 0,
+                lw.gdn.a_log, lw.gdn.dt_bias,
+                (__bridge void*)gp.s_state_pool, s_byte_off,
+                (__bridge void*)b_gdn_core, 0,
+                total_M, eps);
+        } else {
+            GdnStepBatchedRingArgs sa{
+                num_slots, 16u, num_v_heads, 128u, conv_dim, 64u,
+                num_v_heads * 128u * 128u, eps, ring_stride, do_hist, 0u, 0u
+            };
+            [enc setComputePipelineState:(__bridge id<MTLComputePipelineState>)pso_gdn_delta_recurrent_batched_ring];
+            [enc setBuffer:b_gdn_qkv_conv offset:0 atIndex:0];
+            [enc setBuffer:b_gdn_ab offset:0 atIndex:1];
+            [enc setBuffer:(__bridge id<MTLBuffer>)lw.gdn.a_log.mtl_buffer_raw offset:lw.gdn.a_log.data_offset atIndex:2];
+            [enc setBuffer:(__bridge id<MTLBuffer>)lw.gdn.dt_bias.mtl_buffer_raw offset:lw.gdn.dt_bias.data_offset atIndex:3];
+            [enc setBuffer:gp.s_state_pool offset:0 atIndex:4];
+            [enc setBuffer:b_gdn_core offset:0 atIndex:5];
+            [enc setBuffer:b_slot_ids offset:0 atIndex:6];
+            [enc setBuffer:b_slot_rings offset:0 atIndex:7];
+            [enc setBuffer:b_slot_offsets offset:0 atIndex:8];
+            [enc setBytes:&sa length:sizeof(sa) atIndex:9];
+            [enc dispatchThreadgroups:MTLSizeMake(4, num_v_heads, num_slots) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
         GdnNormGateArgs na{total_M, num_v_heads, 128u, 12288u, 8192u, eps, 0u, 0u};
@@ -877,11 +977,50 @@ struct HeavyMetalBatchEngine::Impl {
         bool cpu_embed_filled,
         bool save_spec_hist,
         bool compute_logits_all,
-        bool compute_logits_last
+        bool compute_logits_last,
+        ModelProfile profile = ModelProfile::Full,
+        uint32_t gpu_top_k = 0u,
+        bool use_per_row_topk = false,
+        bool scatter_lite_to_full = true
     ) {
         const auto& mcfg = loader.manifest().config;
         const uint32_t C = static_cast<uint32_t>(slices.size());
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(mcfg.head_dim));
+        const uint32_t active_moe_topk =
+            (profile == ModelProfile::Lite) ? std::clamp<uint32_t>(cfg.lite_moe_topk, 1u, 8u) : 8u;
+        const bool use_lite_head =
+            (profile == ModelProfile::Lite) && has_lite_shortlist() &&
+            (compute_logits_all || compute_logits_last);
+        uint32_t lite_extra_n = 0u;
+        uint32_t lite_active_v = static_cast<uint32_t>(lite_core_ids.size());
+        last_used_lite_head = use_lite_head;
+        last_lite_active_v = 0u;
+        if (use_lite_head) {
+            const uint32_t rows_out = compute_logits_all ? total_M : 1u;
+            ensure_lite_logits_scratch(rows_out);
+            auto* map_ptr = static_cast<int32_t*>([b_lite_shortlist_ids contents]);
+            const uint32_t v_core = static_cast<uint32_t>(lite_core_ids.size());
+            if (slices.size() == 1u) {
+                const auto& ex = slots[slices[0].slot_id].mtp_extra_vocab_ids;
+                lite_extra_n = static_cast<uint32_t>(std::min<size_t>(ex.size(), size_t(kMaxLiteExtraVocab)));
+                if (lite_extra_n > 0u) {
+                    std::memcpy(map_ptr + v_core, ex.data(), size_t(lite_extra_n) * sizeof(int32_t));
+                }
+            } else {
+                std::unordered_set<int32_t> seen_extra;
+                for (const auto& slc : slices) {
+                    for (int32_t tid : slots[slc.slot_id].mtp_extra_vocab_ids) {
+                        if (lite_extra_n >= kMaxLiteExtraVocab) break;
+                        if (seen_extra.insert(tid).second) {
+                            map_ptr[v_core + lite_extra_n] = tid;
+                            ++lite_extra_n;
+                        }
+                    }
+                }
+            }
+            lite_active_v = v_core + lite_extra_n;
+            last_lite_active_v = lite_active_v;
+        }
         QsaRopeConfig rope_cfg{};
         rope_cfg.rotary_dim = static_cast<uint32_t>(mcfg.head_dim * mcfg.partial_rotary_factor);
         rope_cfg.rope_theta = mcfg.rope_theta;
@@ -903,6 +1042,7 @@ struct HeavyMetalBatchEngine::Impl {
             (__bridge void*)b_pf_w_i8,
             (__bridge void*)b_pf_s_a,
             (__bridge void*)b_pf_s_w,
+            (__bridge void*)b_pf_sum_a,
         };
         MoeScratchBuffers moe_sc{
             (__bridge void*)b_moe_logits,
@@ -942,7 +1082,7 @@ struct HeavyMetalBatchEngine::Impl {
                 if (ple.present && l == ple.layer_id) {
                     kd->encode_affine8_linear(e_raw, (__bridge void*)b_ple_embed, 0, ple.kv_proj,
                                               (__bridge void*)b_proj_big, 0, nullptr, 0,
-                                              total_M, false, &pf_sc, cfg.fast_i8_prefill);
+                                              total_M, false, &pf_sc, cfg.fast_i8_prefill, profile);
                     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                     for (const auto& slc : slices) {
                         const auto& sl = slots[slc.slot_id];
@@ -964,7 +1104,7 @@ struct HeavyMetalBatchEngine::Impl {
                 }
 
                 // Unified Attn HC pre-block
-                encode_hc_pre(enc, lw.attn_hc, true, total_M, mcfg.rms_norm_eps, 0ull, h_norm_ready);
+                encode_hc_pre(enc, lw.attn_hc, true, total_M, mcfg.rms_norm_eps, 0ull, h_norm_ready, profile);
                 h_norm_ready = false;
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -974,18 +1114,19 @@ struct HeavyMetalBatchEngine::Impl {
                                            (__bridge void*)b_gdn_ab, 0, nullptr, 0, total_M, false);
                     kd->encode_affine8_linear(e_raw, (__bridge void*)b_x_mid, 0, lw.gdn.in_proj_qkvz,
                                               (__bridge void*)b_proj_big, 0, nullptr, 0,
-                                              total_M, false, &pf_sc, cfg.fast_i8_prefill);
+                                              total_M, false, &pf_sc, cfg.fast_i8_prefill, profile);
                     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                    encode_gdn_batched_layer(enc, lw, C, total_M, save_spec_hist, mcfg.rms_norm_eps);
+                    encode_gdn_batched_layer(enc, lw, C, total_M, save_spec_hist, mcfg.rms_norm_eps,
+                                             slices[0].slot_id, slots[slices[0].slot_id].gdn_ring_idx);
                     kd->encode_affine8_linear(e_raw, (__bridge void*)b_attn_out, 0, lw.gdn.out_proj,
                                               (__bridge void*)b_blk_out, 0, nullptr, 0,
-                                              total_M, false, &pf_sc, cfg.fast_i8_prefill);
+                                              total_M, false, &pf_sc, cfg.fast_i8_prefill, profile);
                     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 } else {
                     // Unified QSA qkv_idx_proj + concurrent per-slot prep/store + safe indexer/attn + unified o_proj
                     kd->encode_affine8_linear(e_raw, (__bridge void*)b_x_mid, 0, lw.qsa.qkv_idx_proj,
                                               (__bridge void*)b_proj_big, 0, nullptr, 0,
-                                              total_M, false, &pf_sc, cfg.fast_i8_prefill);
+                                              total_M, false, &pf_sc, cfg.fast_i8_prefill, profile);
                     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                     id<MTLBuffer> b_kidx_layer = b_qsa_kidx_raw[static_cast<size_t>(lw.sub_idx)];
@@ -1037,78 +1178,207 @@ struct HeavyMetalBatchEngine::Impl {
                     }
                     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
-                    // Wave 3: Per-slot indexer + Trellis-KV attention (serialized across slots on shared trellis_pool/idx_scores scratch)
-                    for (const auto& slc : slices) {
-                        const auto& sl = slots[slc.slot_id];
-                        const auto& qst = sl.qsa[static_cast<size_t>(lw.sub_idx)];
-                        const uint32_t kv_len = slc.past_len + slc.M_s;
-                        const bool sparse = (kv_len / static_cast<uint32_t>(mcfg.indexer_compress_ratio)) >
-                                            static_cast<uint32_t>(mcfg.indexer_budget / mcfg.indexer_compress_ratio);
+                    // Wave 3: Indexer + Trellis-KV attention.
+                    // Multi-slot decode (slices.size() > 1, total_M <= 32): run ALL slots' attention
+                    // threadgroups concurrently (Wave 3B) using per-token Split-K scratch partitioning,
+                    // then ONE barrier + concurrent Split-K reduces (Wave 3C)!
+                    const uint32_t idx_score_stride_blocks =
+                        std::max<uint32_t>((cfg.max_seq_len + 3u) / 4u, 64u);
+                    const bool concurrent_qsa =
+                        (slices.size() > 1u) &&
+                        (total_M <= std::min<uint32_t>(trellis_pool->config().max_batch_tokens, 32u));
 
-                        const uint64_t q_off = uint64_t(slc.tok_off) * 4096ull * 2ull;
-                        const uint64_t kv_tmp_off = uint64_t(slc.tok_off) * 512ull * 2ull;
-                        const uint64_t pos_off = uint64_t(slc.tok_off) * 4ull;
-                        const uint64_t qidx_off = uint64_t(slc.tok_off) * 512ull * 2ull;
-                        const uint64_t kidx_off = uint64_t(slc.tok_off) * 128ull * 2ull;
-                        const uint64_t topk_off = uint64_t(slc.tok_off) * 513ull * 4ull;
+                    if (concurrent_qsa) {
+                        bool any_sparse = false;
+                        // Wave 3A: Indexer compress (+ sparse topk scoring into disjoint idx_scores slices)
+                        for (const auto& slc : slices) {
+                            const auto& sl = slots[slc.slot_id];
+                            const auto& qst = sl.qsa[static_cast<size_t>(lw.sub_idx)];
+                            const uint32_t kv_len = slc.past_len + slc.M_s;
+                            const bool sparse = (kv_len / static_cast<uint32_t>(mcfg.indexer_compress_ratio)) >
+                                                static_cast<uint32_t>(mcfg.indexer_budget / mcfg.indexer_compress_ratio);
+                            any_sparse = any_sparse || sparse;
 
-                        QsaScratchBuffers qsa_sc{};
-                        qsa_sc.q_buf = (__bridge void*)b_qsa_q;
-                        qsa_sc.q_off = q_off;
-                        qsa_sc.gate_buf = (__bridge void*)b_qsa_gate;
-                        qsa_sc.gate_off = q_off;
-                        qsa_sc.q_idx_buf = (__bridge void*)b_qsa_qidx;
-                        qsa_sc.q_idx_off = qidx_off;
-                        qsa_sc.k_idx_raw_buf = (__bridge void*)b_kidx_layer;
-                        qsa_sc.k_idx_raw_off = kidx_off;
-                        qsa_sc.topk_blocks = (__bridge void*)b_qsa_topk;
-                        qsa_sc.topk_blocks_off = topk_off;
-                        qsa_sc.idx_scores = (sparse && slc.M_s <= 8u) ? (__bridge void*)b_qsa_idx_scores : nullptr;
+                            const uint64_t q_off = uint64_t(slc.tok_off) * 4096ull * 2ull;
+                            const uint64_t kv_tmp_off = uint64_t(slc.tok_off) * 512ull * 2ull;
+                            const uint64_t qidx_off = uint64_t(slc.tok_off) * 512ull * 2ull;
+                            const uint64_t kidx_off = uint64_t(slc.tok_off) * 128ull * 2ull;
+                            const uint64_t topk_off = uint64_t(slc.tok_off) * 513ull * 4ull;
 
-                        const auto tmp_view = qst.view(b_qsa_k_tmp, b_qsa_v_tmp, kv_tmp_off, kv_tmp_off);
-                        qd->encode_qsa_indexer_compress_and_score(
-                            e_raw, lw.qsa.k_idx_norm,
-                            (__bridge void*)b_rope_3d, slc.rope3d_byte_off,
-                            tmp_view, qsa_sc, slc.M_s, slc.past_len,
-                            rope_cfg, mcfg.rms_norm_eps,
-                            static_cast<uint32_t>(mcfg.indexer_n_heads),
-                            static_cast<uint32_t>(mcfg.indexer_head_dim),
-                            static_cast<uint32_t>(mcfg.indexer_compress_ratio),
-                            static_cast<uint32_t>(mcfg.indexer_budget),
-                            /*force_two_pass_indexer=*/false,
-                            /*append_tail_block=*/true);
+                            QsaScratchBuffers qsa_sc{};
+                            qsa_sc.q_buf = (__bridge void*)b_qsa_q;
+                            qsa_sc.q_off = q_off;
+                            qsa_sc.gate_buf = (__bridge void*)b_qsa_gate;
+                            qsa_sc.gate_off = q_off;
+                            qsa_sc.q_idx_buf = (__bridge void*)b_qsa_qidx;
+                            qsa_sc.q_idx_off = qidx_off;
+                            qsa_sc.k_idx_raw_buf = (__bridge void*)b_kidx_layer;
+                            qsa_sc.k_idx_raw_off = kidx_off;
+                            qsa_sc.topk_blocks = (__bridge void*)b_qsa_topk;
+                            qsa_sc.topk_blocks_off = topk_off;
+                            qsa_sc.idx_scores = (sparse && slc.M_s <= 8u) ? (__bridge void*)b_qsa_idx_scores : nullptr;
+                            qsa_sc.idx_scores_off = uint64_t(slc.tok_off) * uint64_t(idx_score_stride_blocks) * 4ull;
 
-                        if (sparse) {
+                            const auto tmp_view = qst.view(b_qsa_k_tmp, b_qsa_v_tmp, kv_tmp_off, kv_tmp_off);
+                            qd->encode_qsa_indexer_compress_and_score(
+                                e_raw, lw.qsa.k_idx_norm,
+                                (__bridge void*)b_rope_3d, slc.rope3d_byte_off,
+                                tmp_view, qsa_sc, slc.M_s, slc.past_len,
+                                rope_cfg, mcfg.rms_norm_eps,
+                                static_cast<uint32_t>(mcfg.indexer_n_heads),
+                                static_cast<uint32_t>(mcfg.indexer_head_dim),
+                                static_cast<uint32_t>(mcfg.indexer_compress_ratio),
+                                static_cast<uint32_t>(mcfg.indexer_budget),
+                                /*force_two_pass_indexer=*/false,
+                                /*append_tail_block=*/true);
+                        }
+                        if (any_sparse) {
                             [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         }
 
-                        TrellisAttnParams tp{};
-                        tp.layer = static_cast<uint32_t>(lw.sub_idx);
-                        tp.M = slc.M_s;
-                        tp.kv_len = kv_len;
-                        tp.num_q_heads = static_cast<uint32_t>(mcfg.num_attention_heads);
-                        tp.num_topk_blocks = sparse ? 513u : 0u;
-                        tp.topk_stride = 513u;
-                        tp.scale = attn_scale;
+                        // Wave 3B: Launch ALL slots' Trellis-KV attention concurrently!
+                        uint32_t slot_splits[kMaxBatchSlots]{};
+                        bool any_splitk = false;
+                        for (size_t si = 0; si < slices.size(); ++si) {
+                            const auto& slc = slices[si];
+                            const auto& sl = slots[slc.slot_id];
+                            const uint32_t kv_len = slc.past_len + slc.M_s;
+                            const bool sparse = (kv_len / static_cast<uint32_t>(mcfg.indexer_compress_ratio)) >
+                                                static_cast<uint32_t>(mcfg.indexer_budget / mcfg.indexer_compress_ratio);
+                            const uint64_t q_off = uint64_t(slc.tok_off) * 4096ull * 2ull;
+                            const uint64_t pos_off = uint64_t(slc.tok_off) * 4ull;
+                            const uint64_t topk_off = uint64_t(slc.tok_off) * 513ull * 4ull;
 
-                        trellis_pool->encode_attention(
-                            e_raw,
-                            (__bridge void*)b_qsa_q, q_off,
-                            (__bridge void*)b_qsa_gate, q_off,
-                            (__bridge void*)sl.b_page_table, 0,
-                            (__bridge void*)b_kv_pos, pos_off,
-                            sparse ? (__bridge void*)b_qsa_topk : nullptr, sparse ? topk_off : 0ull,
-                            (__bridge void*)b_attn_out, q_off,
-                            tp);
+                            TrellisAttnParams tp{};
+                            tp.layer = static_cast<uint32_t>(lw.sub_idx);
+                            tp.M = slc.M_s;
+                            tp.kv_len = kv_len;
+                            tp.num_q_heads = static_cast<uint32_t>(mcfg.num_attention_heads);
+                            tp.num_topk_blocks = sparse ? 513u : 0u;
+                            tp.topk_stride = 513u;
+                            tp.scale = attn_scale;
+                            tp.dedup_mode = sparse ? 1u : 0u; // Direct sparse avoids shared unique_* scratch
+                            tp.scratch_m_offset = slc.tok_off;
+                            tp.splitk_phase = 1u;
 
-                        // Barrier after each slot protects shared trellis_pool/idx_scores scratch before next slot
-                        // and makes b_attn_out visible to o_proj after the final slot.
+                            uint32_t nsp = 1u;
+                            trellis_pool->encode_attention(
+                                e_raw,
+                                (__bridge void*)b_qsa_q, q_off,
+                                (__bridge void*)b_qsa_gate, q_off,
+                                (__bridge void*)sl.b_page_table, 0,
+                                (__bridge void*)b_kv_pos, pos_off,
+                                sparse ? (__bridge void*)b_qsa_topk : nullptr, sparse ? topk_off : 0ull,
+                                (__bridge void*)b_attn_out, q_off,
+                                tp, &nsp);
+                            slot_splits[si] = nsp;
+                            if (nsp > 1u) any_splitk = true;
+                        }
+
+                        // Wave 3C: Single barrier + concurrent Split-K reduces across all slots with num_splits > 1
+                        if (any_splitk) {
+                            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            for (size_t si = 0; si < slices.size(); ++si) {
+                                if (slot_splits[si] <= 1u) continue;
+                                const auto& slc = slices[si];
+                                const auto& sl = slots[slc.slot_id];
+                                const uint32_t kv_len = slc.past_len + slc.M_s;
+                                const uint64_t q_off = uint64_t(slc.tok_off) * 4096ull * 2ull;
+                                const uint64_t pos_off = uint64_t(slc.tok_off) * 4ull;
+
+                                TrellisAttnParams tp{};
+                                tp.layer = static_cast<uint32_t>(lw.sub_idx);
+                                tp.M = slc.M_s;
+                                tp.kv_len = kv_len;
+                                tp.num_q_heads = static_cast<uint32_t>(mcfg.num_attention_heads);
+                                tp.scale = attn_scale;
+                                tp.force_splits = slot_splits[si];
+                                tp.scratch_m_offset = slc.tok_off;
+                                tp.splitk_phase = 2u;
+
+                                trellis_pool->encode_attention(
+                                    e_raw,
+                                    (__bridge void*)b_qsa_q, q_off,
+                                    (__bridge void*)b_qsa_gate, q_off,
+                                    (__bridge void*)sl.b_page_table, 0,
+                                    (__bridge void*)b_kv_pos, pos_off,
+                                    nullptr, 0ull,
+                                    (__bridge void*)b_attn_out, q_off,
+                                    tp);
+                            }
+                        }
                         [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    } else {
+                        for (const auto& slc : slices) {
+                            const auto& sl = slots[slc.slot_id];
+                            const auto& qst = sl.qsa[static_cast<size_t>(lw.sub_idx)];
+                            const uint32_t kv_len = slc.past_len + slc.M_s;
+                            const bool sparse = (kv_len / static_cast<uint32_t>(mcfg.indexer_compress_ratio)) >
+                                                static_cast<uint32_t>(mcfg.indexer_budget / mcfg.indexer_compress_ratio);
+
+                            const uint64_t q_off = uint64_t(slc.tok_off) * 4096ull * 2ull;
+                            const uint64_t kv_tmp_off = uint64_t(slc.tok_off) * 512ull * 2ull;
+                            const uint64_t pos_off = uint64_t(slc.tok_off) * 4ull;
+                            const uint64_t qidx_off = uint64_t(slc.tok_off) * 512ull * 2ull;
+                            const uint64_t kidx_off = uint64_t(slc.tok_off) * 128ull * 2ull;
+                            const uint64_t topk_off = uint64_t(slc.tok_off) * 513ull * 4ull;
+
+                            QsaScratchBuffers qsa_sc{};
+                            qsa_sc.q_buf = (__bridge void*)b_qsa_q;
+                            qsa_sc.q_off = q_off;
+                            qsa_sc.gate_buf = (__bridge void*)b_qsa_gate;
+                            qsa_sc.gate_off = q_off;
+                            qsa_sc.q_idx_buf = (__bridge void*)b_qsa_qidx;
+                            qsa_sc.q_idx_off = qidx_off;
+                            qsa_sc.k_idx_raw_buf = (__bridge void*)b_kidx_layer;
+                            qsa_sc.k_idx_raw_off = kidx_off;
+                            qsa_sc.topk_blocks = (__bridge void*)b_qsa_topk;
+                            qsa_sc.topk_blocks_off = topk_off;
+                            qsa_sc.idx_scores = (sparse && slc.M_s <= 8u) ? (__bridge void*)b_qsa_idx_scores : nullptr;
+
+                            const auto tmp_view = qst.view(b_qsa_k_tmp, b_qsa_v_tmp, kv_tmp_off, kv_tmp_off);
+                            qd->encode_qsa_indexer_compress_and_score(
+                                e_raw, lw.qsa.k_idx_norm,
+                                (__bridge void*)b_rope_3d, slc.rope3d_byte_off,
+                                tmp_view, qsa_sc, slc.M_s, slc.past_len,
+                                rope_cfg, mcfg.rms_norm_eps,
+                                static_cast<uint32_t>(mcfg.indexer_n_heads),
+                                static_cast<uint32_t>(mcfg.indexer_head_dim),
+                                static_cast<uint32_t>(mcfg.indexer_compress_ratio),
+                                static_cast<uint32_t>(mcfg.indexer_budget),
+                                /*force_two_pass_indexer=*/false,
+                                /*append_tail_block=*/true);
+
+                            if (sparse) {
+                                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            }
+
+                            TrellisAttnParams tp{};
+                            tp.layer = static_cast<uint32_t>(lw.sub_idx);
+                            tp.M = slc.M_s;
+                            tp.kv_len = kv_len;
+                            tp.num_q_heads = static_cast<uint32_t>(mcfg.num_attention_heads);
+                            tp.num_topk_blocks = sparse ? 513u : 0u;
+                            tp.topk_stride = 513u;
+                            tp.scale = attn_scale;
+
+                            trellis_pool->encode_attention(
+                                e_raw,
+                                (__bridge void*)b_qsa_q, q_off,
+                                (__bridge void*)b_qsa_gate, q_off,
+                                (__bridge void*)sl.b_page_table, 0,
+                                (__bridge void*)b_kv_pos, pos_off,
+                                sparse ? (__bridge void*)b_qsa_topk : nullptr, sparse ? topk_off : 0ull,
+                                (__bridge void*)b_attn_out, q_off,
+                                tp);
+
+                            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        }
                     }
 
                     kd->encode_affine8_linear(e_raw, (__bridge void*)b_attn_out, 0, lw.qsa.o_proj,
                                               (__bridge void*)b_blk_out, 0, nullptr, 0,
-                                              total_M, false, &pf_sc, cfg.fast_i8_prefill);
+                                              total_M, false, &pf_sc, cfg.fast_i8_prefill, profile);
                     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
                 }
 
@@ -1124,7 +1394,7 @@ struct HeavyMetalBatchEngine::Impl {
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                 // Unified MLP HC pre-block (b_h_norm already populated by fused inject+rmsnorm!)
-                encode_hc_pre(enc, lw.mlp_hc, true, total_M, mcfg.rms_norm_eps, 0ull, /*skip_rmsnorm=*/true);
+                encode_hc_pre(enc, lw.mlp_hc, true, total_M, mcfg.rms_norm_eps, 0ull, /*skip_rmsnorm=*/true, profile);
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                 // Unified Concurrent Shared Expert || Deduplicated Routed MoE across ALL C slots!
@@ -1139,7 +1409,7 @@ struct HeavyMetalBatchEngine::Impl {
                     lw.moe_experts_gu, lw.moe_experts_dn,
                     (__bridge void*)b_blk_out, 0,
                     moe_sc, &pf_sc, cfg.fast_i8_prefill,
-                    total_M, 2048, 512, 256, 8);
+                    total_M, 2048, 512, 256, active_moe_topk, 8, profile);
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
                 // Unified MLP HC residual inject (fused with next Attn HC RMSNorm or final_mixer HC RMSNorm)
@@ -1189,43 +1459,92 @@ struct HeavyMetalBatchEngine::Impl {
             }
 
             // 3. Final Hyper-Connection Mixer + lm_head + GPU Argmax
-            if (compute_logits_all) {
-                encode_hc_pre(enc, final_mixer, false, total_M, mcfg.rms_norm_eps, 0ull, h_norm_ready);
+            if (compute_logits_all || compute_logits_last) {
+                const uint32_t rows_out = compute_logits_all ? total_M : 1u;
+                const uint64_t h_off_final = compute_logits_all ? 0ull : (uint64_t(total_M - 1u) * 8192ull * 2ull);
+                encode_hc_pre(enc, final_mixer, false, rows_out, mcfg.rms_norm_eps, h_off_final, h_norm_ready, profile);
                 [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                // All m0 chunks read disjoint b_x_mid slices and write disjoint b_logits_f32 slices (prefill_sc == nullptr)
-                for (uint32_t m0 = 0; m0 < total_M; m0 += 32u) {
-                    const uint32_t mc = std::min<uint32_t>(32u, total_M - m0);
-                    const uint64_t x_off = uint64_t(m0) * 2048ull * 2ull;
-                    const uint64_t y_off = uint64_t(m0) * uint64_t(mcfg.vocab_size) * 4ull;
-                    if (lm_head.entry->dtype == DType::BF16) {
-                        kd->encode_bf16_linear(e_raw, (__bridge void*)b_x_mid, x_off, lm_head,
-                                               nullptr, 0, (__bridge void*)b_logits_f32, y_off, mc, true);
+
+                if (use_lite_head) {
+                    // Lite Core 96K/48K 4-bit lm_head (+0 B extra weight RAM!)
+                    // + concurrent prompt-unique dynamic extra rows for exact PL/rare-token/JSON fidelity!
+                    const uint32_t v_core = static_cast<uint32_t>(lite_core_ids.size());
+                    kd->encode_affine4_linear(
+                        e_raw, (__bridge void*)b_x_mid, 0, lite_head_a4,
+                        nullptr, 0, (__bridge void*)b_lite_logits_f32, 0,
+                        rows_out, /*out_is_f32=*/true, /*out_stride=*/lite_active_v, /*col_offset=*/0u);
+                    if (lite_extra_n > 0u) {
+                        kd->encode_affine8_indexed_gemv_f32(
+                            e_raw, (__bridge void*)b_x_mid, 0, lm_head,
+                            (__bridge void*)b_lite_shortlist_ids, uint64_t(v_core) * sizeof(int32_t),
+                            (__bridge void*)b_lite_logits_f32, 0,
+                            rows_out, lite_extra_n, lite_active_v, v_core, ModelProfile::Lite);
+                    }
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    if (gpu_top_k > 0u || use_per_row_topk) {
+                        // Exact GPU Top-K directly on compact Lite shortlist (ZERO 248K scatter & ZERO CPU scan!)
+                        qd->encode_topk_sample_f32(
+                            e_raw,
+                            (__bridge void*)b_lite_logits_f32, 0,
+                            (__bridge void*)b_lite_shortlist_ids, 0,
+                            nullptr, 0,
+                            use_per_row_topk ? (__bridge void*)b_topk_row_params : nullptr, 0,
+                            (__bridge void*)b_topk_ids, 0,
+                            (__bridge void*)b_topk_vals, 0,
+                            (__bridge void*)b_topk_keep, 0,
+                            (__bridge void*)b_argmax_ids, 0,
+                            rows_out, lite_active_v, lite_active_v, kGpuTopKStride,
+                            gpu_top_k, /*do_sample=*/false);
                     } else {
-                        kd->encode_affine8_linear(e_raw, (__bridge void*)b_x_mid, x_off, lm_head,
-                                                  nullptr, 0, (__bridge void*)b_logits_f32, y_off,
-                                                  mc, true, nullptr, false);
+                        qd->encode_argmax_mapped_f32(
+                            e_raw, (__bridge void*)b_lite_logits_f32, 0,
+                            (__bridge void*)b_lite_shortlist_ids, 0,
+                            (__bridge void*)b_argmax_ids, 0, nullptr, 0,
+                            rows_out, lite_active_v);
+                    }
+                    if (scatter_lite_to_full) {
+                        qd->encode_scatter_shortlist_logits_f32(
+                            e_raw, (__bridge void*)b_lite_logits_f32, 0,
+                            (__bridge void*)b_lite_shortlist_ids, 0,
+                            (__bridge void*)b_logits_f32, 0,
+                            rows_out, lite_active_v, static_cast<uint32_t>(mcfg.vocab_size));
+                    }
+                } else {
+                    // Full 248K lm_head (exact 8-bit for Full; 4-bit base-only if Lite with --lite-shortlist 0)
+                    for (uint32_t m0 = 0; m0 < rows_out; m0 += 32u) {
+                        const uint32_t mc = std::min<uint32_t>(32u, rows_out - m0);
+                        const uint64_t x_off = uint64_t(m0) * 2048ull * 2ull;
+                        const uint64_t y_off = uint64_t(m0) * uint64_t(mcfg.vocab_size) * 4ull;
+                        if (lm_head.entry->dtype == DType::BF16) {
+                            kd->encode_bf16_linear(e_raw, (__bridge void*)b_x_mid, x_off, lm_head,
+                                                   nullptr, 0, (__bridge void*)b_logits_f32, y_off, mc, true);
+                        } else {
+                            kd->encode_affine8_linear(e_raw, (__bridge void*)b_x_mid, x_off, lm_head,
+                                                      nullptr, 0, (__bridge void*)b_logits_f32, y_off,
+                                                      mc, true, nullptr, false, profile);
+                        }
+                    }
+                    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    if (gpu_top_k > 0u || use_per_row_topk) {
+                        qd->encode_topk_sample_f32(
+                            e_raw,
+                            (__bridge void*)b_logits_f32, 0,
+                            nullptr, 0,
+                            nullptr, 0,
+                            use_per_row_topk ? (__bridge void*)b_topk_row_params : nullptr, 0,
+                            (__bridge void*)b_topk_ids, 0,
+                            (__bridge void*)b_topk_vals, 0,
+                            (__bridge void*)b_topk_keep, 0,
+                            (__bridge void*)b_argmax_ids, 0,
+                            rows_out, static_cast<uint32_t>(mcfg.vocab_size),
+                            static_cast<uint32_t>(mcfg.vocab_size), kGpuTopKStride,
+                            gpu_top_k, /*do_sample=*/false);
+                    } else {
+                        qd->encode_argmax_f32(e_raw, (__bridge void*)b_logits_f32, 0,
+                                              (__bridge void*)b_argmax_ids, 0,
+                                              nullptr, 0, rows_out, static_cast<uint32_t>(mcfg.vocab_size));
                     }
                 }
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                qd->encode_argmax_f32(e_raw, (__bridge void*)b_logits_f32, 0,
-                                      (__bridge void*)b_argmax_ids, 0,
-                                      nullptr, 0, total_M, static_cast<uint32_t>(mcfg.vocab_size));
-            } else if (compute_logits_last) {
-                const uint64_t last_h_off = uint64_t(total_M - 1u) * 8192ull * 2ull;
-                encode_hc_pre(enc, final_mixer, false, 1u, mcfg.rms_norm_eps, last_h_off, h_norm_ready);
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                if (lm_head.entry->dtype == DType::BF16) {
-                    kd->encode_bf16_linear(e_raw, (__bridge void*)b_x_mid, 0, lm_head,
-                                           nullptr, 0, (__bridge void*)b_logits_f32, 0, 1u, true);
-                } else {
-                    kd->encode_affine8_linear(e_raw, (__bridge void*)b_x_mid, 0, lm_head,
-                                              nullptr, 0, (__bridge void*)b_logits_f32, 0,
-                                              1u, true, nullptr, false);
-                }
-                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                qd->encode_argmax_f32(e_raw, (__bridge void*)b_logits_f32, 0,
-                                      (__bridge void*)b_argmax_ids, 0,
-                                      nullptr, 0, 1u, static_cast<uint32_t>(mcfg.vocab_size));
             }
 
             [enc endEncoding];
@@ -1251,7 +1570,7 @@ HeavyMetalBatchEngine::~HeavyMetalBatchEngine() {
 
 void HeavyMetalBatchEngine::init(const ServerEngineConfig& cfg) {
     impl_->cfg = cfg;
-    impl_->cfg.max_slots = std::clamp<uint32_t>(cfg.max_slots, 1u, kMaxBatchSlots);
+    impl_->cfg.max_slots = std::clamp<uint32_t>(cfg.max_slots, 1u, 8u);
     impl_->cfg.prefill_chunk = std::max<uint32_t>(cfg.prefill_chunk, 32u);
 
     impl_->ctx = std::make_unique<MetalContext>(cfg.metallib_path);
@@ -1332,8 +1651,9 @@ void HeavyMetalBatchEngine::init(const ServerEngineConfig& cfg) {
     impl_->num_gdn_layers = static_cast<uint32_t>(gdn_cnt);
     impl_->num_qsa_layers = static_cast<uint32_t>(qsa_cnt);
 
-    // On-the-fly GPU quantization of all 81 HC weight pairs to AFFINE8_G64 (saves ~320 MB/tok in M<=8 decode!)
-    if (impl_->cfg.quantize_hc_affine8) {
+    // On-the-fly GPU quantization of all 81 HC weight pairs to AFFINE8_G64 (~16 MiB Private pool).
+    // Full profile keeps exact BF16 HC unless cfg.quantize_hc_affine8 == true; Lite always uses A8 HC at M<=8!
+    if (impl_->cfg.quantize_hc_affine8 || impl_->cfg.enable_lite_endpoint) {
         impl_->build_hc_affine8_pool();
     }
 
@@ -1360,6 +1680,8 @@ void HeavyMetalBatchEngine::init(const ServerEngineConfig& cfg) {
         pcfg.enable_l2 = true;
         pcfg.cache_dir = impl_->cfg.cache_dir;
         pcfg.max_l2_bytes = impl_->cfg.max_l2_bytes;
+        pcfg.namespace_fingerprint = compute_model_cache_fingerprint(
+            impl_->loader.manifest(), impl_->cfg.fast_i8_prefill);
         impl_->prefix_cache = std::make_unique<PrefixCache>(pcfg, impl_->kv_storage.get());
     }
 
@@ -1409,17 +1731,94 @@ void HeavyMetalBatchEngine::init(const ServerEngineConfig& cfg) {
     // Cap MTP3's private local KV window at 32K tokens (~74 MiB/slot instead of 2.33 GiB/slot at 1M!):
     // MTP3 is already conditioned on the trunk's exact 4-stream hidden state encoding the full 1M context,
     // and smoothly rolls over its local window if an uncached suffix exceeds 32K tokens.
+    const bool lm_head_is_a8 =
+        impl_->lm_head.entry != nullptr &&
+        (impl_->lm_head.entry->dtype == DType::AFFINE8_G64 ||
+         impl_->lm_head.entry->dtype == DType::AFFINE8_PROG_G64);
+    const uint32_t vocab_u32 = static_cast<uint32_t>(m.config.vocab_size);
+    const bool want_lite_shortlist =
+        impl_->cfg.enable_lite_endpoint && lm_head_is_a8 &&
+        impl_->cfg.lite_vocab_shortlist > 0u &&
+        impl_->cfg.lite_vocab_shortlist < vocab_u32;
+    const uint32_t lite_core_sz = want_lite_shortlist ? impl_->cfg.lite_vocab_shortlist : 0u;
+
     if (impl_->cfg.mtp3_enabled && Mtp3Drafter::has_mtp_weights(m)) {
         Mtp3Config m3;
         m3.max_seq_len = std::min<uint32_t>(impl_->cfg.max_seq_len, 32768u);
         m3.max_slots = S_max;
         m3.max_draft_k = 3;
-        m3.prefill_chunk = impl_->cfg.prefill_chunk;
+        // Keep single-layer MTP3 prefill chunk at <= 512 (saves 317+ MiB scratch RAM at trunk chunk=2048!)
+        m3.prefill_chunk = std::min<uint32_t>(impl_->cfg.prefill_chunk, 512u);
         m3.fast_i8_prefill = impl_->cfg.fast_i8_prefill;
         m3.use_affine4_draft_head = impl_->cfg.mtp3_affine4_draft_head;
-        m3.quantize_hc_affine8 = impl_->cfg.quantize_hc_affine8;
+        m3.quantize_hc_affine8 = impl_->cfg.mtp3_quantize_hc_affine8;
+        m3.lite_moe_topk = std::clamp<uint32_t>(impl_->cfg.lite_moe_topk, 1u, 8u);
+        if (impl_->cfg.mtp3_affine4_draft_head &&
+            impl_->cfg.mtp3_draft_vocab_shortlist > 0u &&
+            impl_->cfg.mtp3_draft_vocab_shortlist < vocab_u32) {
+            const uint32_t core_sz = std::max(impl_->cfg.mtp3_draft_vocab_shortlist, lite_core_sz);
+            m3.draft_vocab_core_ids = build_qwen4_vocab_shortlist(
+                impl_->tokenizer, core_sz, lite_core_sz);
+            m3.lite_core_vocab_size = lite_core_sz;
+        }
         impl_->mtp_drafter = std::make_unique<Mtp3Drafter>();
         impl_->mtp_drafter->init(*impl_->ctx, impl_->loader, m3);
+    }
+
+    // Bind Lite trunk Core 48K 4-bit lm_head: shares MTP3's 4-bit buffer prefix (+0 B extra weight RAM!)
+    // or falls back to standalone 56.6 MiB Core 48K 4-bit buffer if MTP3 is disabled / unshortlisted.
+    if (want_lite_shortlist) {
+        if (impl_->mtp_drafter &&
+            impl_->mtp_drafter->lite_core_shortlist_size() > 0u &&
+            impl_->mtp_drafter->shared_lm_head_a4().w_q4_buf != nullptr) {
+            impl_->lite_head_a4 = impl_->mtp_drafter->shared_lm_head_a4();
+            impl_->lite_head_a4.N = impl_->mtp_drafter->lite_core_shortlist_size();
+            const auto& full_core = impl_->mtp_drafter->core_vocab_ids();
+            impl_->lite_core_ids.assign(
+                full_core.begin(),
+                full_core.begin() + static_cast<ptrdiff_t>(impl_->lite_head_a4.N));
+        } else {
+            impl_->lite_core_ids = build_qwen4_vocab_shortlist(impl_->tokenizer, lite_core_sz);
+            const uint32_t N_lite = static_cast<uint32_t>(impl_->lite_core_ids.size());
+            const uint32_t K_lm = static_cast<uint32_t>(impl_->lm_head.entry->shape[1]);
+            impl_->b_lite_head_q4_owned = alloc_private(dev, size_t(N_lite) * size_t(K_lm / 2u));
+            impl_->b_lite_head_sb_owned = alloc_private(dev, size_t(N_lite) * size_t(K_lm / 64u) * sizeof(AffineScaleBias));
+            impl_->lite_head_a4.w_q4_buf = (__bridge void*)impl_->b_lite_head_q4_owned;
+            impl_->lite_head_a4.w_sb_buf = (__bridge void*)impl_->b_lite_head_sb_owned;
+            impl_->lite_head_a4.w_q4_off = 0;
+            impl_->lite_head_a4.w_sb_off = 0;
+            impl_->lite_head_a4.N = N_lite;
+            impl_->lite_head_a4.K = K_lm;
+
+            id<MTLBuffer> tmp_ids = alloc_shared(dev, size_t(N_lite) * sizeof(int32_t));
+            std::memcpy([tmp_ids contents], impl_->lite_core_ids.data(), size_t(N_lite) * sizeof(int32_t));
+            @autoreleasepool {
+                id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)impl_->ctx->mtl_queue_raw();
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                impl_->kd->encode_requant_affine8_to_affine4_indexed(
+                    (__bridge void*)enc, impl_->lm_head, (__bridge void*)tmp_ids, 0, impl_->lite_head_a4);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if ([cb status] != MTLCommandBufferStatusCompleted) {
+                    throw std::runtime_error("HeavyMetalBatchEngine standalone Lite Core 48K lm_head requant failed");
+                }
+            }
+        }
+
+        impl_->lite_core_mask.assign(vocab_u32, 0u);
+        for (int32_t tid : impl_->lite_core_ids) {
+            if (tid >= 0 && static_cast<uint32_t>(tid) < vocab_u32) {
+                impl_->lite_core_mask[static_cast<size_t>(tid)] = 1u;
+            }
+        }
+        const size_t cap_ids = impl_->lite_core_ids.size() + size_t(Impl::kMaxLiteExtraVocab);
+        impl_->b_lite_shortlist_ids = alloc_shared(dev, cap_ids * sizeof(int32_t));
+        std::memcpy([impl_->b_lite_shortlist_ids contents],
+                    impl_->lite_core_ids.data(),
+                    impl_->lite_core_ids.size() * sizeof(int32_t));
+        impl_->ensure_lite_logits_scratch(32u);
     }
 
     if (impl_->cfg.load_vision_on_start) {
@@ -1556,6 +1955,9 @@ void HeavyMetalBatchEngine::reset_slot(uint32_t slot_id) {
     sl.has_multimodal = false;
     sl.bound_request_id = 0;
     sl.mm = SlotMultimodalInput{};
+    sl.mtp_extra_vocab_ids.clear();
+    sl.mtp_extra_vocab_set.clear();
+    sl.mtp_extra_scanned_prompt = 0;
 
     std::memset([sl.ple_conv_state contents], 0, [sl.ple_conv_state length]);
     for (auto& q : sl.qsa) {
@@ -1586,6 +1988,9 @@ void HeavyMetalBatchEngine::release_slot(uint32_t slot_id) {
     sl.has_multimodal = false;
     sl.bound_request_id = 0;
     sl.mm = SlotMultimodalInput{};
+    sl.mtp_extra_vocab_ids.clear();
+    sl.mtp_extra_vocab_set.clear();
+    sl.mtp_extra_scanned_prompt = 0;
     impl_->shrink_slot_idx_if_oversized(sl);
 }
 
@@ -1602,6 +2007,23 @@ PrefillChunkOutput HeavyMetalBatchEngine::prefill_slot(const PrefillChunkRequest
 
     const uint32_t total_toks = static_cast<uint32_t>(req.tokens.size());
     sl.verify_num_tokens = 0;
+
+    // Track prompt-unique extra tokens outside Core shortlist (Core 96K for Full MTP3, Core 48K for Lite trunk+MTP3)
+    {
+        const int32_t vocab_i = static_cast<int32_t>(vocab_size());
+        if (!req.prompt_tokens.empty()) {
+            if (req.prompt_tokens.size() > sl.mtp_extra_scanned_prompt) {
+                for (size_t p = sl.mtp_extra_scanned_prompt; p < req.prompt_tokens.size(); ++p) {
+                    impl_->add_slot_extra_vocab(sl, req.prompt_tokens[p], req.profile, vocab_i);
+                }
+                sl.mtp_extra_scanned_prompt = req.prompt_tokens.size();
+            }
+        } else {
+            for (int32_t tid : req.tokens) {
+                impl_->add_slot_extra_vocab(sl, tid, req.profile, vocab_i);
+            }
+        }
+    }
 
     // Bind active page table (or disjoint per-slot partition when PrefixCache is disabled)
     impl_->sync_or_build_slot_pages(sl, sid, req.past_len + total_toks, req.kv_page_ids);
@@ -1679,11 +2101,16 @@ PrefillChunkOutput HeavyMetalBatchEngine::prefill_slot(const PrefillChunkRequest
             req.tokens.data() + off, c, sl.ple_prev_tokens,
             static_cast<bf16_t*>([impl_->b_ple_embed contents]));
 
+        const uint32_t pf_gpu_topk = (want_logits && req.gpu_top_k > 0 && req.gpu_top_k <= 64)
+                                         ? static_cast<uint32_t>(req.gpu_top_k)
+                                         : 0u;
+        const bool pf_scatter_lite = !req.allow_compact_shortlist;
         std::vector<Impl::SlotSliceDesc> slices = {
             Impl::SlotSliceDesc{sid, past, 0u, c, 0ull}
         };
         impl_->run_unified_forward(slices, c, cpu_embed_filled, /*save_spec_hist=*/false,
-                                   /*compute_logits_all=*/false, /*compute_logits_last=*/want_logits);
+                                   /*compute_logits_all=*/false, /*compute_logits_last=*/want_logits,
+                                   req.profile, pf_gpu_topk, /*use_per_row_topk=*/false, pf_scatter_lite);
 
         // Sync MTP3 QSA KV cache with trunk 4-stream hidden states across all prompt transitions,
         // skipping wasted prefill outside the final mtp_cap window and using zero-copy GPU buffers!
@@ -1708,7 +2135,7 @@ PrefillChunkOutput HeavyMetalBatchEngine::prefill_slot(const PrefillChunkRequest
                     if (c > 1u && c - 1u + 8u <= mtp_cap) {
                         impl_->mtp_drafter->prefill_mtp_gpu(
                             (__bridge void*)impl_->b_h_streams, 0,
-                            req.tokens.data() + off + 1u, c - 1u, 0u, sid);
+                            req.tokens.data() + off + 1u, c - 1u, 0u, sid, nullptr, req.profile);
                     }
                 } else {
                     const uint32_t mtp_past = cur_mtp;
@@ -1719,7 +2146,7 @@ PrefillChunkOutput HeavyMetalBatchEngine::prefill_slot(const PrefillChunkRequest
                         if (c > 1u && c - 1u + 8u <= mtp_cap) {
                             impl_->mtp_drafter->prefill_mtp_gpu(
                                 (__bridge void*)impl_->b_h_streams, 0,
-                                req.tokens.data() + off + 1u, c - 1u, 0u, sid);
+                                req.tokens.data() + off + 1u, c - 1u, 0u, sid, nullptr, req.profile);
                         }
                     } else {
                         // Stitch previous chunk's last hidden with req.tokens[off], plus remaining c-1 transitions
@@ -1732,7 +2159,7 @@ PrefillChunkOutput HeavyMetalBatchEngine::prefill_slot(const PrefillChunkRequest
                         }
                         impl_->mtp_drafter->prefill_mtp_gpu(
                             (__bridge void*)impl_->b_mtp_stitch, 0,
-                            req.tokens.data() + off, c, mtp_past, sid);
+                            req.tokens.data() + off, c, mtp_past, sid, nullptr, req.profile);
                     }
                 }
             }
@@ -1743,9 +2170,27 @@ PrefillChunkOutput HeavyMetalBatchEngine::prefill_slot(const PrefillChunkRequest
         sl.seq_len = past + c;
 
         if (want_logits) {
-            // Zero-copy view into shared logits buffer + GPU-computed argmax (saves 1 MiB memcpy & CPU scan!)
-            out.last_logits_view = static_cast<const float*>([impl_->b_logits_f32 contents]);
+            if (impl_->last_used_lite_head && !pf_scatter_lite) {
+                out.last_logits_view = static_cast<const float*>([impl_->b_lite_logits_f32 contents]);
+                out.last_id_map = static_cast<const int32_t*>([impl_->b_lite_shortlist_ids contents]);
+                out.last_logits_vocab = impl_->last_lite_active_v;
+            } else {
+                out.last_logits_view = static_cast<const float*>([impl_->b_logits_f32 contents]);
+                out.last_id_map = nullptr;
+                out.last_logits_vocab = vocab;
+            }
             out.last_argmax = static_cast<const int32_t*>([impl_->b_argmax_ids contents])[0];
+            if (pf_gpu_topk > 0u) {
+                const uint32_t keep = std::min<uint32_t>(
+                    static_cast<const uint32_t*>([impl_->b_topk_keep contents])[0],
+                    Impl::kGpuTopKStride);
+                if (keep > 0u) {
+                    const auto* tids = static_cast<const int32_t*>([impl_->b_topk_ids contents]);
+                    const auto* tvals = static_cast<const float*>([impl_->b_topk_vals contents]);
+                    out.last_topk_ids.assign(tids, tids + keep);
+                    out.last_topk_vals.assign(tvals, tvals + keep);
+                }
+            }
         }
     }
 
@@ -1769,9 +2214,14 @@ std::vector<DecodeVerifySlotOutput> HeavyMetalBatchEngine::decode_verify_batch(
     if (inputs.empty()) return outputs;
 
     const size_t vocab = vocab_size();
+    const int32_t vocab_i = static_cast<int32_t>(vocab);
+    ModelProfile batch_profile = inputs[0].profile;
     uint32_t total_M = 0;
     for (const auto& in : inputs) {
         total_M += 1u + static_cast<uint32_t>(in.draft_tokens.size());
+        if (in.profile != batch_profile) {
+            batch_profile = ModelProfile::Full; // Defensive fallback if caller ever mixes profiles
+        }
     }
     impl_->ensure_scratch(total_M, total_M);
 
@@ -1799,8 +2249,10 @@ std::vector<DecodeVerifySlotOutput> HeavyMetalBatchEngine::decode_verify_batch(
         sl.verify_num_tokens = M_s;
         sl.verify_tokens.resize(M_s);
         sl.verify_tokens[0] = in.committed_token;
+        impl_->add_slot_extra_vocab(sl, in.committed_token, in.profile, vocab_i);
         for (uint32_t k = 0; k < in.draft_tokens.size(); ++k) {
             sl.verify_tokens[1u + k] = in.draft_tokens[k];
+            impl_->add_slot_extra_vocab(sl, in.draft_tokens[k], in.profile, vocab_i);
         }
         if (M_s > 1u) {
             sl.pre_ple_prev[0] = sl.ple_prev_tokens[0];
@@ -1834,14 +2286,57 @@ std::vector<DecodeVerifySlotOutput> HeavyMetalBatchEngine::decode_verify_batch(
         r3d_int_off += 3u * M_s;
     }
 
+    // Determine GPU Top-K extraction & compact Lite shortlist mode for this micro-batch
+    bool any_gpu_topk = false;
+    bool any_non_topk = false;
+    bool uniform_topk = true;
+    uint32_t first_topk = 0u;
+    bool all_allow_compact = true;
+    for (const auto& in : inputs) {
+        const uint32_t tk = (in.gpu_top_k > 0 && in.gpu_top_k <= 64) ? static_cast<uint32_t>(in.gpu_top_k) : 0u;
+        if (tk > 0u) {
+            if (!any_gpu_topk) first_topk = tk;
+            else if (tk != first_topk) uniform_topk = false;
+            any_gpu_topk = true;
+        } else {
+            any_non_topk = true;
+        }
+        if (!in.allow_compact_shortlist) all_allow_compact = false;
+    }
+    if (any_gpu_topk && any_non_topk) uniform_topk = false;
+    const bool use_per_row_topk = any_gpu_topk && !uniform_topk;
+    if (use_per_row_topk) {
+        auto* rp = static_cast<QsaPleDispatcher::RowSamplingParams*>([impl_->b_topk_row_params contents]);
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            const uint32_t tk = (inputs[i].gpu_top_k > 0 && inputs[i].gpu_top_k <= 64)
+                                    ? static_cast<uint32_t>(inputs[i].gpu_top_k)
+                                    : 1u;
+            for (uint32_t m = 0; m < slices[i].M_s; ++m) {
+                rp[slices[i].tok_off + m] = QsaPleDispatcher::RowSamplingParams{1.0f, 1.0f, tk, 0u};
+            }
+        }
+    }
+    const uint32_t uniform_gpu_topk = (any_gpu_topk && uniform_topk) ? first_topk : 0u;
+    const bool scatter_lite_full = !all_allow_compact;
+
     // Run ONE unified 40-layer Metal 4.1 forward pass across ALL C slots simultaneously!
     impl_->run_unified_forward(slices, total_M, /*cpu_embed_filled=*/false,
                                /*save_spec_hist=*/any_speculative,
-                               /*compute_logits_all=*/true, /*compute_logits_last=*/false);
+                               /*compute_logits_all=*/true, /*compute_logits_last=*/false,
+                               batch_profile, uniform_gpu_topk, use_per_row_topk, scatter_lite_full);
 
-    // Extract zero-copy per-slot logits views & GPU argmax IDs + save verify hiddens/PLE/QSA for rollback
-    const auto* logits_base = static_cast<const float*>([impl_->b_logits_f32 contents]);
+    // Extract zero-copy per-slot logits views & GPU argmax/top-K + save verify hiddens/PLE/QSA for rollback
+    const bool compact_lite_out = impl_->last_used_lite_head && !scatter_lite_full;
+    const size_t out_row_vocab = compact_lite_out ? size_t(impl_->last_lite_active_v) : vocab;
+    const auto* logits_base = static_cast<const float*>(
+        compact_lite_out ? [impl_->b_lite_logits_f32 contents] : [impl_->b_logits_f32 contents]);
+    const auto* lite_id_map_ptr = compact_lite_out
+                                      ? static_cast<const int32_t*>([impl_->b_lite_shortlist_ids contents])
+                                      : nullptr;
     const auto* argmax_base = static_cast<const int32_t*>([impl_->b_argmax_ids contents]);
+    const auto* topk_ids_base = any_gpu_topk ? static_cast<const int32_t*>([impl_->b_topk_ids contents]) : nullptr;
+    const auto* topk_vals_base = any_gpu_topk ? static_cast<const float*>([impl_->b_topk_vals contents]) : nullptr;
+    const auto* topk_keep_base = any_gpu_topk ? static_cast<const uint32_t*>([impl_->b_topk_keep contents]) : nullptr;
     const auto* h4_base = static_cast<const bf16_t*>([impl_->b_h_streams contents]);
     const auto* ple_gnorm_base = static_cast<const bf16_t*>([impl_->b_ple_gnorm contents]);
 
@@ -1851,10 +2346,25 @@ std::vector<DecodeVerifySlotOutput> HeavyMetalBatchEngine::decode_verify_batch(
         auto& sl = impl_->slots[slc.slot_id];
 
         outputs[i].slot_id = slc.slot_id;
-        const float* l_src = logits_base + size_t(slc.tok_off) * vocab;
+        const float* l_src = logits_base + size_t(slc.tok_off) * out_row_vocab;
         outputs[i].target_logits_view = l_src;
-        outputs[i].target_logits_count = size_t(slc.M_s) * vocab;
+        outputs[i].target_logits_count = size_t(slc.M_s) * out_row_vocab;
+        outputs[i].target_id_map = lite_id_map_ptr;
+        outputs[i].target_row_vocab = out_row_vocab;
         outputs[i].target_argmax.assign(argmax_base + slc.tok_off, argmax_base + slc.tok_off + slc.M_s);
+        if (any_gpu_topk && inputs[i].gpu_top_k > 0 && inputs[i].gpu_top_k <= 64) {
+            constexpr uint32_t S = Impl::kGpuTopKStride;
+            outputs[i].target_topk_stride = S;
+            outputs[i].target_topk_ids.assign(
+                topk_ids_base + size_t(slc.tok_off) * S,
+                topk_ids_base + size_t(slc.tok_off + slc.M_s) * S);
+            outputs[i].target_topk_vals.assign(
+                topk_vals_base + size_t(slc.tok_off) * S,
+                topk_vals_base + size_t(slc.tok_off + slc.M_s) * S);
+            outputs[i].target_topk_counts.assign(
+                topk_keep_base + slc.tok_off,
+                topk_keep_base + slc.tok_off + slc.M_s);
+        }
 
         if (sl.verify_h4.size() < size_t(slc.M_s) * 8192u) {
             sl.verify_h4.resize(size_t(slc.M_s) * 8192u);
@@ -2037,8 +2547,21 @@ std::vector<MtpDraftResult> HeavyMetalBatchEngine::draft_mtp3_batch(std::span<co
             }
         }
 
+        // Update per-slot prompt-augmented dynamic extra shortlist (covers PrefixCache hits + newly emitted rare tokens!)
+        {
+            const int32_t vocab_i = static_cast<int32_t>(vocab_size());
+            if (req.prompt_tokens.size() > sl.mtp_extra_scanned_prompt) {
+                for (size_t p = sl.mtp_extra_scanned_prompt; p < req.prompt_tokens.size(); ++p) {
+                    impl_->add_slot_extra_vocab(sl, req.prompt_tokens[p], req.profile, vocab_i);
+                }
+                sl.mtp_extra_scanned_prompt = req.prompt_tokens.size();
+            }
+            impl_->add_slot_extra_vocab(sl, req.committed_token, req.profile, vocab_i);
+        }
+
         MtpBatchDraftItem item{};
         item.slot_id = sid;
+        item.profile = req.profile;
         item.h_last_4stream = sl.last_h4.data();
         item.h_last_buf = nullptr;
         item.h_last_off = 0;
@@ -2056,6 +2579,7 @@ std::vector<MtpDraftResult> HeavyMetalBatchEngine::draft_mtp3_batch(std::span<co
         item.sync_pos = sync_pos;
         item.need_logprobs = req.need_logits || req.return_dists ||
                              (req.sampling != nullptr && req.sampling->temperature > 0.0f);
+        item.extra_vocab_ids = sl.mtp_extra_vocab_ids;
 
         items.push_back(item);
         item_to_req.push_back(i);
@@ -2240,6 +2764,23 @@ struct HeavyMetalHttpBackend::Impl {
     std::atomic<uint64_t> total_prefill_tokens{0};
     std::atomic<uint64_t> total_prefill_us{0};
 
+    std::once_flag vocab_pieces_once;
+    std::vector<std::string_view> vocab_pieces_cache;
+
+    const std::vector<std::string_view>& vocab_pieces() {
+        std::call_once(vocab_pieces_once, [&]() {
+            const size_t vsz = engine.vocab_size();
+            const int32_t tvsz = engine.tokenizer().vocab_size();
+            vocab_pieces_cache.resize(vsz);
+            for (size_t i = 0; i < vsz; ++i) {
+                if (static_cast<int32_t>(i) < tvsz) {
+                    vocab_pieces_cache[i] = engine.tokenizer().token_bytes(static_cast<int32_t>(i));
+                }
+            }
+        });
+        return vocab_pieces_cache;
+    }
+
     void worker_loop() {
         while (!stop_worker.load(std::memory_order_acquire)) {
             if (!scheduler->has_work()) {
@@ -2254,12 +2795,16 @@ struct HeavyMetalHttpBackend::Impl {
             try {
                 s = scheduler->step();
             } catch (const std::exception& e) {
-                std::fprintf(stderr, "[HeavyMetal] ERROR in scheduler step: %s\n", e.what());
+                char ts[16];
+                std::fprintf(stderr, "%s [HeavyMetal] ERROR in scheduler step: %s\n",
+                             format_log_timestamp(ts), e.what());
                 std::fflush(stderr);
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
             } catch (...) {
-                std::fprintf(stderr, "[HeavyMetal] ERROR: unknown exception in scheduler step\n");
+                char ts[16];
+                std::fprintf(stderr, "%s [HeavyMetal] ERROR: unknown exception in scheduler step\n",
+                             format_log_timestamp(ts));
                 std::fflush(stderr);
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
@@ -2319,6 +2864,36 @@ std::string HeavyMetalHttpBackend::model_id() {
     return impl_->cfg.model_id;
 }
 
+std::vector<std::string> HeavyMetalHttpBackend::model_ids() {
+    std::vector<std::string> ids;
+    ids.push_back(impl_->cfg.model_id);
+    if (impl_->cfg.enable_lite_endpoint) {
+        const std::string lite_id = impl_->cfg.lite_model_id.empty()
+                                        ? (impl_->cfg.model_id + "-lite")
+                                        : impl_->cfg.lite_model_id;
+        if (lite_id != impl_->cfg.model_id) {
+            ids.push_back(lite_id);
+        }
+    }
+    return ids;
+}
+
+namespace {
+
+ModelProfile resolve_request_profile(const ServerEngineConfig& cfg, const std::string& req_model) {
+    if (!cfg.enable_lite_endpoint) return ModelProfile::Full;
+    const std::string lite_id = cfg.lite_model_id.empty()
+                                    ? (cfg.model_id + "-lite")
+                                    : cfg.lite_model_id;
+    if (req_model == lite_id || req_model == "lite" ||
+        (req_model.size() >= 5 && req_model.compare(req_model.size() - 5, 5, "-lite") == 0)) {
+        return ModelProfile::Lite;
+    }
+    return ModelProfile::Full;
+}
+
+} // namespace
+
 MetricsSnapshot HeavyMetalHttpBackend::get_metrics() {
     MetricsSnapshot ms;
     const auto sm = impl_->scheduler->metrics();
@@ -2377,6 +2952,11 @@ void HeavyMetalHttpBackend::run_chat_completion(
         std::condition_variable cv;
         std::vector<std::pair<int32_t, bool>> queue;
         std::atomic<uint32_t> cached_tokens{0};
+        std::atomic<uint64_t> mtp_accepted{0};
+        std::atomic<uint64_t> mtp_drafted{0};
+        std::atomic<uint32_t> thinking_tokens_used{0};
+        std::atomic<bool> thinking_capped{false};
+        std::atomic<bool> stats_ready{false};
         bool done = false;
         FinishReason finish_reason = FinishReason::None;
     };
@@ -2386,6 +2966,8 @@ void HeavyMetalHttpBackend::run_chat_completion(
     static std::atomic<uint64_t> s_req_id_gen{1};
     ireq.request_id = s_req_id_gen.fetch_add(1, std::memory_order_relaxed);
     ireq.priority = req.stream ? RequestPriority::Interactive : RequestPriority::Normal;
+    const ModelProfile req_profile = resolve_request_profile(impl_->cfg, req.model);
+    ireq.profile = req_profile;
     ireq.prompt_ids = std::move(prompt_ids);
     ireq.vision_spans = std::move(vision_spans);
     ireq.sampling_params = req.sampling;
@@ -2397,11 +2979,81 @@ void HeavyMetalHttpBackend::run_chat_completion(
     if (ireq.sampling_params.stop_token_ids.empty()) {
         ireq.sampling_params.stop_token_ids = {kImEndTokenId, kEosTokenId};
     }
-    ireq.mtp_enabled = impl_->cfg.mtp3_enabled && (impl_->engine.mtp_drafter() != nullptr);
+    const bool starts_in_thinking =
+        (rendered.effective_reasoning_effort != "off") && !req.effective_force_empty_think();
+
+    // Optional Structured Outputs (response_format: json_object / json_schema) & tool_choice constraints
+    auto constraint = std::make_shared<StructuredConstraint>(
+        StructuredConstraint::create(
+            parse_response_format(req.response_format),
+            parse_tool_choice(req.tool_choice, req.tools.empty() ? nullptr : &req.tools),
+            ToolCallFormat::Qwen4, starts_in_thinking));
+    std::string injected_prefix;
+    if (constraint->is_active() && !starts_in_thinking) {
+        const std::string fp = constraint->forced_prefix();
+        if (!fp.empty()) {
+            auto pfx_ids = impl_->engine.tokenizer().encode(fp, /*allow_special=*/true);
+            ireq.prompt_ids.insert(ireq.prompt_ids.end(), pfx_ids.begin(), pfx_ids.end());
+            constraint->mark_prefix_injected();
+            injected_prefix = fp;
+        }
+    }
+    if (constraint->is_active()) {
+        const auto* vp = &impl_->vocab_pieces();
+        const auto stop_ids = ireq.sampling_params.stop_token_ids;
+        ireq.apply_logit_mask = [constraint, vp, stop_ids](float* logits, size_t row_vocab, const int32_t* id_map) {
+            if (!id_map) {
+                constraint->mask_logits(logits, row_vocab, *vp, stop_ids);
+            } else {
+                const bool allow_eos = constraint->is_complete();
+                std::vector<uint8_t> keep(row_vocab, 0);
+                size_t allowed = 0;
+                for (size_t j = 0; j < row_vocab; ++j) {
+                    const int32_t tid = id_map[j];
+                    bool ok = false;
+                    if (tid >= 0 && static_cast<size_t>(tid) < vp->size()) {
+                        const bool is_stop =
+                            std::find(stop_ids.begin(), stop_ids.end(), tid) != stop_ids.end();
+                        ok = is_stop ? allow_eos : constraint->can_accept_bytes((*vp)[static_cast<size_t>(tid)]);
+                    }
+                    if (ok) {
+                        keep[j] = 1;
+                        ++allowed;
+                    }
+                }
+                if (allowed > 0) {
+                    for (size_t j = 0; j < row_vocab; ++j) {
+                        if (!keep[j]) logits[j] = -std::numeric_limits<float>::infinity();
+                    }
+                }
+            }
+        };
+        const Qwen4Tokenizer* tok_ptr = &impl_->engine.tokenizer();
+        ireq.on_token_accepted = [constraint, tok_ptr](int32_t tok) {
+            constraint->accept_bytes(tok_ptr->token_bytes(tok));
+        };
+    }
+
+    if (starts_in_thinking && req.max_thinking_tokens.has_value() && *req.max_thinking_tokens > 0u) {
+        const int32_t close_id = impl_->engine.tokenizer().find_special(kThinkClose);
+        if (close_id >= 0) {
+            ireq.max_thinking_tokens = *req.max_thinking_tokens;
+            ireq.think_close_token_id = close_id;
+        }
+    }
+    ireq.mtp_enabled = impl_->cfg.mtp3_enabled && (impl_->engine.mtp_drafter() != nullptr) && !constraint->is_active();
     ireq.mtp_draft_k = ireq.mtp_enabled ? 3u : 0u;
     ireq.is_turn_boundary = true;
+    ireq.pin_prefix_on_commit = req.pin_prefix;
     ireq.on_admitted = [sync](uint32_t matched_tokens, bool, bool) {
         sync->cached_tokens.store(matched_tokens, std::memory_order_release);
+    };
+    ireq.on_complete = [sync](const RequestCompletionStats& stats) {
+        sync->mtp_accepted.store(stats.mtp_accepted, std::memory_order_release);
+        sync->mtp_drafted.store(stats.mtp_drafted, std::memory_order_release);
+        sync->thinking_tokens_used.store(stats.thinking_tokens_used, std::memory_order_release);
+        sync->thinking_capped.store(stats.thinking_capped, std::memory_order_release);
+        sync->stats_ready.store(true, std::memory_order_release);
     };
     ireq.on_delta = [sync](int32_t tok_id, bool finished, FinishReason reason) {
         {
@@ -2441,6 +3093,12 @@ void HeavyMetalHttpBackend::run_chat_completion(
     const uint64_t req_id = impl_->scheduler->submit(std::move(ireq));
     impl_->wake_cv.notify_one();
 
+    if (!injected_prefix.empty()) {
+        StreamChunk pfx_ch;
+        pfx_ch.raw_text = injected_prefix;
+        on_chunk(pfx_ch);
+    }
+
     // 3. Stream token deltas to HTTP thread, honouring user `stop` strings & client disconnect
     uint32_t completion_tokens = 0;
     std::string stop_acc;
@@ -2460,16 +3118,292 @@ void HeavyMetalHttpBackend::run_chat_completion(
         const double tok_s = (completion_tokens > 1 && gen_s > 0.0)
             ? (static_cast<double>(completion_tokens - 1u) / gen_s)
             : 0.0;
+        uint64_t accepted = 0;
+        uint64_t drafted = 0;
+        if (sync->stats_ready.load(std::memory_order_acquire)) {
+            accepted = sync->mtp_accepted.load(std::memory_order_acquire);
+            drafted = sync->mtp_drafted.load(std::memory_order_acquire);
+        } else if (auto snap = impl_->scheduler->get_slot_snapshot(req_id)) {
+            accepted = snap->mtp_accepted;
+            drafted = snap->mtp_drafted;
+        } else if (sync->stats_ready.load(std::memory_order_acquire)) {
+            accepted = sync->mtp_accepted.load(std::memory_order_acquire);
+            drafted = sync->mtp_drafted.load(std::memory_order_acquire);
+        }
+        char mtp_buf[64];
+        if (drafted > 0) {
+            const double pct = 100.0 * static_cast<double>(accepted) / static_cast<double>(drafted);
+            std::snprintf(mtp_buf, sizeof(mtp_buf), "%llu/%llu(%.0f%%)",
+                          static_cast<unsigned long long>(accepted),
+                          static_cast<unsigned long long>(drafted),
+                          pct);
+        } else {
+            std::snprintf(mtp_buf, sizeof(mtp_buf), "0/0");
+        }
+        const std::string profile_str(model_profile_name(req_profile));
+        char extra_buf[64] = "";
+        if (req.effective_force_empty_think()) {
+            std::snprintf(extra_buf, sizeof(extra_buf), " skip_think=1");
+        } else if (sync->thinking_capped.load(std::memory_order_acquire)) {
+            std::snprintf(extra_buf, sizeof(extra_buf), " think_cap=%u",
+                          sync->thinking_tokens_used.load(std::memory_order_acquire));
+        }
+        char ts[16];
         std::fprintf(
             stderr,
-            "[HeavyMetal] req=%s prompt=%u cached=%u gen=%u ttft=%.0fms total=%.2fs tok_s=%.1f finish=%s\n",
+            "%s [HeavyMetal] req=%s profile=%s prompt=%u cached=%u gen=%u ttft=%.0fms total=%.2fs tok_s=%.1f mtp_accept=%s finish=%s%s\n",
+            format_log_timestamp(ts),
             req.request_id.c_str(),
+            profile_str.c_str(),
             prompt_token_count,
             sync->cached_tokens.load(std::memory_order_acquire),
             completion_tokens,
             ttft_ms,
             total_s,
             tok_s,
+            mtp_buf,
+            finish_label,
+            extra_buf);
+        std::fflush(stderr);
+    };
+
+    auto check_disconnected = [&]() -> bool {
+        if (client_disconnected.load(std::memory_order_acquire)) return true;
+        if (req.poll_disconnected && req.poll_disconnected()) {
+            client_disconnected.store(true, std::memory_order_release);
+            return true;
+        }
+        return false;
+    };
+
+    while (true) {
+        if (check_disconnected()) {
+            impl_->scheduler->cancel_request(req_id);
+            impl_->wake_cv.notify_one();
+            log_request_summary("cancelled");
+            return;
+        }
+
+        std::vector<std::pair<int32_t, bool>> batch;
+        bool is_done = false;
+        FinishReason reason = FinishReason::None;
+        {
+            std::unique_lock<std::mutex> lk(sync->mu);
+            sync->cv.wait_for(lk, std::chrono::milliseconds(15), [&] {
+                return !sync->queue.empty() || sync->done ||
+                       client_disconnected.load(std::memory_order_acquire);
+            });
+            batch.swap(sync->queue);
+            is_done = sync->done;
+            reason = sync->finish_reason;
+        }
+
+        for (const auto& [tid, _] : batch) {
+            if (check_disconnected()) {
+                impl_->scheduler->cancel_request(req_id);
+                impl_->wake_cv.notify_one();
+                log_request_summary("cancelled");
+                return;
+            }
+            if (!has_first_tok) {
+                first_tok_at = std::chrono::steady_clock::now();
+                has_first_tok = true;
+            }
+            std::string_view piece = impl_->engine.tokenizer().token_bytes(tid);
+            ++completion_tokens;
+
+            if (!req.stop.empty()) {
+                stop_acc.append(piece.data(), piece.size());
+                size_t earliest = std::string::npos;
+                for (const auto& st : req.stop) {
+                    if (st.empty()) continue;
+                    size_t p = stop_acc.find(st);
+                    if (p != std::string::npos && (earliest == std::string::npos || p < earliest)) {
+                        earliest = p;
+                    }
+                }
+                if (earliest != std::string::npos) {
+                    if (earliest > 0) {
+                        StreamChunk ch;
+                        ch.raw_text = stop_acc.substr(0, earliest);
+                        on_chunk(ch);
+                    }
+                    stop_acc.clear();
+                    hit_user_stop = true;
+                    impl_->scheduler->cancel_request(req_id);
+                    break;
+                }
+                if (stop_acc.size() > max_stop_len) {
+                    const size_t safe = stop_acc.size() - max_stop_len;
+                    StreamChunk ch;
+                    ch.raw_text = stop_acc.substr(0, safe);
+                    stop_acc.erase(0, safe);
+                    on_chunk(ch);
+                }
+            } else {
+                StreamChunk ch;
+                ch.raw_text.assign(piece.data(), piece.size());
+                on_chunk(ch);
+            }
+        }
+
+        if (hit_user_stop || is_done) {
+            if (!stop_acc.empty() && !hit_user_stop) {
+                StreamChunk ch;
+                ch.raw_text = std::move(stop_acc);
+                on_chunk(ch);
+            }
+            StreamChunk fin;
+            fin.is_final = true;
+            fin.usage.prompt_tokens = prompt_token_count;
+            fin.usage.completion_tokens = completion_tokens;
+            fin.usage.cached_tokens = sync->cached_tokens.load(std::memory_order_acquire);
+            if (hit_user_stop || reason == FinishReason::Stop) {
+                fin.finish_reason = "stop";
+            } else if (reason == FinishReason::Length) {
+                fin.finish_reason = "length";
+            } else if (reason == FinishReason::Error) {
+                fin.error_message = "Inference error in scheduler backend";
+            } else {
+                fin.finish_reason = "stop";
+            }
+            log_request_summary(fin.error_message.empty() ? fin.finish_reason.c_str() : "error");
+            on_chunk(fin);
+            return;
+        }
+    }
+}
+
+void HeavyMetalHttpBackend::run_completion(
+    const CompletionRequest& req,
+    const StreamCallback& on_chunk,
+    std::atomic<bool>& client_disconnected
+) {
+    // Raw prompt tokenization (ZERO chat-template overhead for fast agentic / text-cleaning tasks!)
+    std::vector<int32_t> prompt_ids = impl_->engine.tokenizer().encode(req.prompt, /*allow_special=*/true);
+    if (prompt_ids.empty()) {
+        prompt_ids.push_back(kEosTokenId);
+    }
+    const uint32_t prompt_token_count = static_cast<uint32_t>(prompt_ids.size());
+
+    const auto req_t0 = std::chrono::steady_clock::now();
+    auto first_tok_at = req_t0;
+    bool has_first_tok = false;
+
+    struct ReqSync {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<std::pair<int32_t, bool>> queue;
+        std::atomic<uint32_t> cached_tokens{0};
+        std::atomic<uint64_t> mtp_accepted{0};
+        std::atomic<uint64_t> mtp_drafted{0};
+        std::atomic<bool> stats_ready{false};
+        bool done = false;
+        FinishReason finish_reason = FinishReason::None;
+    };
+    auto sync = std::make_shared<ReqSync>();
+
+    InferenceRequest ireq;
+    static std::atomic<uint64_t> s_cmpl_req_id_gen{100000000ULL};
+    ireq.request_id = s_cmpl_req_id_gen.fetch_add(1, std::memory_order_relaxed);
+    ireq.priority = req.stream ? RequestPriority::Interactive : RequestPriority::Normal;
+    const ModelProfile req_profile = resolve_request_profile(impl_->cfg, req.model);
+    ireq.profile = req_profile;
+    ireq.prompt_ids = std::move(prompt_ids);
+    ireq.sampling_params = req.sampling;
+    if (req.max_tokens.has_value()) {
+        ireq.sampling_params.max_tokens = *req.max_tokens;
+    } else if (ireq.sampling_params.max_tokens == 0) {
+        ireq.sampling_params.max_tokens = 512;
+    }
+    if (ireq.sampling_params.stop_token_ids.empty()) {
+        ireq.sampling_params.stop_token_ids = {kImEndTokenId, kEosTokenId};
+    }
+    ireq.mtp_enabled = impl_->cfg.mtp3_enabled && (impl_->engine.mtp_drafter() != nullptr);
+    ireq.mtp_draft_k = ireq.mtp_enabled ? 3u : 0u;
+    ireq.is_turn_boundary = true;
+    ireq.on_admitted = [sync](uint32_t matched_tokens, bool, bool) {
+        sync->cached_tokens.store(matched_tokens, std::memory_order_release);
+    };
+    ireq.on_complete = [sync](const RequestCompletionStats& stats) {
+        sync->mtp_accepted.store(stats.mtp_accepted, std::memory_order_release);
+        sync->mtp_drafted.store(stats.mtp_drafted, std::memory_order_release);
+        sync->stats_ready.store(true, std::memory_order_release);
+    };
+    ireq.on_delta = [sync](int32_t tok_id, bool finished, FinishReason reason) {
+        {
+            std::lock_guard<std::mutex> lk(sync->mu);
+            if (tok_id >= 0 && !finished) {
+                sync->queue.emplace_back(tok_id, false);
+            } else if (tok_id >= 0 && finished && reason == FinishReason::Length) {
+                sync->queue.emplace_back(tok_id, false);
+            }
+            if (finished) {
+                sync->done = true;
+                sync->finish_reason = reason;
+            }
+        }
+        sync->cv.notify_one();
+    };
+
+    const uint64_t req_id = impl_->scheduler->submit(std::move(ireq));
+    impl_->wake_cv.notify_one();
+
+    uint32_t completion_tokens = 0;
+    std::string stop_acc;
+    size_t max_stop_len = 0;
+    for (const auto& s : req.stop) max_stop_len = std::max(max_stop_len, s.size());
+    bool hit_user_stop = false;
+
+    auto log_request_summary = [&](const char* finish_label) {
+        const auto now = std::chrono::steady_clock::now();
+        const double total_s = std::chrono::duration<double>(now - req_t0).count();
+        const double ttft_ms = has_first_tok
+            ? std::chrono::duration<double, std::milli>(first_tok_at - req_t0).count()
+            : total_s * 1000.0;
+        const double gen_s = has_first_tok
+            ? std::chrono::duration<double>(now - first_tok_at).count()
+            : 0.0;
+        const double tok_s = (completion_tokens > 1 && gen_s > 0.0)
+            ? (static_cast<double>(completion_tokens - 1u) / gen_s)
+            : 0.0;
+        uint64_t accepted = 0;
+        uint64_t drafted = 0;
+        if (sync->stats_ready.load(std::memory_order_acquire)) {
+            accepted = sync->mtp_accepted.load(std::memory_order_acquire);
+            drafted = sync->mtp_drafted.load(std::memory_order_acquire);
+        } else if (auto snap = impl_->scheduler->get_slot_snapshot(req_id)) {
+            accepted = snap->mtp_accepted;
+            drafted = snap->mtp_drafted;
+        } else if (sync->stats_ready.load(std::memory_order_acquire)) {
+            accepted = sync->mtp_accepted.load(std::memory_order_acquire);
+            drafted = sync->mtp_drafted.load(std::memory_order_acquire);
+        }
+        char mtp_buf[64];
+        if (drafted > 0) {
+            const double pct = 100.0 * static_cast<double>(accepted) / static_cast<double>(drafted);
+            std::snprintf(mtp_buf, sizeof(mtp_buf), "%llu/%llu(%.0f%%)",
+                          static_cast<unsigned long long>(accepted),
+                          static_cast<unsigned long long>(drafted),
+                          pct);
+        } else {
+            std::snprintf(mtp_buf, sizeof(mtp_buf), "0/0");
+        }
+        const std::string profile_str(model_profile_name(req_profile));
+        char ts[16];
+        std::fprintf(
+            stderr,
+            "%s [HeavyMetal] req=%s profile=%s prompt=%u cached=%u gen=%u ttft=%.0fms total=%.2fs tok_s=%.1f mtp_accept=%s finish=%s\n",
+            format_log_timestamp(ts),
+            req.request_id.c_str(),
+            profile_str.c_str(),
+            prompt_token_count,
+            sync->cached_tokens.load(std::memory_order_acquire),
+            completion_tokens,
+            ttft_ms,
+            total_s,
+            tok_s,
+            mtp_buf,
             finish_label);
         std::fflush(stderr);
     };
@@ -2584,6 +3518,150 @@ void HeavyMetalHttpBackend::run_chat_completion(
 HeavyMetalBatchEngine& HeavyMetalHttpBackend::engine() noexcept { return impl_->engine; }
 ContinuousBatchScheduler& HeavyMetalHttpBackend::scheduler() noexcept { return *impl_->scheduler; }
 
+JevScoreOutput HeavyMetalHttpBackend::score_decision_candidates(
+    const std::string& model,
+    const std::string& prefix,
+    const std::string& suffix,
+    const std::vector<std::string>& images,
+    const std::vector<std::string>& candidate_labels,
+    bool allow_local_file_images,
+    std::atomic<bool>& client_disconnected
+) {
+    if (candidate_labels.empty()) {
+        throw std::invalid_argument("score_decision_candidates: candidate_labels must not be empty");
+    }
+
+    // Build single-turn non-thinking chat template with images + prefix BEFORE suffix so L1/L2
+    // PrefixCache + Vision SHA-256 ImageCache + GDN anchors hit 100% across all decisions in a batch.
+    JsonValue user_msg = JsonValue::object();
+    user_msg.set("role", JsonValue("user"));
+    if (images.empty()) {
+        user_msg.set("content", JsonValue(prefix + suffix));
+    } else {
+        JsonValue parts = JsonValue::array();
+        for (const auto& img_uri : images) {
+            JsonValue iu = JsonValue::object();
+            iu.set("url", JsonValue(img_uri));
+            JsonValue p = JsonValue::object();
+            p.set("type", JsonValue("image_url"));
+            p.set("image_url", std::move(iu));
+            parts.push_back(std::move(p));
+        }
+        JsonValue tp = JsonValue::object();
+        tp.set("type", JsonValue("text"));
+        tp.set("text", JsonValue(prefix + suffix));
+        parts.push_back(std::move(tp));
+        user_msg.set("content", std::move(parts));
+    }
+
+    ChatTemplateRequest ctr;
+    ctr.messages.push_back(std::move(user_msg));
+    ctr.add_generation_prompt = true;
+    ctr.enable_thinking = false;
+    ctr.force_empty_think = true;
+    ctr.allow_local_file_images = allow_local_file_images;
+
+    RenderedTokens rendered = Qwen4ChatRenderer::render_tokens(impl_->engine.tokenizer(), ctr);
+    std::vector<int32_t> prompt_ids = std::move(rendered.token_ids);
+    std::vector<VisionSpan> vision_spans;
+    std::optional<HeavyMetalBatchEngine::SlotMultimodalInput> mm_opt;
+    if (!rendered.extracted_images.empty()) {
+        auto mm = impl_->engine.prepare_multimodal(prompt_ids, rendered.extracted_images);
+        prompt_ids = mm.expanded_token_ids;
+        vision_spans = mm.vision_spans;
+        mm_opt = std::move(mm);
+    }
+
+    std::vector<int32_t> cand_ids;
+    cand_ids.reserve(candidate_labels.size());
+    for (const auto& lbl : candidate_labels) {
+        auto toks = impl_->engine.tokenizer().encode(lbl, /*allow_special=*/false);
+        if (toks.empty()) {
+            throw std::invalid_argument("Invalid decision candidate label: '" + lbl + "'");
+        }
+        cand_ids.push_back(toks[0]);
+    }
+
+    struct DecSync {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        bool has_logits = false;
+        FinishReason reason = FinishReason::None;
+        std::vector<float> logits;
+        uint32_t cached_tokens = 0;
+    };
+    auto sync = std::make_shared<DecSync>();
+
+    InferenceRequest ireq;
+    static std::atomic<uint64_t> s_jev_req_id{0x10000000ULL};
+    ireq.request_id = s_jev_req_id.fetch_add(1, std::memory_order_relaxed);
+    ireq.priority = RequestPriority::Interactive;
+    ireq.profile = resolve_request_profile(impl_->cfg, model);
+    ireq.prompt_ids = std::move(prompt_ids);
+    ireq.vision_spans = std::move(vision_spans);
+    ireq.sampling_params.max_tokens = 1;
+    ireq.mtp_enabled = false;
+    ireq.mtp_draft_k = 0;
+    ireq.is_turn_boundary = true;
+    ireq.decision_candidate_tokens = std::move(cand_ids);
+    ireq.on_decision_logits = [sync](std::vector<float> logits, uint32_t cached) {
+        {
+            std::lock_guard<std::mutex> lk(sync->mu);
+            sync->logits = std::move(logits);
+            sync->cached_tokens = cached;
+            sync->has_logits = true;
+        }
+        sync->cv.notify_one();
+    };
+    ireq.on_delta = [sync](int32_t, bool finished, FinishReason reason) {
+        if (finished) {
+            {
+                std::lock_guard<std::mutex> lk(sync->mu);
+                sync->done = true;
+                sync->reason = reason;
+            }
+            sync->cv.notify_one();
+        }
+    };
+
+    struct PendingMmGuard {
+        HeavyMetalBatchEngine* engine = nullptr;
+        uint64_t request_id = 0;
+        ~PendingMmGuard() {
+            if (engine && request_id != 0) engine->erase_pending_multimodal(request_id);
+        }
+    } mm_guard;
+    if (mm_opt.has_value()) {
+        impl_->engine.attach_slot_multimodal(ireq.request_id, std::move(*mm_opt));
+        mm_guard.engine = &impl_->engine;
+        mm_guard.request_id = ireq.request_id;
+    }
+
+    const uint64_t rid = impl_->scheduler->submit(std::move(ireq));
+    impl_->wake_cv.notify_one();
+
+    {
+        std::unique_lock<std::mutex> lk(sync->mu);
+        while (!sync->done) {
+            if (client_disconnected.load(std::memory_order_acquire)) {
+                lk.unlock();
+                impl_->scheduler->cancel_request(rid);
+                impl_->wake_cv.notify_one();
+                throw std::runtime_error("Client disconnected during /v1/decide");
+            }
+            sync->cv.wait_for(lk, std::chrono::milliseconds(10), [&] {
+                return sync->done || client_disconnected.load(std::memory_order_acquire);
+            });
+        }
+    }
+
+    if (!sync->has_logits || sync->logits.size() != candidate_labels.size()) {
+        throw std::runtime_error("Failed to extract single-pass decision logits on Qwen4 backend");
+    }
+    return JevScoreOutput{std::move(sync->logits), sync->cached_tokens};
+}
+
 // ============================================================================
 // LazyHeavyMetalHttpBackend (Idle Auto-Unload to ~0 GPU RAM + Transparent Wake)
 // ============================================================================
@@ -2598,6 +3676,7 @@ struct LazyHeavyMetalHttpBackend::Impl {
     std::atomic<bool> shutting_down{false};
     std::atomic<uint32_t> inflight{0};
     std::atomic<int64_t> last_activity_ms{0};
+    std::atomic<uint32_t> idle_timeout_sec{0};
 
     // Preserved cumulative counters & non-blocking metrics cache across sleep/wake cycles
     mutable std::mutex metrics_mu;
@@ -2621,14 +3700,16 @@ struct LazyHeavyMetalHttpBackend::Impl {
         last_activity_ms.store(now_ms(), std::memory_order_release);
     }
 
-    std::shared_ptr<HeavyMetalHttpBackend> acquire_or_wake() {
-        std::lock_guard<std::mutex> lk(lifecycle_mu);
+    void ensure_awake_locked(const char* trigger, bool& out_was_loaded, double& out_wake_ms) {
         if (shutting_down.load(std::memory_order_acquire)) {
             throw std::runtime_error("HeavyMetal backend is shutting down");
         }
         if (!active) {
+            out_was_loaded = false;
             const auto t0 = std::chrono::steady_clock::now();
-            std::fprintf(stderr, "[HeavyMetal] Waking engine on incoming request...\n");
+            char ts[16];
+            std::fprintf(stderr, "%s [HeavyMetal] Waking engine on %s...\n",
+                         format_log_timestamp(ts), trigger);
             std::fflush(stderr);
             @autoreleasepool {
                 ServerEngineConfig wake_cfg = cfg;
@@ -2638,10 +3719,12 @@ struct LazyHeavyMetalHttpBackend::Impl {
             loaded_flag.store(true, std::memory_order_release);
             const double wake_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count();
+            out_wake_ms = wake_ms;
             auto& eng = active->engine();
             std::fprintf(
                 stderr,
-                "[HeavyMetal] Awake in %.0f ms! Slots=%u | MaxSeq=%u | TrellisKV=%u pages (%.2f GiB) | MTP3=%s | PrefixCache=%s\n",
+                "%s [HeavyMetal] Awake in %.0f ms! Slots=%u | MaxSeq=%u | TrellisKV=%u pages (%.2f GiB) | MTP3=%s | PrefixCache=%s\n",
+                format_log_timestamp(ts),
                 wake_ms,
                 eng.config().max_slots,
                 eng.config().max_seq_len,
@@ -2653,19 +3736,43 @@ struct LazyHeavyMetalHttpBackend::Impl {
                 eng.config().mtp3_enabled ? "ON (K=3)" : "OFF",
                 eng.config().enable_prefix_cache ? "L1+L2 NVMe" : "OFF");
             std::fflush(stderr);
+        } else {
+            out_was_loaded = true;
+            out_wake_ms = 0.0;
         }
-        inflight.fetch_add(1, std::memory_order_acq_rel);
         touch_activity();
+    }
+
+    std::shared_ptr<HeavyMetalHttpBackend> acquire_or_wake() {
+        std::lock_guard<std::mutex> lk(lifecycle_mu);
+        bool was_loaded = false;
+        double wake_ms = 0.0;
+        ensure_awake_locked("incoming request", was_loaded, wake_ms);
+        inflight.fetch_add(1, std::memory_order_acq_rel);
         return active;
     }
 
-    bool unload_if_idle_impl(const char* reason) {
+    WakeResult wake_only() {
+        std::lock_guard<std::mutex> lk(lifecycle_mu);
+        bool was_loaded = false;
+        double wake_ms = 0.0;
+        ensure_awake_locked("/v1/wake", was_loaded, wake_ms);
+        return WakeResult{true, was_loaded, wake_ms};
+    }
+
+    bool unload_if_idle_impl(const char* reason, int64_t required_idle_ms = 0) {
         std::lock_guard<std::mutex> lk(lifecycle_mu);
         if (!active) {
             return true; // already idle
         }
         if (inflight.load(std::memory_order_acquire) > 0) {
             return false;
+        }
+        if (required_idle_ms > 0) {
+            const int64_t cur_idle_ms = now_ms() - last_activity_ms.load(std::memory_order_acquire);
+            if (cur_idle_ms < required_idle_ms) {
+                return false; // /v1/wake or a request reset the idle timer before we acquired lifecycle_mu
+            }
         }
         const MetricsSnapshot snap = active->get_metrics();
         if (snap.active_slots > 0 || snap.queued > 0) {
@@ -2696,38 +3803,40 @@ struct LazyHeavyMetalHttpBackend::Impl {
         loaded_flag.store(false, std::memory_order_release);
         ::malloc_zone_pressure_relief(nullptr, 0);
 
+        char ts[16];
         std::fprintf(
             stderr,
-            "[HeavyMetal] Engine unloaded (%s) — GPU & model RAM released; L2 NVMe cache persisted (auto-wake active)\n",
+            "%s [HeavyMetal] Engine unloaded (%s) — GPU & model RAM released; L2 NVMe cache persisted (auto-wake active)\n",
+            format_log_timestamp(ts),
             reason);
         std::fflush(stderr);
         return true;
     }
 
     void watchdog_loop() {
-        const uint32_t timeout_s = cfg.idle_timeout_sec;
-        if (timeout_s == 0) return;
-        const int64_t timeout_ms = int64_t(timeout_s) * 1000LL;
-        const auto poll_interval = std::chrono::milliseconds(std::min<int64_t>(timeout_ms, 5000LL));
-
         std::unique_lock<std::mutex> lk(watchdog_mu);
         while (!stop_watchdog && !shutting_down.load(std::memory_order_acquire)) {
-            watchdog_cv.wait_for(lk, poll_interval, [&] {
-                return stop_watchdog || shutting_down.load(std::memory_order_acquire);
-            });
-            if (stop_watchdog || shutting_down.load(std::memory_order_acquire)) break;
-
-            if (loaded_flag.load(std::memory_order_acquire) &&
+            const uint32_t timeout_s = idle_timeout_sec.load(std::memory_order_acquire);
+            int64_t wait_ms = 5000LL;
+            if (timeout_s > 0 &&
+                loaded_flag.load(std::memory_order_acquire) &&
                 inflight.load(std::memory_order_acquire) == 0) {
+                const int64_t timeout_ms = int64_t(timeout_s) * 1000LL;
                 const int64_t idle_ms = now_ms() - last_activity_ms.load(std::memory_order_acquire);
                 if (idle_ms >= timeout_ms) {
                     lk.unlock();
                     char reason[64];
                     std::snprintf(reason, sizeof(reason), "idle %.0fs", double(idle_ms) / 1000.0);
-                    unload_if_idle_impl(reason);
+                    unload_if_idle_impl(reason, timeout_ms);
                     lk.lock();
+                    continue;
                 }
+                wait_ms = std::clamp<int64_t>(timeout_ms - idle_ms, 50LL, 5000LL);
             }
+            watchdog_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] {
+                return stop_watchdog || shutting_down.load(std::memory_order_acquire);
+            });
+            if (stop_watchdog || shutting_down.load(std::memory_order_acquire)) break;
         }
     }
 };
@@ -2735,11 +3844,14 @@ struct LazyHeavyMetalHttpBackend::Impl {
 LazyHeavyMetalHttpBackend::LazyHeavyMetalHttpBackend(const ServerEngineConfig& cfg)
     : impl_(std::make_unique<Impl>()) {
     impl_->cfg = cfg;
+    impl_->idle_timeout_sec.store(cfg.idle_timeout_sec, std::memory_order_release);
     impl_->server_start = std::chrono::steady_clock::now();
     impl_->touch_activity();
 
+    char ts[16];
     if (!cfg.start_idle) {
-        std::fprintf(stderr, "[HeavyMetal] Initializing engine from %s ...\n", cfg.model_dir.c_str());
+        std::fprintf(stderr, "%s [HeavyMetal] Initializing engine from %s ...\n",
+                     format_log_timestamp(ts), cfg.model_dir.c_str());
         std::fflush(stderr);
         @autoreleasepool {
             impl_->active = std::make_shared<HeavyMetalHttpBackend>(cfg);
@@ -2747,11 +3859,16 @@ LazyHeavyMetalHttpBackend::LazyHeavyMetalHttpBackend(const ServerEngineConfig& c
         impl_->loaded_flag.store(true, std::memory_order_release);
         impl_->touch_activity();
         auto& eng = impl_->active->engine();
+        const std::string lite_label = cfg.enable_lite_endpoint
+            ? (cfg.lite_model_id.empty() ? (cfg.model_id + "-lite") : cfg.lite_model_id)
+            : std::string("OFF");
         std::fprintf(
             stderr,
-            "[HeavyMetal] Ready! Model=%s (%s) | GPU=%s | Load=%.2f ms | Slots=%u | MaxSeq=%u | "
+            "%s [HeavyMetal] Ready! Model=%s (Lite=%s, %s) | GPU=%s | Load=%.2f ms | Slots=%u | MaxSeq=%u | "
             "TrellisKV=%u pages (%.2f GiB) | MTP3=%s | PrefixCache=%s | IdleUnload=%us\n",
+            format_log_timestamp(ts),
             cfg.model_id.c_str(),
+            lite_label.c_str(),
             quant_mode_name(eng.manifest().quant_mode).data(),
             eng.metal_context().device_info().name.c_str(),
             eng.loader().last_load_ms(),
@@ -2769,8 +3886,9 @@ LazyHeavyMetalHttpBackend::LazyHeavyMetalHttpBackend(const ServerEngineConfig& c
     } else {
         std::fprintf(
             stderr,
-            "[HeavyMetal] Started in idle mode (0 GB GPU RAM) | Model=%s | Slots=%u | MaxSeq=%u | "
+            "%s [HeavyMetal] Started in idle mode (0 GB GPU RAM) | Model=%s | Slots=%u | MaxSeq=%u | "
             "IdleUnload=%us (auto-wake on first request)\n",
+            format_log_timestamp(ts),
             cfg.model_id.c_str(),
             cfg.max_slots,
             cfg.max_seq_len,
@@ -2789,6 +3907,20 @@ LazyHeavyMetalHttpBackend::~LazyHeavyMetalHttpBackend() {
 
 std::string LazyHeavyMetalHttpBackend::model_id() {
     return impl_->cfg.model_id;
+}
+
+std::vector<std::string> LazyHeavyMetalHttpBackend::model_ids() {
+    std::vector<std::string> ids;
+    ids.push_back(impl_->cfg.model_id);
+    if (impl_->cfg.enable_lite_endpoint) {
+        const std::string lite_id = impl_->cfg.lite_model_id.empty()
+                                        ? (impl_->cfg.model_id + "-lite")
+                                        : impl_->cfg.lite_model_id;
+        if (lite_id != impl_->cfg.model_id) {
+            ids.push_back(lite_id);
+        }
+    }
+    return ids;
 }
 
 MetricsSnapshot LazyHeavyMetalHttpBackend::get_metrics() {
@@ -2830,6 +3962,7 @@ MetricsSnapshot LazyHeavyMetalHttpBackend::get_metrics() {
         ms.total_completion_tokens = impl_->cum_completion_tokens;
         ms.uptime_sec = uptime;
     }
+    ms.gpu_allocated_bytes = query_gpu_allocated_bytes();
     return ms;
 }
 
@@ -2848,6 +3981,75 @@ void LazyHeavyMetalHttpBackend::run_chat_completion(
     } guard{impl_.get()};
 
     backend->run_chat_completion(req, on_chunk, client_disconnected);
+}
+
+void LazyHeavyMetalHttpBackend::run_completion(
+    const CompletionRequest& req,
+    const StreamCallback& on_chunk,
+    std::atomic<bool>& client_disconnected
+) {
+    auto backend = impl_->acquire_or_wake();
+    struct InflightGuard {
+        Impl* impl;
+        ~InflightGuard() {
+            impl->touch_activity();
+            impl->inflight.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    } guard{impl_.get()};
+
+    backend->run_completion(req, on_chunk, client_disconnected);
+}
+
+JevScoreOutput LazyHeavyMetalHttpBackend::score_decision_candidates(
+    const std::string& model,
+    const std::string& prefix,
+    const std::string& suffix,
+    const std::vector<std::string>& images,
+    const std::vector<std::string>& candidate_labels,
+    bool allow_local_file_images,
+    std::atomic<bool>& client_disconnected
+) {
+    auto backend = impl_->acquire_or_wake();
+    struct InflightGuard {
+        Impl* impl;
+        ~InflightGuard() {
+            impl->touch_activity();
+            impl->inflight.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    } guard{impl_.get()};
+
+    return backend->score_decision_candidates(
+        model, prefix, suffix, images, candidate_labels, allow_local_file_images, client_disconnected);
+}
+
+WakeResult LazyHeavyMetalHttpBackend::wake() {
+    return impl_->wake_only();
+}
+
+IdleStatus LazyHeavyMetalHttpBackend::idle_status() const noexcept {
+    IdleStatus st{};
+    st.idle_timeout_sec = impl_->idle_timeout_sec.load(std::memory_order_acquire);
+    if (!impl_->loaded_flag.load(std::memory_order_acquire) ||
+        impl_->inflight.load(std::memory_order_acquire) > 0) {
+        st.idle_seconds = 0.0;
+        return st;
+    }
+    const int64_t last_ms = impl_->last_activity_ms.load(std::memory_order_acquire);
+    const int64_t cur_ms = impl_->now_ms();
+    const int64_t delta_ms = (cur_ms > last_ms) ? (cur_ms - last_ms) : 0;
+    st.idle_seconds = static_cast<double>(delta_ms) / 1000.0;
+    return st;
+}
+
+void LazyHeavyMetalHttpBackend::set_idle_timeout_sec(uint32_t timeout_sec) {
+    impl_->idle_timeout_sec.store(timeout_sec, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(impl_->watchdog_mu);
+    if (timeout_sec > 0 && !impl_->stop_watchdog &&
+        !impl_->shutting_down.load(std::memory_order_acquire) &&
+        !impl_->watchdog_thread.joinable()) {
+        impl_->watchdog_thread = std::thread([this] { impl_->watchdog_loop(); });
+    }
+    impl_->watchdog_cv.notify_all();
 }
 
 bool LazyHeavyMetalHttpBackend::unload_if_idle() {

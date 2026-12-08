@@ -196,6 +196,59 @@ public:
         uint32_t vocab_size = 248320
     ) const;
 
+    // 7b. Mapped GPU argmax over [M, active_vocab] FP32 logits -> original vocab IDs via vocab_map[best_i].
+    void encode_argmax_mapped_f32(
+        void* mtl_encoder_raw,
+        void* logits_f32_buf, uint64_t logits_f32_off,
+        void* vocab_map_buf, uint64_t vocab_map_off,
+        void* out_ids_buf, uint64_t out_ids_off,
+        void* out_vals_buf, uint64_t out_vals_off, // nullable
+        uint32_t M,
+        uint32_t active_vocab_size
+    ) const;
+
+    // 7c. Fill [M, full_vocab] with -INFINITY and scatter [M, active_vocab] via vocab_map (for Lite stochastic/penalized sampling).
+    void encode_scatter_shortlist_logits_f32(
+        void* mtl_encoder_raw,
+        void* src_shortlist_buf, uint64_t src_shortlist_off,
+        void* vocab_map_buf, uint64_t vocab_map_off,
+        void* dst_full_buf, uint64_t dst_full_off,
+        uint32_t M,
+        uint32_t active_vocab_size,
+        uint32_t full_vocab_size
+    ) const;
+
+    // 7d. Exact GPU Top-K extraction + optional fused softmax/top-p/categorical sampling (K <= 64).
+    //     - do_sample == false: writes sorted raw top-K (out_ids, out_vals), out_keep[m], out_sampled_ids[m]=argmax.
+    //     - do_sample == true : computes softmax(inv_temp) + top_p, samples via rand_u[m] -> out_sampled_ids[m],
+    //                           and writes exact filtered probabilities into (out_ids, out_vals, out_keep[m]).
+    struct RowSamplingParams {
+        float inv_temp = 1.0f;
+        float top_p = 1.0f;
+        uint32_t top_k = 20;
+        uint32_t _pad = 0;
+    };
+
+    void encode_topk_sample_f32(
+        void* mtl_encoder_raw,
+        void* logits_f32_buf, uint64_t logits_f32_off,
+        void* vocab_map_buf, uint64_t vocab_map_off,       // nullable (direct vocab IDs when null)
+        void* rand_u_buf, uint64_t rand_u_off,             // nullable when do_sample == false
+        void* row_params_buf, uint64_t row_params_off,     // nullable (uniform params when null)
+        void* out_ids_buf, uint64_t out_ids_off,           // [M, out_stride] int32
+        void* out_vals_buf, uint64_t out_vals_off,         // [M, out_stride] float32
+        void* out_keep_buf, uint64_t out_keep_off,         // [M] uint32
+        void* out_sampled_ids_buf, uint64_t out_sampled_ids_off, // [M] int32
+        uint32_t M,
+        uint32_t vocab_size,
+        uint32_t row_stride,
+        uint32_t out_stride,
+        uint32_t top_k,
+        bool do_sample,
+        float temperature = 1.0f,
+        float top_p = 1.0f
+    ) const;
+
 private:
     const MetalContext& ctx_;
 
@@ -214,6 +267,10 @@ private:
     void* pso_qsa_attn_bf16_splitk_ = nullptr;
     void* pso_qsa_attn_splitk_reduce_gated_ = nullptr;
     void* pso_argmax_f32_ = nullptr;
+    void* pso_argmax_mapped_f32_ = nullptr;
+    void* pso_fill_neg_inf_f32_ = nullptr;
+    void* pso_scatter_shortlist_logits_f32_ = nullptr;
+    void* pso_topk_sample_f32_ = nullptr;
 };
 
 } // namespace hm

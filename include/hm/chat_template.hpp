@@ -1,5 +1,6 @@
 #pragma once
 
+#include "hm/bailing_tokenizer.hpp"
 #include "hm/json.hpp"
 #include "hm/tokenizer.hpp"
 
@@ -54,6 +55,7 @@ struct ChatTemplateRequest {
     bool add_generation_prompt = true;
     std::optional<bool> enable_thinking;          // unset -> default ("high") unless reasoning_effort set
     std::optional<std::string> reasoning_effort;  // "xhigh" | "high" | "low" | "off" | unset
+    bool force_empty_think = false;               // append </think> at generation prompt without altering msgs[0] effort
     bool preserve_thinking = true;
     bool strict_arguments = true;
     bool reorder_tool_results = true;
@@ -109,6 +111,11 @@ struct StreamParserConfig {
 
     // Prefix for generated tool call IDs (e.g. "call_" -> "call_0", "call_1", ...).
     std::string call_id_prefix = "call_";
+
+    // When true, parse Edge0 / BailingMoeV3 XML tool calls:
+    //   <tool_call>{fn}\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>\n</tool_call>
+    // instead of Qwen4's <tool_call>\n<function=...>...</function>\n</tool_call>.
+    bool bailing_tool_format = false;
 };
 
 // ============================================================================
@@ -151,6 +158,23 @@ public:
     // End-to-end render + per-segment anti-injection tokenization + multimodal image extraction.
     static RenderedTokens render_tokens(
         const Qwen4Tokenizer& tokenizer,
+        const ChatTemplateRequest& req
+    );
+};
+
+// ============================================================================
+// BailingChatRenderer: exact C++20 port of Edge0 / BailingMoeV3 chat_template.jinja
+// ============================================================================
+class BailingChatRenderer {
+public:
+    static std::vector<EncodeSegment> encode(const ChatTemplateRequest& req);
+    static std::string render_string(const ChatTemplateRequest& req);
+    static std::vector<int32_t> to_tokens(
+        const BailingTokenizer& tokenizer,
+        const std::vector<EncodeSegment>& segments
+    );
+    static RenderedTokens render_tokens(
+        const BailingTokenizer& tokenizer,
         const ChatTemplateRequest& req
     );
 };

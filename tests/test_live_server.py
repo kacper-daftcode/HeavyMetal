@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import json
+import os
 import socket
 import struct
 import subprocess
@@ -142,7 +143,8 @@ def http_sse_chat(url: str, body: dict, timeout: float = 60.0) -> dict:
 
 
 def main() -> int:
-    hm_serve = "/Users/kacper/dev/HeavyMetal/build/hm-serve"
+    repo_root = Path(__file__).resolve().parent.parent
+    hm_serve = os.environ.get("HM_SERVE_BIN", str(repo_root / "build" / "hm-serve"))
     port = free_port()
     base = f"http://127.0.0.1:{port}"
 

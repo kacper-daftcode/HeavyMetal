@@ -1306,7 +1306,7 @@ std::vector<EncodeSegment> Qwen4ChatRenderer::encode(
     if (req.add_generation_prompt) {
         append_sp(segs, std::string(kImStart) + "assistant\n", "gen", false);
         append_sp(segs, std::string(kThinkOpen), "gen", false);
-        if (thinking_off) {
+        if (thinking_off || req.force_empty_think) {
             append_sp(segs, std::string(kThinkClose), "gen", false);
         }
     }
@@ -1348,6 +1348,309 @@ RenderedTokens Qwen4ChatRenderer::render_tokens(
     result.effective_reasoning_effort = normalize_thinking_controls(
         req.enable_thinking, req.reasoning_effort);
     auto segs = encode(req, &result.extracted_images);
+    result.token_ids = to_tokens(tokenizer, segs);
+    return result;
+}
+
+// ============================================================================
+// BailingChatRenderer (exact C++20 port of Edge0 / BailingMoeV3 chat_template.jinja)
+// ============================================================================
+
+namespace {
+
+std::string strip_leading_newlines(std::string_view s) {
+    size_t i = 0;
+    while (i < s.size() && s[i] == '\n') ++i;
+    return std::string(s.substr(i));
+}
+
+std::string strip_trailing_newlines(std::string_view s) {
+    size_t e = s.size();
+    while (e > 0 && s[e - 1] == '\n') --e;
+    return std::string(s.substr(0, e));
+}
+
+std::string strip_both_newlines(std::string_view s) {
+    return strip_trailing_newlines(strip_leading_newlines(s));
+}
+
+std::string extract_plain_content(const JsonValue& msg) {
+    const auto* cv = msg.find("content");
+    if (!cv || cv->is_null()) return {};
+    if (cv->is_string()) return cv->as_string();
+    if (cv->is_array()) {
+        std::string out;
+        for (const auto& part : cv->as_array()) {
+            if (part.is_object()) {
+                if (const auto* t = part.find("text"); t && t->is_string()) {
+                    out += t->as_string();
+                }
+            } else if (part.is_string()) {
+                out += part.as_string();
+            }
+        }
+        return out;
+    }
+    return {};
+}
+
+JsonValue decode_bailing_tool_body(
+    std::string_view body,
+    std::string_view fn_name,
+    const std::vector<JsonValue>& tools
+) {
+    constexpr std::string_view kKeyOpen = "<arg_key>";
+    constexpr std::string_view kKeyClose = "</arg_key>";
+    constexpr std::string_view kValOpen = "<arg_value>";
+    constexpr std::string_view kValClose = "</arg_value>";
+
+    const JsonValue* props_obj = find_function_properties(fn_name, tools);
+    JsonValue args = JsonValue::object();
+    size_t pos = 0;
+    while (pos < body.size()) {
+        size_t ko = body.find(kKeyOpen, pos);
+        if (ko == std::string_view::npos) break;
+        size_t kc = body.find(kKeyClose, ko + kKeyOpen.size());
+        if (kc == std::string_view::npos) break;
+        std::string key = utf8_strip(body.substr(ko + kKeyOpen.size(), kc - (ko + kKeyOpen.size())));
+        size_t vo = body.find(kValOpen, kc + kKeyClose.size());
+        if (vo == std::string_view::npos) break;
+        size_t vc = body.find(kValClose, vo + kValOpen.size());
+        if (vc == std::string_view::npos) break;
+        std::string_view val_raw = body.substr(vo + kValOpen.size(), vc - (vo + kValOpen.size()));
+        const JsonValue* param_schema = props_obj ? props_obj->find(key) : nullptr;
+        args.set(std::move(key), Qwen4StreamParser::decode_tool_value(val_raw, param_schema));
+        pos = vc + kValClose.size();
+    }
+    return args;
+}
+
+} // namespace
+
+std::vector<EncodeSegment> BailingChatRenderer::encode(const ChatTemplateRequest& req) {
+    const std::string effort = Qwen4ChatRenderer::normalize_thinking_controls(
+        req.enable_thinking, req.reasoning_effort);
+    const std::string thinking_option = (effort == "off") ? "off" : "on";
+    const bool preserved_thinking = req.preserve_thinking;
+
+    // Normalize developer -> system
+    std::vector<JsonValue> msgs = req.messages;
+    for (auto& m : msgs) {
+        if (!m.is_object()) throw std::invalid_argument("each message must be a JSON object");
+        const auto* r = m.find("role");
+        if (!r || !r->is_string()) throw std::invalid_argument("message missing string 'role'");
+        if (r->as_string() == "developer") m.set("role", JsonValue("system"));
+        if (m.find("reasoning_content") == nullptr) {
+            if (const auto* reasoning = m.find("reasoning")) {
+                m.set("reasoning_content", *reasoning);
+            }
+        }
+    }
+
+    std::vector<EncodeSegment> segs;
+    segs.reserve(msgs.size() * 4 + 8);
+
+    auto push_sp = [&](std::string s, const char* tag) {
+        if (!s.empty()) segs.push_back(EncodeSegment{std::move(s), true, false, tag});
+    };
+    auto push_txt = [&](std::string s, const char* tag) {
+        if (!s.empty()) segs.push_back(EncodeSegment{std::move(s), false, false, tag});
+    };
+
+    const bool has_first_sys = !msgs.empty() && msgs[0].at("role").as_string() == "system";
+    const std::string first_sys_content = has_first_sys ? extract_plain_content(msgs[0]) : std::string{};
+    const bool sys_has_explicit_think =
+        has_first_sys &&
+        (first_sys_content.find("detailed thinking on") != std::string::npos ||
+         first_sys_content.find("detailed thinking off") != std::string::npos);
+
+    // System turn (exact match to chat_template.jinja lines 19-46)
+    push_sp("<role>SYSTEM</role>", "sys");
+    if (!req.tools.empty()) {
+        if (has_first_sys) {
+            push_txt(first_sys_content + "\n", "sys");
+        }
+        std::string tools_block =
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+            "You are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+        for (const auto& tool : req.tools) {
+            tools_block += "\n";
+            tools_block += dump_json_compact(tool);
+        }
+        tools_block +=
+            "\n</tools>\n\nIf none of the functions can be used, point it out. "
+            "If the given question lacks the parameters required by the function, also point it out.\n"
+            "If you need to use a function, for each function call, output the function name and "
+            "arguments within the following XML format:\n"
+            "<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n"
+            "<arg_value>{arg-value-1}</arg_value>\n<arg_key>{arg-key-2}</arg_key>\n"
+            "<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\n";
+        push_txt(std::move(tools_block), "sys");
+        if (!sys_has_explicit_think) {
+            push_txt("detailed thinking " + thinking_option, "sys");
+        }
+        push_sp("<|role_end|>", "sys");
+    } else {
+        if (has_first_sys) {
+            if (sys_has_explicit_think) {
+                push_txt(first_sys_content, "sys");
+            } else {
+                push_txt(first_sys_content + "\ndetailed thinking " + thinking_option, "sys");
+            }
+            push_sp("<|role_end|>", "sys");
+        } else {
+            push_txt("detailed thinking " + thinking_option, "sys");
+            push_sp("<|role_end|>", "sys");
+        }
+    }
+
+    // Find last_query_index (exact match to chat_template.jinja lines 47-54)
+    int64_t last_query_index = static_cast<int64_t>(msgs.size()) - 1;
+    for (int64_t i = static_cast<int64_t>(msgs.size()) - 1; i >= 0; --i) {
+        const auto& m = msgs[static_cast<size_t>(i)];
+        if (m.at("role").as_string() == "user") {
+            const std::string c = extract_plain_content(m);
+            const bool is_tool_resp = c.starts_with("<tool_response>") && c.ends_with("</tool_response>");
+            if (!is_tool_resp) {
+                last_query_index = i;
+                break;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        const auto& m = msgs[i];
+        const std::string& role = m.at("role").as_string();
+        std::string content = extract_plain_content(m);
+
+        if (role == "user") {
+            push_sp("<role>HUMAN</role>", "user");
+            push_txt(std::move(content), "user");
+            push_sp("<|role_end|>", "user");
+        } else if (role == "system" && i != 0) {
+            push_sp("<role>SYSTEM</role>", "sys");
+            push_txt(std::move(content), "sys");
+            push_sp("<|role_end|>", "sys");
+        } else if (role == "assistant") {
+            std::string reasoning;
+            if (const auto* rc = m.find("reasoning_content"); rc && rc->is_string() && !rc->as_string().empty()) {
+                reasoning = rc->as_string();
+            } else {
+                const size_t close_pos = content.find("</think>");
+                if (close_pos != std::string::npos) {
+                    std::string before = strip_trailing_newlines(std::string_view(content).substr(0, close_pos));
+                    const size_t open_pos = before.rfind("<think>");
+                    if (open_pos != std::string::npos) {
+                        reasoning = strip_leading_newlines(std::string_view(before).substr(open_pos + 7));
+                    } else {
+                        reasoning = strip_leading_newlines(before);
+                    }
+                    content = strip_leading_newlines(std::string_view(content).substr(close_pos + 8));
+                }
+            }
+
+            push_sp("<role>ASSISTANT</role>", "asst");
+            if ((preserved_thinking || static_cast<int64_t>(i) > last_query_index) && !reasoning.empty()) {
+                push_sp("\n<think>", "asst");
+                push_txt(strip_both_newlines(reasoning), "asst");
+                push_sp("</think>", "asst");
+                push_txt(strip_leading_newlines(content), "asst");
+            } else {
+                push_sp("\n<think></think>", "asst");
+                push_txt(content, "asst");
+            }
+
+            if (const auto* tcs = m.find("tool_calls"); tcs && tcs->is_array() && !tcs->as_array().empty()) {
+                const auto& arr = tcs->as_array();
+                for (size_t j = 0; j < arr.size(); ++j) {
+                    if ((j == 0 && !content.empty()) || j > 0) {
+                        push_txt("\n", "asst");
+                    }
+                    const JsonValue* tc = &arr[j];
+                    if (const auto* fn = tc->find("function"); fn && fn->is_object()) tc = fn;
+                    const std::string name = tc->at("name").as_string();
+                    push_sp("<tool_call>", "asst");
+                    push_txt(name, "asst");
+                    push_txt("\n", "asst");
+
+                    JsonValue args_obj = JsonValue::object();
+                    if (const auto* av = tc->find("arguments")) {
+                        if (av->is_object()) {
+                            args_obj = *av;
+                        } else if (av->is_string() && !av->as_string().empty()) {
+                            try { args_obj = JsonValue::parse(av->as_string()); } catch (...) {}
+                        }
+                    }
+                    if (args_obj.is_object()) {
+                        for (const auto& [ak, av] : args_obj.as_object()) {
+                            push_sp("<arg_key>", "asst");
+                            push_txt(ak, "asst");
+                            push_sp("</arg_key>", "asst");
+                            push_sp("\n<arg_value>", "asst");
+                            if (av.is_string()) push_txt(av.as_string(), "asst");
+                            else push_txt(dump_json_compact(av), "asst");
+                            push_sp("</arg_value>", "asst");
+                        }
+                    }
+                    push_sp("\n</tool_call>", "asst");
+                }
+            }
+            push_sp("<|role_end|>", "asst");
+        } else if (role == "tool") {
+            const bool prev_is_tool = (i > 0 && msgs[i - 1].at("role").as_string() == "tool");
+            const bool next_is_tool = (i + 1 < msgs.size() && msgs[i + 1].at("role").as_string() == "tool");
+            if (!prev_is_tool) {
+                push_sp("<role>OBSERVATION</role>", "tool");
+            }
+            push_sp("\n<tool_response>\n", "tool");
+            push_txt(std::move(content), "tool");
+            push_sp("\n</tool_response>", "tool");
+            if (!next_is_tool) {
+                push_sp("<|role_end|>", "tool");
+            }
+        }
+    }
+
+    if (req.add_generation_prompt) {
+        push_sp("<role>ASSISTANT</role>", "gen");
+        if (thinking_option == "on" && !req.force_empty_think) {
+            push_sp("\n<think>", "gen");
+        } else {
+            push_sp("\n<think></think>", "gen");
+        }
+    }
+
+    return segs;
+}
+
+std::string BailingChatRenderer::render_string(const ChatTemplateRequest& req) {
+    auto segs = encode(req);
+    std::string out;
+    for (const auto& s : segs) out += s.text;
+    return out;
+}
+
+std::vector<int32_t> BailingChatRenderer::to_tokens(
+    const BailingTokenizer& tokenizer,
+    const std::vector<EncodeSegment>& segments
+) {
+    std::vector<int32_t> ids;
+    for (const auto& seg : segments) {
+        if (seg.text.empty()) continue;
+        auto seg_ids = tokenizer.encode(seg.text, seg.allow_special);
+        ids.insert(ids.end(), seg_ids.begin(), seg_ids.end());
+    }
+    return ids;
+}
+
+RenderedTokens BailingChatRenderer::render_tokens(
+    const BailingTokenizer& tokenizer,
+    const ChatTemplateRequest& req
+) {
+    RenderedTokens result;
+    result.effective_reasoning_effort = Qwen4ChatRenderer::normalize_thinking_controls(
+        req.enable_thinking, req.reasoning_effort);
+    auto segs = encode(req);
     result.token_ids = to_tokens(tokenizer, segs);
     return result;
 }
@@ -1608,6 +1911,38 @@ void Qwen4StreamParser::reset_tool_scan_state() noexcept {
 }
 
 Qwen4StreamParser::ToolParseStep Qwen4StreamParser::step_tool_call(StreamDelta& delta) {
+    if (cfg_.bailing_tool_format) {
+        // Bailing XML format: <tool_call>{fn_name}\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>\n</tool_call>
+        std::string_view sv = remaining_content_view();
+        const size_t after_open = kToolCallOpen.size();
+        const size_t close_pos = sv.find(kToolCallClose, after_open);
+        if (close_pos == std::string_view::npos) {
+            tool_header_matched_ = true;
+            return ToolParseStep::NeedMoreData;
+        }
+        std::string_view inner = sv.substr(after_open, close_pos - after_open);
+        // Function name is up to first '<' or newline
+        size_t name_end = inner.find_first_of("<\r\n");
+        if (name_end == std::string_view::npos) name_end = inner.size();
+        std::string fn_name = utf8_strip(inner.substr(0, name_end));
+        if (!fn_name.empty()) {
+            JsonValue args = decode_bailing_tool_body(inner.substr(name_end), fn_name, cfg_.tools);
+            const int32_t idx = emitted_tool_count_++;
+            ToolCall tc;
+            tc.index = idx;
+            tc.id = cfg_.call_id_prefix + std::to_string(idx);
+            tc.name = std::move(fn_name);
+            tc.arguments_json = dump_json_python(args);
+            delta.tool_calls.push_back(std::move(tc));
+        }
+        consume_content(close_pos + kToolCallClose.size());
+        reset_tool_scan_state();
+        post_tool_ws_.clear();
+        phase_ = Phase::Content;
+        after_tool_call_ = true;
+        return ToolParseStep::ConsumedToolCall;
+    }
+
     constexpr std::string_view kFnOpen = "<function=";
     constexpr std::string_view kFnClose = "</function>";
 

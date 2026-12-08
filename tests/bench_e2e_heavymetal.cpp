@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -28,7 +29,8 @@ RunResult run_single(
     float temperature = 0.0f,
     float top_p = 0.95f,
     int32_t top_k = 20,
-    uint64_t seed = 42
+    uint64_t seed = 42,
+    hm::ModelProfile profile = hm::ModelProfile::Full
 ) {
     RunResult r;
     const auto t0 = std::chrono::steady_clock::now();
@@ -36,6 +38,7 @@ RunResult run_single(
 
     hm::InferenceRequest req;
     req.priority = hm::RequestPriority::Interactive;
+    req.profile = profile;
     req.prompt_ids = prompt_ids;
     req.sampling_params.temperature = temperature;
     req.sampling_params.top_p = top_p;
@@ -82,7 +85,9 @@ RunResult run_single(
 
 int main(int argc, char** argv) {
     hm::ServerEngineConfig cfg;
-    cfg.model_dir = "/Users/kacper/dev/models/Qwen4-35B-A3B-HeavyMetal-6b8b";
+    if (const char* env_hmq = std::getenv("HM_TEST_QWEN4_DIR"); env_hmq && env_hmq[0] != '\0') {
+        cfg.model_dir = env_hmq;
+    }
     cfg.max_slots = 8;
     cfg.max_seq_len = 8192;
     cfg.kv_pool_pages = 512;
@@ -92,12 +97,34 @@ int main(int argc, char** argv) {
     cfg.anchor_interval = 512; // align GDN anchors with 512-tok prefill chunks (zero chunk-size mismatch!)
     cfg.warmup = true;
 
+    bool bench_lite = false;
+    bool bench_prefill = false;
+    std::string dump_tokens_path;
+    std::string check_tokens_path;
+
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--model" && i + 1 < argc) cfg.model_dir = argv[++i];
         else if (a == "--metallib" && i + 1 < argc) cfg.metallib_path = argv[++i];
         else if (a == "--no-hc-a8") cfg.quantize_hc_affine8 = false;
+        else if (a == "--hc-a8") cfg.quantize_hc_affine8 = true;
+        else if (a == "--fast-i8") cfg.fast_i8_prefill = true;
         else if (a == "--no-mtp-a4") cfg.mtp3_affine4_draft_head = false;
+        else if (a == "--mtp-shortlist" && i + 1 < argc) {
+            cfg.mtp3_draft_vocab_shortlist = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (a == "--lite-shortlist" && i + 1 < argc) {
+            cfg.lite_vocab_shortlist = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (a == "--lite-topk" && i + 1 < argc) {
+            cfg.lite_moe_topk = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (a == "--bench-lite") {
+            bench_lite = true;
+        } else if (a == "--bench-prefill") {
+            bench_prefill = true;
+        } else if (a == "--dump-tokens" && i + 1 < argc) {
+            dump_tokens_path = argv[++i];
+        } else if (a == "--check-tokens" && i + 1 < argc) {
+            check_tokens_path = argv[++i];
+        }
     }
 
     std::error_code ec;
@@ -201,6 +228,55 @@ int main(int argc, char** argv) {
         std::printf("  Sample output   : %.160s...\n", engine.tokenizer().decode(r_stoch.tokens).c_str());
         if (r_stoch.tokens.empty() || (r_stoch.tokens.size() > 1 && r_stoch.mtp_drafted == 0)) {
             std::fprintf(stderr, "FAILED: Stochastic MTP3 produced empty output or did not draft tokens!\n");
+            return 1;
+        }
+
+        // --------------------------------------------------------------------
+        // [1c] Polish + Mixed Rare Entities (Text Cleaning & Dynamic Prompt Shortlist Parity)
+        // --------------------------------------------------------------------
+        std::printf("\n[1c] Polish + Rare-Entity Text Cleaning (Core %u + Prompt-Unique Shortlist Parity)\n",
+                    cfg.mtp3_draft_vocab_shortlist);
+        const std::string pl_text =
+            "<|im_start|>user\nWyczyść i sformatuj poniższą notatkę z faktury jako zwięzły JSON "
+            "(pola: klient, nip, miasto, uwaga). Zachowaj dokładnie nazwy własne: "
+            "\"Firma: Żółć-Świerk Sp. z o.o. (ul. Świętokrzyska 14, Łódź / Kraków), "
+            "klient: Grzegorz Brzęczyszczykiewicz, odbiorca: Müller-Straße Zürich, "
+            "uwaga: pilna wysyłka — 3× moduł M5-Max €1,499, kod SKU: ХМ-9942-東京\".<|im_end|>\n"
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        const auto pl_ids = engine.tokenizer().encode(pl_text, true);
+        auto r_pl_m1 = run_single(engine, sched_nocache, pl_ids, 96, /*mtp_enabled=*/false);
+        auto r_pl_mtp = run_single(engine, sched_nocache, pl_ids, 96, /*mtp_enabled=*/true);
+        const double pl_m1_ms = std::max(1.0, r_pl_m1.elapsed_ms - r_pl_m1.ttft_ms);
+        const double pl_mtp_ms = std::max(1.0, r_pl_mtp.elapsed_ms - r_pl_mtp.ttft_ms);
+        const double pl_m1_tps = 1000.0 * double(std::max<size_t>(1, r_pl_m1.tokens.size()) - 1) / pl_m1_ms;
+        const double pl_mtp_tps = 1000.0 * double(std::max<size_t>(1, r_pl_mtp.tokens.size()) - 1) / pl_mtp_ms;
+        const double pl_acc = r_pl_mtp.mtp_drafted > 0
+            ? (100.0 * double(r_pl_mtp.mtp_accepted) / double(r_pl_mtp.mtp_drafted))
+            : 0.0;
+        size_t pl_diffs = 0;
+        const size_t pl_min_len = std::min(r_pl_m1.tokens.size(), r_pl_mtp.tokens.size());
+        size_t pl_first_diff = pl_min_len;
+        for (size_t i = 0; i < pl_min_len; ++i) {
+            if (r_pl_m1.tokens[i] != r_pl_mtp.tokens[i]) {
+                if (pl_first_diff == pl_min_len) pl_first_diff = i;
+                ++pl_diffs;
+            }
+        }
+        const std::string pl_out = engine.tokenizer().decode(r_pl_mtp.tokens);
+        std::printf("  PL+Rare M=1   : %6.1f tok/s (%zu tok)\n", pl_m1_tps, r_pl_m1.tokens.size());
+        std::printf("  PL+Rare MTP3  : %6.1f tok/s (%zu tok) | accept=%llu/%llu (%.1f%%) | speedup=%.2fx | exact_prefix=%zu/%zu (diffs=%zu)\n",
+                    pl_mtp_tps, r_pl_mtp.tokens.size(),
+                    static_cast<unsigned long long>(r_pl_mtp.mtp_accepted),
+                    static_cast<unsigned long long>(r_pl_mtp.mtp_drafted),
+                    pl_acc, pl_mtp_tps / std::max(1e-6, pl_m1_tps),
+                    pl_first_diff, pl_min_len, pl_diffs);
+        std::printf("  PL output     : %.240s\n", pl_out.c_str());
+        if (pl_first_diff < 32 ||
+            pl_out.find("Brzęczyszczykiewicz") == std::string::npos ||
+            pl_out.find("Łódź") == std::string::npos ||
+            pl_out.find("ХМ-9942-東京") == std::string::npos) {
+            std::fprintf(stderr, "FAILED: Polish/rare-entity MTP3 output diverged early or lost entities (first_diff=%zu)!\n",
+                         pl_first_diff);
             return 1;
         }
 
@@ -347,6 +423,202 @@ int main(int argc, char** argv) {
                          "FAILED: Prefix Cache parity/accuracy check failed (l1_cached=%u, l2_cached=%u, l1_l2_diffs=%zu, l1_ref_diffs=%zu)!\n",
                          r_t2_l1.cached_tokens, r_t2_l2.cached_tokens, l1_l2_diffs, l1_ref_diffs);
             return 1;
+        }
+
+        if (!dump_tokens_path.empty()) {
+            std::ofstream ofs(dump_tokens_path);
+            for (int32_t t : r_m1_nc.tokens) ofs << t << ' ';
+            ofs << '\n';
+            for (int32_t t : r_pl_m1.tokens) ofs << t << ' ';
+            ofs << '\n';
+        }
+        if (!check_tokens_path.empty()) {
+            std::ifstream ifs(check_tokens_path);
+            std::string l1, l2;
+            std::getline(ifs, l1);
+            std::getline(ifs, l2);
+            auto parse_line = [](const std::string& line) {
+                std::vector<int32_t> out;
+                const char* p = line.c_str();
+                while (*p) {
+                    while (*p == ' ') ++p;
+                    if (!*p) break;
+                    char* end = nullptr;
+                    long v = std::strtol(p, &end, 10);
+                    if (end == p) break;
+                    out.push_back(static_cast<int32_t>(v));
+                    p = end;
+                }
+                return out;
+            };
+            const auto ref1 = parse_line(l1);
+            const auto ref2 = parse_line(l2);
+            size_t d1 = (ref1.size() != r_m1_nc.tokens.size()) ? 1 : 0;
+            for (size_t i = 0; i < std::min(ref1.size(), r_m1_nc.tokens.size()); ++i) {
+                if (ref1[i] != r_m1_nc.tokens[i]) ++d1;
+            }
+            size_t d2 = (ref2.size() != r_pl_m1.tokens.size()) ? 1 : 0;
+            for (size_t i = 0; i < std::min(ref2.size(), r_pl_m1.tokens.size()); ++i) {
+                if (ref2[i] != r_pl_m1.tokens[i]) ++d2;
+            }
+            std::printf("\n[0-ULP Cross-Format Parity Check vs %s]\n", check_tokens_path.c_str());
+            std::printf("  C++20 greedy M=1 : %zu diffs (%zu tok)\n", d1, r_m1_nc.tokens.size());
+            std::printf("  PL+Rare M=1      : %zu diffs (%zu tok)\n", d2, r_pl_m1.tokens.size());
+            if (d1 != 0 || d2 != 0) {
+                std::fprintf(stderr, "FAILED: Cross-format v1 vs v2 Full parity mismatch (d1=%zu, d2=%zu)!\n", d1, d2);
+                return 1;
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // [4] Track 2: Dual-Endpoint Lite Profile (Progressive 4-bit Base + Core 48K + top_k)
+        // --------------------------------------------------------------------
+        if (bench_lite) {
+            std::printf("\n[4] Track 2: Lite Profile Benchmark (4-bit Base-Only + Core %u + Prompt-Unique + top_k=%u)\n",
+                        cfg.lite_vocab_shortlist, cfg.lite_moe_topk);
+            auto r_lite_m1 = run_single(engine, sched_nocache, p_ids, gen_n, /*mtp_enabled=*/false,
+                                        0.0f, 0.95f, 20, 42, hm::ModelProfile::Lite);
+            auto r_lite_mtp = run_single(engine, sched_nocache, p_ids, gen_n, /*mtp_enabled=*/true,
+                                         0.0f, 0.95f, 20, 42, hm::ModelProfile::Lite);
+            auto r_lite_stoch = run_single(engine, sched_nocache, p_ids, gen_n, /*mtp_enabled=*/true,
+                                           1.0f, 0.95f, 20, 42, hm::ModelProfile::Lite);
+            auto r_lite_pl = run_single(engine, sched_nocache, pl_ids, 144, /*mtp_enabled=*/true,
+                                        0.0f, 0.95f, 20, 42, hm::ModelProfile::Lite);
+
+            auto calc_tps = [](const RunResult& r) {
+                const double ms = std::max(1.0, r.elapsed_ms - r.ttft_ms);
+                return 1000.0 * double(std::max<size_t>(1, r.tokens.size()) - 1) / ms;
+            };
+            auto calc_acc = [](const RunResult& r) {
+                return r.mtp_drafted > 0 ? (100.0 * double(r.mtp_accepted) / double(r.mtp_drafted)) : 0.0;
+            };
+            const std::string lite_pl_out = engine.tokenizer().decode(r_lite_pl.tokens);
+
+            std::printf("  Lite M=1   (C++20)  : %6.1f tok/s (TTFT %.1f ms, %zu tok) | vs Full M=1  =%.2fx\n",
+                        calc_tps(r_lite_m1), r_lite_m1.ttft_ms, r_lite_m1.tokens.size(),
+                        calc_tps(r_lite_m1) / std::max(1e-6, m1_tok_s));
+            std::printf("  Lite MTP3  (C++20)  : %6.1f tok/s (TTFT %.1f ms, %zu tok) | accept=%.1f%% | vs Full MTP3 =%.2fx\n",
+                        calc_tps(r_lite_mtp), r_lite_mtp.ttft_ms, r_lite_mtp.tokens.size(),
+                        calc_acc(r_lite_mtp), calc_tps(r_lite_mtp) / std::max(1e-6, mtp_tok_s));
+            std::printf("  Lite Stoch (T=1.0)  : %6.1f tok/s (TTFT %.1f ms, %zu tok) | accept=%.1f%% | vs Full Stoch=%.2fx\n",
+                        calc_tps(r_lite_stoch), r_lite_stoch.ttft_ms, r_lite_stoch.tokens.size(),
+                        calc_acc(r_lite_stoch), calc_tps(r_lite_stoch) / std::max(1e-6, stoch_tok_s));
+            std::printf("  Lite PL+Rare JSON   : %6.1f tok/s (TTFT %.1f ms, %zu tok) | accept=%.1f%% | vs Full PL   =%.2fx\n",
+                        calc_tps(r_lite_pl), r_lite_pl.ttft_ms, r_lite_pl.tokens.size(),
+                        calc_acc(r_lite_pl), calc_tps(r_lite_pl) / std::max(1e-6, pl_mtp_tps));
+            std::printf("  Lite C++20 output   : %.160s...\n", engine.tokenizer().decode(r_lite_mtp.tokens).c_str());
+            std::printf("  Lite PL+Rare output : %.240s\n", lite_pl_out.c_str());
+
+            if (r_lite_mtp.tokens.empty() ||
+                lite_pl_out.find("Brzęczyszczykiewicz") == std::string::npos ||
+                lite_pl_out.find("Łódź") == std::string::npos ||
+                lite_pl_out.find("ХМ-9942-東京") == std::string::npos) {
+                std::fprintf(stderr, "FAILED: Lite Polish/rare-entity output lost expected entities!\n");
+                return 1;
+            }
+
+            // Lite C=4 concurrent batch
+            {
+                const uint32_t C = 4u;
+                std::vector<uint32_t> tok_counts(C, 0);
+                const auto mb0 = sched_nocache.metrics();
+                const auto tb0 = std::chrono::steady_clock::now();
+                std::chrono::steady_clock::time_point t_decode_start{};
+                bool started_decode = false;
+                for (uint32_t i = 0; i < C; ++i) {
+                    std::string fp = "<|im_start|>user\n" + batch_prompts[i] +
+                                     "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+                    hm::InferenceRequest req;
+                    req.priority = hm::RequestPriority::Normal;
+                    req.profile = hm::ModelProfile::Lite;
+                    req.prompt_ids = engine.tokenizer().encode(fp, true);
+                    req.sampling_params.temperature = 0.0f;
+                    req.sampling_params.max_tokens = 64;
+                    req.sampling_params.stop_token_ids = {248046, 248044};
+                    req.mtp_enabled = true;
+                    req.mtp_draft_k = 3;
+                    req.on_delta = [&, i](int32_t tid, bool fin, hm::FinishReason reason) {
+                        if (tid >= 0 && (!fin || reason == hm::FinishReason::Length)) tok_counts[i]++;
+                    };
+                    (void)sched_nocache.submit(std::move(req));
+                }
+                while (sched_nocache.has_work()) {
+                    auto ss = sched_nocache.step();
+                    if (ss.ran_decode_batch && !started_decode) {
+                        started_decode = true;
+                        t_decode_start = std::chrono::steady_clock::now();
+                    }
+                }
+                const auto tb1 = std::chrono::steady_clock::now();
+                const auto mb1 = sched_nocache.metrics();
+                uint32_t tot_tok = 0;
+                for (uint32_t c : tok_counts) tot_tok += c;
+                const double dec_ms = started_decode
+                    ? std::chrono::duration<double, std::milli>(tb1 - t_decode_start).count()
+                    : std::chrono::duration<double, std::milli>(tb1 - tb0).count();
+                const uint64_t d_dr = mb1.total_mtp_drafted - mb0.total_mtp_drafted;
+                const uint64_t d_ac = mb1.total_mtp_accepted - mb0.total_mtp_accepted;
+                std::printf("  Lite C=4 concurrent : total=%u tok | decode=%.1f ms -> %6.1f tok/s agg (%5.1f tok/s/slot) | MTP=%llu/%llu (%.1f%%)\n",
+                            tot_tok, dec_ms, 1000.0 * double(tot_tok) / dec_ms,
+                            1000.0 * double(tot_tok) / (dec_ms * double(C)),
+                            static_cast<unsigned long long>(d_ac), static_cast<unsigned long long>(d_dr),
+                            d_dr > 0 ? (100.0 * double(d_ac) / double(d_dr)) : 0.0);
+            }
+
+            // Mixed Full + Lite concurrent PrefixCache isolation check
+            {
+                auto r_t2_full = run_single(engine, sched, t2_ids, 16, /*mtp_enabled=*/false,
+                                            0.0f, 0.95f, 20, 42, hm::ModelProfile::Full);
+                auto r_t2_lite_cold = run_single(engine, sched, t2_ids, 16, /*mtp_enabled=*/false,
+                                                 0.0f, 0.95f, 20, 42, hm::ModelProfile::Lite);
+                auto r_t2_lite_warm = run_single(engine, sched, t2_ids, 16, /*mtp_enabled=*/false,
+                                                 0.0f, 0.95f, 20, 42, hm::ModelProfile::Lite);
+                std::printf("  PrefixCache Isolation: Full cached=%u | Lite cold cached=%u (must be 0) | Lite warm cached=%u\n",
+                            r_t2_full.cached_tokens, r_t2_lite_cold.cached_tokens, r_t2_lite_warm.cached_tokens);
+                if (r_t2_lite_cold.cached_tokens != 0 || r_t2_lite_warm.cached_tokens == 0) {
+                    std::fprintf(stderr, "FAILED: Full and Lite PrefixCache namespaces collided!\n");
+                    return 1;
+                }
+            }
+        }
+
+        // --------------------------------------------------------------------
+        // [5] 2048-Token Prefill TTFT Benchmark (Full vs Lite)
+        // --------------------------------------------------------------------
+        if (bench_prefill) {
+            std::printf("\n[5] 2048-Token Prefill TTFT Benchmark (fast_i8=%s, prefill_chunk=%u)\n",
+                        cfg.fast_i8_prefill ? "ON" : "OFF", cfg.prefill_chunk);
+            std::string doc = "<|im_start|>user\nAnalyze this engineering document carefully:\n";
+            for (int i = 0; i < 60; ++i) {
+                doc += "Section " + std::to_string(i + 1) +
+                       ": Apple M5 Max unified memory delivers 546 GB/s bandwidth across 40 GPU cores with Metal 4.1 NAX tensor cores, "
+                       "progressive 4+2 bit MoE weights, Gated DeltaNet WY chunked prefill, and 4-bit Trellis KV compression. ";
+            }
+            doc += "\nRespond with the exact bandwidth number in GB/s.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+            auto pf_ids = engine.tokenizer().encode(doc, true);
+            if (pf_ids.size() > 2048) {
+                auto tail = engine.tokenizer().encode("\nRespond with the exact bandwidth number in GB/s.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", true);
+                pf_ids.resize(2048 - tail.size());
+                pf_ids.insert(pf_ids.end(), tail.begin(), tail.end());
+            }
+            // Warmup + measure Full 2048-tok prefill
+            auto r_pf_full = run_single(engine, sched_nocache, pf_ids, 16, /*mtp_enabled=*/false,
+                                        0.0f, 0.95f, 20, 42, hm::ModelProfile::Full);
+            const std::string pf_full_ans = engine.tokenizer().decode(r_pf_full.tokens);
+            std::printf("  Full 2048-tok prefill (%zu tok): TTFT=%6.1f ms (%6.0f tok/s) | ans: %.80s\n",
+                        pf_ids.size(), r_pf_full.ttft_ms,
+                        1000.0 * double(pf_ids.size()) / std::max(1.0, r_pf_full.ttft_ms),
+                        pf_full_ans.c_str());
+            if (bench_lite) {
+                auto r_pf_lite = run_single(engine, sched_nocache, pf_ids, 16, /*mtp_enabled=*/false,
+                                            0.0f, 0.95f, 20, 42, hm::ModelProfile::Lite);
+                const std::string pf_lite_ans = engine.tokenizer().decode(r_pf_lite.tokens);
+                std::printf("  Lite 2048-tok prefill (%zu tok): TTFT=%6.1f ms (%6.0f tok/s) | speedup=%.2fx | ans: %.80s\n",
+                            pf_ids.size(), r_pf_lite.ttft_ms,
+                            1000.0 * double(pf_ids.size()) / std::max(1.0, r_pf_lite.ttft_ms),
+                            r_pf_full.ttft_ms / std::max(1.0, r_pf_lite.ttft_ms),
+                            pf_lite_ans.c_str());
+            }
         }
 
         engine.flush_cache();

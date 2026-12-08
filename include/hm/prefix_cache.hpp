@@ -61,6 +61,11 @@ Hash256 compute_image_hash(const void* image_bytes, size_t byte_len,
 Hash256 compute_image_hash(std::span<const uint8_t> image_bytes,
                            uint32_t width, uint32_t height) noexcept;
 
+// 4. Profile domain root hash partitioning Full vs Lite KV/GDN chains:
+//    Full -> Hash256::zero() (100% backwards-compatible with existing L2 caches)
+//    Lite -> BLAKE3("HM_PROFILE_LITE_V1")
+Hash256 compute_profile_root_hash(ModelProfile profile) noexcept;
+
 // Zero-copy storage bridge keeping PrefixCache 100% pure C++20 in hm_core while
 // reading/writing directly to Metal 4.1 unified-memory TrellisKvPool MTLBuffer slots.
 class KvPageStorageAdapter {
@@ -224,6 +229,11 @@ struct PrefixCacheConfig {
     bool drop_l2_writes_when_queue_full = true;           // Keep decode loop strictly non-blocking
     size_t l2_write_queue_capacity = 4096;                // Bounded async write-through queue depth
     uint32_t l2_read_threads = 8;                         // Parallel pread threads for cold restore
+
+    // Multi-model & multi-process safety
+    std::string namespace_fingerprint;                    // Model+quant+mode fingerprint mixed into root hash
+    bool lock_cache_dir = true;                           // Acquire exclusive flock() on L2 dir
+    bool fail_on_lock_conflict = false;                   // If false, gracefully degrade to L1-only when locked
 };
 
 // 2-Tier Hybrid Radix Prefix Cache with GDN State Anchors (L1 Unified RAM + L2 Persistent NVMe).
@@ -242,7 +252,8 @@ public:
     // Transparently promotes missing L2 pages & anchor into L1 via parallel F_NOCACHE pread.
     // Atomically increments `ref_count` on all returned `kv_page_ids`.
     PrefixMatchResult match_prefix(std::span<const int32_t> tokens,
-                                   std::span<const VisionSpan> vision_spans = {});
+                                   std::span<const VisionSpan> vision_spans = {},
+                                   const Hash256& root_hash = Hash256::zero());
 
     // Release active request references acquired via match_prefix() or commit_pages(..., keep_ref=true).
     void release_pages(std::span<const uint32_t> page_ids);
@@ -320,9 +331,11 @@ public:
     bool pin_page(const Hash256& page_hash);
     bool unpin_page(const Hash256& page_hash);
     uint32_t pin_prefix(std::span<const int32_t> tokens,
-                        std::span<const VisionSpan> vision_spans = {});
+                        std::span<const VisionSpan> vision_spans = {},
+                        const Hash256& root_hash = Hash256::zero());
     uint32_t unpin_prefix(std::span<const int32_t> tokens,
-                          std::span<const VisionSpan> vision_spans = {});
+                          std::span<const VisionSpan> vision_spans = {},
+                          const Hash256& root_hash = Hash256::zero());
 
     // Content-addressed Vision image embedding cache (keyed by compute_image_hash).
     void put_image_embedding(const Hash256& image_hash,
@@ -340,6 +353,7 @@ public:
     std::optional<KvPageInfo> inspect_page_by_id(uint32_t page_id) const;
     PrefixCacheStats stats() const;
     const PrefixCacheConfig& config() const noexcept { return config_; }
+    bool l2_active() const noexcept;
 
 private:
     struct L1PageNode {
@@ -374,7 +388,11 @@ private:
     void release_page_hash_locked(const Hash256& page_hash);
 
     PrefixCacheConfig config_;
-    KvPageStorageAdapter* storage_ = nullptr; // Non-owning; may be nullptr for metadata-only tests
+    KvPageStorageAdapter* storage_ = nullptr;
+    Hash256 namespace_hash_{};
+    bool has_namespace_ = false;
+
+    Hash256 apply_namespace(const Hash256& root_hash) const noexcept; // Non-owning; may be nullptr for metadata-only tests
 
     mutable std::mutex mu_;
     std::condition_variable l1_page_released_cv_;

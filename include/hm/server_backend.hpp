@@ -8,7 +8,10 @@
 #include "hm/vision.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <ctime>
 #include <filesystem>
 #include <memory>
 #include <span>
@@ -17,22 +20,43 @@
 
 namespace hm {
 
+// Thread-safe local wall-clock timestamp formatted as "HH:MM:SS.mmm" for server logs.
+inline const char* format_log_timestamp(char (&buf)[16]) noexcept {
+    using namespace std::chrono;
+    const auto now = system_clock::now();
+    const auto ms_since_epoch = duration_cast<milliseconds>(now.time_since_epoch()).count();
+    int ms = static_cast<int>(ms_since_epoch % 1000);
+    if (ms < 0) ms += 1000;
+    const std::time_t tt = system_clock::to_time_t(now);
+    std::tm tm_local{};
+    ::localtime_r(&tt, &tm_local);
+    std::snprintf(buf, sizeof(buf), "%02d:%02d:%02d.%03d",
+                  tm_local.tm_hour, tm_local.tm_min, tm_local.tm_sec, ms);
+    return buf;
+}
+
 struct ServerEngineConfig {
-    std::filesystem::path model_dir = "/Users/kacper/dev/models/Qwen4-35B-A3B-HeavyMetal-6b8b";
-    std::filesystem::path metallib_path; // empty = default build metallib
+    std::filesystem::path model_dir;     // Path to HMQ model directory (required)
+    std::filesystem::path metallib_path; // empty = embedded metallib (or auto-detect)
     std::string model_id = "qwen4-35b-a3b";
+    std::string lite_model_id;           // empty = model_id + "-lite" (when enable_lite_endpoint == true)
+    bool enable_lite_endpoint = true;    // Expose dual Full + Lite endpoint sharing +0 B weight RAM
+    uint32_t lite_vocab_shortlist = 98304; // Core 96K (shared +0 B with Full MTP3!) + prompt-unique dynamic shortlist for Lite (0 = full 248K)
+    uint32_t lite_moe_topk = 8;          // Active MoE experts per token in Lite profile (1..8; CLI --lite-topk)
 
     // Continuous Batching & MTP3
     uint32_t max_slots = 8;           // C in [1, 8]
     uint32_t max_seq_len = 32768;     // Max tokens per sequence (up to 1M with Trellis-KV)
     uint32_t kv_pool_pages = 2048;    // Physical 64-tok Trellis-KV pages in unified RAM (2048 = 128K tok = ~726 MiB)
-    uint32_t prefill_chunk = 512;     // Engine GPU chunk cap (scheduler handles 4096/512 chunking)
+    uint32_t prefill_chunk = 2048;    // Engine GPU chunk cap (matches scheduler dedicated prefill; interactive uses 512)
     bool mtp3_enabled = true;            // Enable Qwen4 native MTP3 (K=3) speculative decoding
-    bool fast_i8_prefill = false;        // false = lossless BF16 NAX; true = ~85 TOPS INT8 NAX
+    bool fast_i8_prefill = false;        // false = lossless BF16 NAX; true = per-group-64 INT8 NAX (~122 TOPS)
     bool load_ple = true;                // Pure CPU mmap PLE (0 GPU IOMMU wire-in)
     bool warmup = true;                  // 1-token startup warmup to pre-wire weights.hmq
-    bool quantize_hc_affine8 = false;    // Optional 8-bit HC weights for M<=8 decode (off by default: preserves 0 KL!)
-    bool mtp3_affine4_draft_head = true; // On-the-fly 4-bit draft-only lm_head for MTP3 M<=2 (0 target KL loss!)
+    bool quantize_hc_affine8 = false;    // Optional 8-bit HC weights for trunk M<=8 decode (off by default: preserves 0 KL!)
+    bool mtp3_quantize_hc_affine8 = true;// 8-bit HC weights inside MTP3 drafter (~13.4 MiB RAM, 0 target KL loss!)
+    bool mtp3_affine4_draft_head = true; // On-the-fly 4-bit draft-only lm_head for MTP3 (0 target KL loss!)
+    uint32_t mtp3_draft_vocab_shortlist = 98304; // Core 96K (all primary ASCII + PL + specials + raw bytes) + prompt-unique extra rows (0 = full 248K; 0 target KL!)
 
     // 2-Tier Persistent Prefix Cache (L1 Unified RAM Radix + L2 NVMe F_NOCACHE)
     bool enable_prefix_cache = true;
@@ -143,10 +167,25 @@ public:
     HeavyMetalHttpBackend& operator=(const HeavyMetalHttpBackend&) = delete;
 
     std::string model_id() override;
+    std::vector<std::string> model_ids() override;
     MetricsSnapshot get_metrics() override;
     void run_chat_completion(
         const ChatCompletionRequest& req,
         const StreamCallback& on_chunk,
+        std::atomic<bool>& client_disconnected
+    ) override;
+    void run_completion(
+        const CompletionRequest& req,
+        const StreamCallback& on_chunk,
+        std::atomic<bool>& client_disconnected
+    ) override;
+    JevScoreOutput score_decision_candidates(
+        const std::string& model,
+        const std::string& prefix,
+        const std::string& suffix,
+        const std::vector<std::string>& images,
+        const std::vector<std::string>& candidate_labels,
+        bool allow_local_file_images,
         std::atomic<bool>& client_disconnected
     ) override;
 
@@ -175,13 +214,31 @@ public:
     LazyHeavyMetalHttpBackend& operator=(const LazyHeavyMetalHttpBackend&) = delete;
 
     std::string model_id() override;
+    std::vector<std::string> model_ids() override;
     MetricsSnapshot get_metrics() override;
     void run_chat_completion(
         const ChatCompletionRequest& req,
         const StreamCallback& on_chunk,
         std::atomic<bool>& client_disconnected
     ) override;
+    void run_completion(
+        const CompletionRequest& req,
+        const StreamCallback& on_chunk,
+        std::atomic<bool>& client_disconnected
+    ) override;
+    JevScoreOutput score_decision_candidates(
+        const std::string& model,
+        const std::string& prefix,
+        const std::string& suffix,
+        const std::vector<std::string>& images,
+        const std::vector<std::string>& candidate_labels,
+        bool allow_local_file_images,
+        std::atomic<bool>& client_disconnected
+    ) override;
 
+    WakeResult wake() override;
+    IdleStatus idle_status() const noexcept override;
+    void set_idle_timeout_sec(uint32_t timeout_sec);
     bool unload_if_idle() override;
     bool is_loaded() const noexcept override;
     void shutdown();

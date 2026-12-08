@@ -117,11 +117,105 @@ static void test_json_roundtrip() {
     HM_ASSERT(v2.at("k3").as_array()[3].as_string() == "hi\n\"q\"");
 }
 
+static void test_progressive_v2_roundtrip() {
+    std::mt19937 rng(1337);
+    std::normal_distribution<float> dist(0.0f, 0.08f);
+    hm::bf16_t src[64];
+    uint8_t q6_v1[48], q8_v1[64];
+    uint8_t base6[32], delta6[16], base8[32], delta8[32];
+    hm::AffineScaleBias sb6{}, sb8{};
+    hm::bf16_t ref6[64], full6[64], lite6[64];
+    hm::bf16_t ref8[64], full8[64], lite8[64];
+
+    double bias_sum6 = 0.0, bias_sum8 = 0.0;
+    size_t total_elems = 0;
+
+    for (int g = 0; g < 256; ++g) {
+        float wmin = 1e30f, wmax = -1e30f;
+        for (int i = 0; i < 64; ++i) {
+            src[i] = hm::float_to_bf16_rne(dist(rng));
+            float fv = hm::bf16_to_float(src[i]);
+            if (fv < wmin) wmin = fv;
+            if (fv > wmax) wmax = fv;
+        }
+        hm::quantize_affine6_group(src, q6_v1, &sb6);
+        hm::dequantize_affine6_group(q6_v1, sb6, ref6);
+        hm::repack_affine6_v1_to_prog_group(q6_v1, base6, delta6);
+        hm::dequantize_affine6_prog_full(base6, delta6, sb6, full6);
+        hm::dequantize_affine6_prog_lite(base6, sb6, lite6);
+
+        hm::quantize_affine8_group(src, q8_v1, &sb8);
+        hm::dequantize_affine8_group(q8_v1, sb8, ref8);
+        hm::repack_affine8_v1_to_prog_group(q8_v1, base8, delta8);
+        hm::dequantize_affine8_prog_full(base8, delta8, sb8, full8);
+        hm::dequantize_affine8_prog_lite(base8, sb8, lite8);
+
+        const float range = std::max(1e-6f, wmax - wmin);
+        for (int i = 0; i < 64; ++i) {
+            // 0-ULP bit-exact full parity vs HMQ v1!
+            HM_ASSERT(full6[i].bits == ref6[i].bits);
+            HM_ASSERT(full8[i].bits == ref8[i].bits);
+
+            // Centered 4-bit lite error bounded by ~3.5% of group range + BF16 ULP
+            float r6 = hm::bf16_to_float(ref6[i]);
+            float l6 = hm::bf16_to_float(lite6[i]);
+            float r8 = hm::bf16_to_float(ref8[i]);
+            float l8 = hm::bf16_to_float(lite8[i]);
+            float tol = range * 0.036f + std::fabs(r6) * (1.0f / 64.0f) + 1e-5f;
+            HM_ASSERT(std::fabs(l6 - r6) <= tol);
+            HM_ASSERT(std::fabs(l8 - r8) <= tol);
+            bias_sum6 += static_cast<double>(l6 - r6);
+            bias_sum8 += static_cast<double>(l8 - r8);
+            ++total_elems;
+        }
+    }
+
+    // Centered midpoint (1.5*s and 7.5*s) guarantees near-zero mean bias across groups
+    HM_ASSERT(std::fabs(bias_sum6 / static_cast<double>(total_elems)) < 5e-4);
+    HM_ASSERT(std::fabs(bias_sum8 / static_cast<double>(total_elems)) < 5e-4);
+
+    // HMQ v2 manifest JSON roundtrip
+    hm::HmqManifest m;
+    m.format_version = hm::kHmqFormatVersionV2;
+    m.weights_file_bytes = 65536;
+    m.delta_file_bytes = 32768;
+    hm::HmqTensorEntry e;
+    e.name = "test.weight";
+    e.role = "routed";
+    e.file = "weights_base.hmq";
+    e.dtype = hm::DType::AFFINE6_PROG_G64;
+    e.shape = {64, 64};
+    e.data_offset = 128;
+    e.data_bytes = 2048;
+    e.sb_offset = 2176;
+    e.sb_bytes = 256;
+    e.group_size = 64;
+    e.delta_file = "weights_delta.hmq";
+    e.delta_offset = 128;
+    e.delta_bytes = 1024;
+    m.tensors.push_back(e);
+
+    const std::filesystem::path tmp = "/tmp/hm_test_v2_manifest.json";
+    m.save_to_file(tmp);
+    hm::HmqManifest m2 = hm::HmqManifest::load_from_file(tmp);
+    std::filesystem::remove(tmp);
+    HM_ASSERT(m2.is_progressive_v2());
+    HM_ASSERT(m2.delta_file_bytes == 32768);
+    const auto* f = m2.find("test.weight");
+    HM_ASSERT(f != nullptr);
+    HM_ASSERT(f->is_progressive());
+    HM_ASSERT(f->dtype == hm::DType::AFFINE6_PROG_G64);
+    HM_ASSERT(f->delta_file == "weights_delta.hmq");
+    HM_ASSERT(f->delta_offset == 128);
+    HM_ASSERT(f->delta_bytes == 1024);
+}
+
 int main() {
     test_bf16_rne();
     test_pack_unpack_affine6();
     test_quant_edge_cases();
     test_json_roundtrip();
+    test_progressive_v2_roundtrip();
     std::printf("[test_quant] ALL PASSED\n");
     return 0;
 }

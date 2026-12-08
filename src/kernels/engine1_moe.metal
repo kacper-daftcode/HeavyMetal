@@ -138,6 +138,122 @@ static inline __attribute__((always_inline)) HmW16 hm_unpack_affine8_16_w16(
     return w;
 }
 
+// MoE weight packing format selectors (template non-type argument for zero-overhead specialization)
+constant constexpr int HM_MOE_FMT_A6_V1   = 0; // HMQ v1 AFFINE6_G64 (lo4+hi2, 48 B/grp)
+constant constexpr int HM_MOE_FMT_A8_V1   = 1; // HMQ v1 AFFINE8_G64 (uint8, 64 B/grp)
+constant constexpr int HM_MOE_FMT_A6_PROG = 2; // HMQ v2 AFFINE6_PROG_G64 Full (W_base hi4 32 B + W_delta lo2 16 B)
+constant constexpr int HM_MOE_FMT_A4_PROG = 3; // HMQ v2 AFFINE6_PROG_G64 Lite (W_base hi4 32 B ONLY, s_eff=4*s, b_eff=b+1.5*s)
+
+static inline __attribute__((always_inline)) float hm_deq6_prog(
+    uint hi4_word,
+    uint lo2_word,
+    uint hi4_shift,
+    uint lo2_shift,
+    float sc,
+    float bi
+) {
+    const uint q = (((hi4_word >> hi4_shift) & 0xFu) << 2u) | ((lo2_word >> lo2_shift) & 0x3u);
+    return fma(float(q), sc, bi);
+}
+
+// Helper: unpack 16 weights from HMQ v2 AFFINE6_PROG_G64 (W_base hi4 uint2 + W_delta lo2 uint) -> pure SSA HmW16
+// 0-ULP bit-exact with HMQ v1 hm_unpack_affine6_16_w16!
+static inline __attribute__((always_inline)) HmW16 hm_unpack_affine6_prog_16_w16(
+    const uint2 hi4_u2,
+    const uint lo2_u32,
+    float sc,
+    float bi
+) {
+    HmW16 w;
+    w.v0 = float4(
+        hm_deq6_prog(hi4_u2.x, lo2_u32,  0u,  0u, sc, bi),
+        hm_deq6_prog(hi4_u2.x, lo2_u32,  4u,  2u, sc, bi),
+        hm_deq6_prog(hi4_u2.x, lo2_u32,  8u,  4u, sc, bi),
+        hm_deq6_prog(hi4_u2.x, lo2_u32, 12u,  6u, sc, bi)
+    );
+    w.v1 = float4(
+        hm_deq6_prog(hi4_u2.x, lo2_u32, 16u,  8u, sc, bi),
+        hm_deq6_prog(hi4_u2.x, lo2_u32, 20u, 10u, sc, bi),
+        hm_deq6_prog(hi4_u2.x, lo2_u32, 24u, 12u, sc, bi),
+        hm_deq6_prog(hi4_u2.x, lo2_u32, 28u, 14u, sc, bi)
+    );
+    w.v2 = float4(
+        hm_deq6_prog(hi4_u2.y, lo2_u32,  0u, 16u, sc, bi),
+        hm_deq6_prog(hi4_u2.y, lo2_u32,  4u, 18u, sc, bi),
+        hm_deq6_prog(hi4_u2.y, lo2_u32,  8u, 20u, sc, bi),
+        hm_deq6_prog(hi4_u2.y, lo2_u32, 12u, 22u, sc, bi)
+    );
+    w.v3 = float4(
+        hm_deq6_prog(hi4_u2.y, lo2_u32, 16u, 24u, sc, bi),
+        hm_deq6_prog(hi4_u2.y, lo2_u32, 20u, 26u, sc, bi),
+        hm_deq6_prog(hi4_u2.y, lo2_u32, 24u, 28u, sc, bi),
+        hm_deq6_prog(hi4_u2.y, lo2_u32, 28u, 30u, sc, bi)
+    );
+    return w;
+}
+
+// Helper: unpack 16 weights from HMQ v2 W_base-only (Lite 4-bit, ZERO W_delta reads!) -> pure SSA HmW16
+static inline __attribute__((always_inline)) HmW16 hm_unpack_affine4_prog_16_w16(
+    const uint2 hi4_u2,
+    float s_eff,
+    float b_eff
+) {
+    HmW16 w;
+    w.v0 = float4(
+        fma(float((hi4_u2.x >>  0u) & 0xFu), s_eff, b_eff),
+        fma(float((hi4_u2.x >>  4u) & 0xFu), s_eff, b_eff),
+        fma(float((hi4_u2.x >>  8u) & 0xFu), s_eff, b_eff),
+        fma(float((hi4_u2.x >> 12u) & 0xFu), s_eff, b_eff)
+    );
+    w.v1 = float4(
+        fma(float((hi4_u2.x >> 16u) & 0xFu), s_eff, b_eff),
+        fma(float((hi4_u2.x >> 20u) & 0xFu), s_eff, b_eff),
+        fma(float((hi4_u2.x >> 24u) & 0xFu), s_eff, b_eff),
+        fma(float((hi4_u2.x >> 28u) & 0xFu), s_eff, b_eff)
+    );
+    w.v2 = float4(
+        fma(float((hi4_u2.y >>  0u) & 0xFu), s_eff, b_eff),
+        fma(float((hi4_u2.y >>  4u) & 0xFu), s_eff, b_eff),
+        fma(float((hi4_u2.y >>  8u) & 0xFu), s_eff, b_eff),
+        fma(float((hi4_u2.y >> 12u) & 0xFu), s_eff, b_eff)
+    );
+    w.v3 = float4(
+        fma(float((hi4_u2.y >> 16u) & 0xFu), s_eff, b_eff),
+        fma(float((hi4_u2.y >> 20u) & 0xFu), s_eff, b_eff),
+        fma(float((hi4_u2.y >> 24u) & 0xFu), s_eff, b_eff),
+        fma(float((hi4_u2.y >> 28u) & 0xFu), s_eff, b_eff)
+    );
+    return w;
+}
+
+// Helper: unpack 8 hi4 nibbles [h0..h7] in [0..15] from 1 uint32 into 8 contiguous int8_t bytes = uint2
+static inline __attribute__((always_inline)) uint2 hm_prog4_unpack_8_i8(const uint bw) {
+    const uint e = bw & 0x0F0F0F0Fu;         // [h0, h2, h4, h6]
+    const uint o = (bw >> 4u) & 0x0F0F0F0Fu; // [h1, h3, h5, h7]
+    const uint w0 = (e & 0x000000FFu)
+                  | ((o & 0x000000FFu) << 8u)
+                  | ((e & 0x0000FF00u) << 8u)
+                  | ((o & 0x0000FF00u) << 16u);
+    const uint w1 = ((e >> 16u) & 0x000000FFu)
+                  | ((o >>  8u) & 0x0000FF00u)
+                  | ((e >>  8u) & 0x00FF0000u)
+                  | (o & 0xFF000000u);
+    return uint2(w0, w1);
+}
+
+// Helper: encode flat packed slot index s = m * top_k + r into (m << 3u) | r for ANY top_k in 1..8.
+// Allows downstream gate_up/down/gather kernels to extract m = tok_slot >> 3u and slot_out row = tok_slot
+// with ZERO integer division!
+static inline __attribute__((always_inline)) uint hm_encode_tok_slot(uint s, uint top_k) {
+    if (top_k == 8u) return s;
+    if (top_k == 4u) return ((s >> 2u) << 3u) | (s & 3u);
+    if (top_k == 2u) return ((s >> 1u) << 3u) | (s & 1u);
+    if (top_k == 1u) return s << 3u;
+    const uint m = s / top_k;
+    const uint r = s - m * top_k;
+    return (m << 3u) | r;
+}
+
 // Helper: dot 16 pre-fetched bfloat inputs (2 x uint4) with 16 SSA float weights (exact s0/s1 order)
 static inline __attribute__((always_inline)) float hm_dot_bf16_16_w16(
     const uint4 x_lo,
@@ -333,7 +449,8 @@ kernel void hm_moe_topk8_dedup_sort(
     threadgroup ushort tg_topk_ids[256];
     threadgroup float tg_topk_weights[256];
 
-    const uint total_slots = a.M * a.top_k;
+    const uint top_k = min(a.top_k, 8u);
+    const uint total_slots = a.M * top_k;
     const bool use_tg_cache = (total_slots <= 256u);
 
     if (tid < 256u) {
@@ -341,7 +458,7 @@ kernel void hm_moe_topk8_dedup_sort(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 8 simdgroups cooperatively compute exact FP32 softmax + top-8 across all M tokens
+    // 8 simdgroups cooperatively compute exact FP32 softmax + top-K across all M tokens
     for (uint m = sgid; m < a.M; m += 8u) {
         const device float* lg = router_logits + size_t(m) * size_t(a.num_experts);
         float vals[8];
@@ -373,8 +490,7 @@ kernel void hm_moe_topk8_dedup_sort(
         float chosen_w[8];
         float w_sum = 0.0f;
 
-        #pragma unroll
-        for (uint k = 0u; k < 8u; ++k) {
+        for (uint k = 0u; k < top_k; ++k) {
             float lmax = -1.0f;
             uint le = 9999u;
             #pragma unroll
@@ -404,30 +520,45 @@ kernel void hm_moe_topk8_dedup_sort(
         }
 
         if (lane == 0u) {
-            float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
-            const size_t base = size_t(m) * 8u;
-            float rw[8];
-            #pragma unroll
-            for (uint k = 0u; k < 8u; ++k) {
-                rw[k] = float(bfloat(chosen_w[k] * inv_w));
-                if (chosen_id[k] < 256u) {
-                    atomic_fetch_add_explicit(&counts[chosen_id[k]], 1u, memory_order_relaxed);
+            const float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
+            const size_t base = size_t(m) * size_t(top_k);
+            if (top_k == 8u) {
+                float rw[8];
+                #pragma unroll
+                for (uint k = 0u; k < 8u; ++k) {
+                    rw[k] = float(bfloat(chosen_w[k] * inv_w));
+                    if (chosen_id[k] < 256u) {
+                        atomic_fetch_add_explicit(&counts[chosen_id[k]], 1u, memory_order_relaxed);
+                    }
+                    if (use_tg_cache) {
+                        tg_topk_ids[base + k] = chosen_id[k];
+                        tg_topk_weights[base + k] = rw[k];
+                    }
                 }
-                if (use_tg_cache) {
-                    tg_topk_ids[base + k] = chosen_id[k];
-                    tg_topk_weights[base + k] = rw[k];
+                device ushort4* id4 = (device ushort4*)(topk_ids + base);
+                id4[0] = ushort4(chosen_id[0], chosen_id[1], chosen_id[2], chosen_id[3]);
+                id4[1] = ushort4(chosen_id[4], chosen_id[5], chosen_id[6], chosen_id[7]);
+                device float4* w4 = (device float4*)(topk_weights + base);
+                w4[0] = float4(rw[0], rw[1], rw[2], rw[3]);
+                w4[1] = float4(rw[4], rw[5], rw[6], rw[7]);
+            } else {
+                for (uint k = 0u; k < top_k; ++k) {
+                    const float rw = float(bfloat(chosen_w[k] * inv_w));
+                    if (chosen_id[k] < 256u) {
+                        atomic_fetch_add_explicit(&counts[chosen_id[k]], 1u, memory_order_relaxed);
+                    }
+                    if (use_tg_cache) {
+                        tg_topk_ids[base + k] = chosen_id[k];
+                        tg_topk_weights[base + k] = rw;
+                    }
+                    topk_ids[base + k] = chosen_id[k];
+                    topk_weights[base + k] = rw;
                 }
             }
-            device ushort4* id4 = (device ushort4*)(topk_ids + base);
-            id4[0] = ushort4(chosen_id[0], chosen_id[1], chosen_id[2], chosen_id[3]);
-            id4[1] = ushort4(chosen_id[4], chosen_id[5], chosen_id[6], chosen_id[7]);
-            device float4* w4 = (device float4*)(topk_weights + base);
-            w4[0] = float4(rw[0], rw[1], rw[2], rw[3]);
-            w4[1] = float4(rw[4], rw[5], rw[6], rw[7]);
         }
     }
-    // For M <= 32, topk_ids/topk_weights are cached in TG-SRAM -> pure TG barrier (zero device L1 flush!).
-    // For M > 32, device barrier ensures topk_ids/topk_weights are visible to all 256 scatter threads.
+    // For M <= 32 (total_slots <= 256), topk_ids/topk_weights are cached in TG-SRAM -> pure TG barrier.
+    // Otherwise, device barrier ensures topk_ids/topk_weights are visible to all 256 scatter threads.
     if (use_tg_cache) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
     } else {
@@ -498,8 +629,223 @@ kernel void hm_moe_topk8_dedup_sort(
         const uint e = use_tg_cache ? uint(tg_topk_ids[s]) : uint(topk_ids[s]);
         if (e < 256u) {
             const uint dst = atomic_fetch_add_explicit(&write_pos[e], 1u, memory_order_relaxed);
-            sorted_tok_slot[dst] = s;
+            sorted_tok_slot[dst] = hm_encode_tok_slot(s, top_k);
             sorted_weights[dst] = use_tg_cache ? tg_topk_weights[s] : topk_weights[s];
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1C. Multi-TG Parallel MoE Router Softmax + Top-K (for M > 32 Prefill!)
+//     Grid: ((M + 7) / 8, 1, 1), TG: (256, 1, 1) (8 simdgroups -> m = tgid * 8 + sgid)
+//     Exact FP32 softmax + top-K (K = min(a.top_k, 8)) + L1 BF16 renorm, 0-ULP match with 1B!
+// ----------------------------------------------------------------------------
+kernel void hm_moe_topk_softmax_parallel(
+    const device float* router_logits [[buffer(0)]],
+    device ushort* topk_ids [[buffer(1)]],
+    device float* topk_weights [[buffer(2)]],
+    constant MoeSortArgs& a [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint m = tgid * 8u + sgid;
+    if (m >= a.M) return;
+
+    const uint K = min(a.top_k, 8u);
+    if (K == 0u) return;
+
+    const device float* lg = router_logits + size_t(m) * size_t(a.num_experts);
+    float vals[8];
+    float local_max = -INFINITY;
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        uint e = lane + i * 32u;
+        float v = (e < a.num_experts) ? lg[e] : -INFINITY;
+        vals[i] = v;
+        local_max = fmax(local_max, v);
+    }
+    const float global_max = simd_max(local_max);
+
+    float local_sum = 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        uint e = lane + i * 32u;
+        float p = (e < a.num_experts) ? exp(vals[i] - global_max) : 0.0f;
+        vals[i] = p;
+        local_sum += p;
+    }
+    const float total_p = simd_sum(local_sum);
+    const float inv_sum = (total_p > 0.0f) ? (1.0f / total_p) : 0.0f;
+    #pragma unroll
+    for (uint i = 0u; i < 8u; ++i) vals[i] *= inv_sum;
+
+    const uint max_e = min(a.num_experts, 256u);
+    ushort chosen_id[8];
+    float chosen_w[8];
+    float w_sum = 0.0f;
+
+    for (uint r = 0u; r < K; ++r) {
+        float lmax = -1.0f;
+        uint le = 9999u;
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            uint e = lane + i * 32u;
+            if (e < max_e && (vals[i] > lmax || (vals[i] == lmax && e < le))) {
+                lmax = vals[i];
+                le = e;
+            }
+        }
+        float gmax = simd_max(lmax);
+        uint cand_e = (lmax == gmax) ? le : 9999u;
+        uint win_e = simd_min(cand_e);
+        if (win_e >= max_e) {
+            win_e = (max_e > 0u) ? (r % max_e) : 0u;
+            gmax = 0.0f;
+        }
+        #pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            if (lane + i * 32u == win_e) vals[i] = -2.0f;
+        }
+        if (lane == 0u) {
+            chosen_id[r] = ushort(win_e);
+            chosen_w[r] = gmax;
+            w_sum += gmax;
+        }
+    }
+
+    if (lane == 0u) {
+        const float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
+        const size_t base = size_t(m) * size_t(K);
+        if (K == 8u) {
+            float rw[8];
+            #pragma unroll
+            for (uint r = 0u; r < 8u; ++r) {
+                rw[r] = float(bfloat(chosen_w[r] * inv_w));
+            }
+            device ushort4* id4 = (device ushort4*)(topk_ids + base);
+            id4[0] = ushort4(chosen_id[0], chosen_id[1], chosen_id[2], chosen_id[3]);
+            id4[1] = ushort4(chosen_id[4], chosen_id[5], chosen_id[6], chosen_id[7]);
+            device float4* w4 = (device float4*)(topk_weights + base);
+            w4[0] = float4(rw[0], rw[1], rw[2], rw[3]);
+            w4[1] = float4(rw[4], rw[5], rw[6], rw[7]);
+        } else {
+            for (uint r = 0u; r < K; ++r) {
+                topk_ids[base + r] = chosen_id[r];
+                topk_weights[base + r] = float(bfloat(chosen_w[r] * inv_w));
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 1D. Single-TG Histogram + Prefix Sum + GEMV/NAX Partition + Scatter from Top-K
+//     Paired with hm_moe_topk_softmax_parallel for M > 32 Prefill!
+//     Grid: (1, 1, 1), TG: (256, 1, 1) — exact match with hm_moe_topk8_dedup_sort!
+// ----------------------------------------------------------------------------
+kernel void hm_moe_dedup_scatter_from_topk(
+    const device ushort* topk_ids [[buffer(0)]],
+    const device float* topk_weights [[buffer(1)]],
+    device uint* expert_offsets [[buffer(2)]],
+    device uint* sorted_tok_slot [[buffer(3)]],
+    device float* sorted_weights [[buffer(4)]],
+    device uint* active_gemv_ids [[buffer(5)]],
+    device uint* active_nax_ids [[buffer(6)]],
+    device uint* indirect_args [[buffer(7)]],
+    constant MoeSortArgs& a [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup atomic_uint counts[256];
+    threadgroup atomic_uint write_pos[256];
+    threadgroup uint sg_off_tot[8];
+    threadgroup uint sg_gemv_tot[8];
+    threadgroup uint sg_nax_tot[8];
+    threadgroup uint sg_nax_max[8];
+
+    const uint K = min(a.top_k, 8u);
+    const uint total_slots = a.M * K;
+
+    if (tid < 256u) {
+        atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint s = tid; s < total_slots; s += 256u) {
+        const uint e = uint(topk_ids[s]);
+        if (e < 256u) {
+            atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Parallel 256-thread 2-level simdgroup exclusive prefix sum + active expert compaction + indirect args
+    const uint c = atomic_load_explicit(&counts[tid], memory_order_relaxed);
+    const uint is_gemv = (c > 0u && c < a.nax_thresh) ? 1u : 0u;
+    const uint is_nax  = (c > 0u && c >= a.nax_thresh) ? 1u : 0u;
+    const uint nax_c   = (is_nax != 0u) ? c : 0u;
+
+    const uint off_in_sg  = simd_prefix_exclusive_sum(c);
+    const uint gemv_in_sg = simd_prefix_exclusive_sum(is_gemv);
+    const uint nax_in_sg  = simd_prefix_exclusive_sum(is_nax);
+    const uint sg_max_v   = simd_max(nax_c);
+
+    if (lane == 31u) {
+        sg_off_tot[sgid]  = off_in_sg + c;
+        sg_gemv_tot[sgid] = gemv_in_sg + is_gemv;
+        sg_nax_tot[sgid]  = nax_in_sg + is_nax;
+        sg_nax_max[sgid]  = sg_max_v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgid == 0u) {
+        const uint v_off  = (lane < 8u) ? sg_off_tot[lane]  : 0u;
+        const uint v_gemv = (lane < 8u) ? sg_gemv_tot[lane] : 0u;
+        const uint v_nax  = (lane < 8u) ? sg_nax_tot[lane]  : 0u;
+        const uint v_max  = (lane < 8u) ? sg_nax_max[lane]  : 0u;
+
+        const uint p_off  = simd_prefix_exclusive_sum(v_off);
+        const uint p_gemv = simd_prefix_exclusive_sum(v_gemv);
+        const uint p_nax  = simd_prefix_exclusive_sum(v_nax);
+        const uint g_max  = simd_max(v_max);
+
+        if (lane < 8u) {
+            sg_off_tot[lane]  = p_off;
+            sg_gemv_tot[lane] = p_gemv;
+            sg_nax_tot[lane]  = p_nax;
+        }
+        if (lane == 7u) {
+            const uint total_acc  = p_off + v_off;
+            const uint total_gemv = p_gemv + v_gemv;
+            const uint total_nax  = p_nax + v_nax;
+            expert_offsets[256] = total_acc;
+            const uint bm = (a.nax_bm == 16u) ? 16u : 64u;
+            const uint max_mtiles = (bm == 16u) ? ((g_max + 15u) >> 4u) : ((g_max + 63u) >> 6u);
+            indirect_args[0]  = (a.inter + 3u) >> 2u;   indirect_args[1]  = 1u;         indirect_args[2]  = total_gemv;
+            indirect_args[3]  = (a.hidden + 7u) >> 3u;  indirect_args[4]  = 1u;         indirect_args[5]  = total_gemv;
+            indirect_args[6]  = (a.inter + 63u) >> 6u;  indirect_args[7]  = max_mtiles; indirect_args[8]  = total_nax;
+            indirect_args[9]  = (a.hidden + 63u) >> 6u; indirect_args[10] = max_mtiles; indirect_args[11] = total_nax;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint my_off = sg_off_tot[sgid] + off_in_sg;
+    expert_offsets[tid] = my_off;
+    atomic_store_explicit(&write_pos[tid], my_off, memory_order_relaxed);
+    if (is_gemv != 0u) {
+        active_gemv_ids[sg_gemv_tot[sgid] + gemv_in_sg] = tid;
+    } else if (is_nax != 0u) {
+        active_nax_ids[sg_nax_tot[sgid] + nax_in_sg] = tid;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint s = tid; s < total_slots; s += 256u) {
+        const uint e = uint(topk_ids[s]);
+        if (e < 256u) {
+            const uint dst = atomic_fetch_add_explicit(&write_pos[e], 1u, memory_order_relaxed);
+            sorted_tok_slot[dst] = hm_encode_tok_slot(s, K);
+            sorted_weights[dst] = topk_weights[s];
         }
     }
 }
@@ -674,7 +1020,8 @@ kernel void hm_moe_dedup_sort(
 
     const uint sgid = tid >> 5u;
     const uint lane = tid & 31u;
-    const uint total_slots = a.M * a.top_k;
+    const uint K = min(a.top_k, 8u);
+    const uint total_slots = a.M * K;
     if (tid < 256u) {
         atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
     }
@@ -752,22 +1099,23 @@ kernel void hm_moe_dedup_sort(
         uint e = uint(topk_ids[s]);
         if (e < 256u) {
             uint dst = atomic_fetch_add_explicit(&write_pos[e], 1u, memory_order_relaxed);
-            sorted_tok_slot[dst] = s;
+            sorted_tok_slot[dst] = hm_encode_tok_slot(s, K);
             sorted_weights[dst] = topk_weights[s];
         }
     }
 }
 
 // ----------------------------------------------------------------------------
-// 3a. Fused gate+up+SiLU GEMV per Active Expert (Affine 6b or Affine 8b)
+// 3a. Fused gate+up+SiLU GEMV per Active Expert (v1 6b/8b + HMQ v2 Full 6b / Lite 4b)
 //     Launched via indirect dispatch: Grid = (inter/4, 1, n_active_gemv) -> ZERO idle TGs!
 //     Pure SSA registers (0 stack allocas!), pre-issued Gate & Up cold DRAM loads,
 //     32-bit packed scale/bias load, 0-ULP bit-exact parity between cnt == 1 and cnt > 1!
 // ----------------------------------------------------------------------------
-template <bool IS_6B>
+template <int FMT>
 static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
     const device bfloat* X,
     const device uint* W_q,
+    const device uint* W_delta,
     const device HmScaleBias* W_sb,
     const device uint* expert_offsets,
     const device uint* sorted_tok_slot,
@@ -787,7 +1135,10 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
 
     const uint K = a.hidden;
     const uint n_grp = K >> 6u;
-    const uint row_stride_u32 = IS_6B ? (n_grp * 12u) : (n_grp * 16u);
+    const uint row_stride_u32 = (FMT == HM_MOE_FMT_A6_V1) ? (n_grp * 12u)
+                              : (FMT == HM_MOE_FMT_A8_V1) ? (n_grp * 16u)
+                                                          : (n_grp * 8u);
+    const uint delta_stride_u32 = n_grp * 4u;
     const size_t exp_rows = size_t(2u * a.inter);
 
     const size_t gate_row_idx = size_t(e) * exp_rows + size_t(r);
@@ -795,6 +1146,8 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
 
     const device uint* wg_row = W_q + gate_row_idx * size_t(row_stride_u32);
     const device uint* wu_row = W_q + up_row_idx   * size_t(row_stride_u32);
+    const device uint* dg_row = (FMT == HM_MOE_FMT_A6_PROG) ? (W_delta + gate_row_idx * size_t(delta_stride_u32)) : nullptr;
+    const device uint* du_row = (FMT == HM_MOE_FMT_A6_PROG) ? (W_delta + up_row_idx   * size_t(delta_stride_u32)) : nullptr;
     const device uint* sbg_u32_row = (const device uint*)(W_sb + gate_row_idx * size_t(n_grp));
     const device uint* sbu_u32_row = (const device uint*)(W_sb + up_row_idx   * size_t(n_grp));
 
@@ -815,7 +1168,7 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
                 const uint sbg_u32 = sbg_u32_row[g];
                 const uint sbu_u32 = sbu_u32_row[g];
 
-                if constexpr (IS_6B) {
+                if constexpr (FMT == HM_MOE_FMT_A6_V1) {
                     const device uint* grp_g = wg_row + g * 12u;
                     const device uint* grp_u = wu_row + g * 12u;
                     const uint2 lo_g = *(const device uint2*)(grp_g + lane_in_grp * 2u);
@@ -832,7 +1185,7 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
                     const float2 sbu = hm_unpack_sb_u32(sbu_u32);
                     const HmW16 wu = hm_unpack_affine6_16_w16(lo_u, hi_u, sbu.x, sbu.y);
                     ua += hm_dot_bf16_16_w16(x_lo, x_hi, wu);
-                } else {
+                } else if constexpr (FMT == HM_MOE_FMT_A8_V1) {
                     const uint4 raw_g = ((const device uint4*)(wg_row + g * 16u))[lane_in_grp];
                     const uint4 raw_u = ((const device uint4*)(wu_row + g * 16u))[lane_in_grp];
                     const uint4 x_lo = *(const device uint4*)(x0 + k0);
@@ -844,6 +1197,35 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
 
                     const float2 sbu = hm_unpack_sb_u32(sbu_u32);
                     const HmW16 wu = hm_unpack_affine8_16_w16(raw_u, sbu.x, sbu.y);
+                    ua += hm_dot_bf16_16_w16(x_lo, x_hi, wu);
+                } else if constexpr (FMT == HM_MOE_FMT_A6_PROG) {
+                    const uint2 bg = *(const device uint2*)(wg_row + g * 8u + lane_in_grp * 2u);
+                    const uint  dg = (dg_row + g * 4u)[lane_in_grp];
+                    const uint2 bu = *(const device uint2*)(wu_row + g * 8u + lane_in_grp * 2u);
+                    const uint  du = (du_row + g * 4u)[lane_in_grp];
+                    const uint4 x_lo = *(const device uint4*)(x0 + k0);
+                    const uint4 x_hi = *(const device uint4*)(x0 + k0 + 8u);
+
+                    const float2 sbg = hm_unpack_sb_u32(sbg_u32);
+                    const HmW16 wg = hm_unpack_affine6_prog_16_w16(bg, dg, sbg.x, sbg.y);
+                    ga += hm_dot_bf16_16_w16(x_lo, x_hi, wg);
+
+                    const float2 sbu = hm_unpack_sb_u32(sbu_u32);
+                    const HmW16 wu = hm_unpack_affine6_prog_16_w16(bu, du, sbu.x, sbu.y);
+                    ua += hm_dot_bf16_16_w16(x_lo, x_hi, wu);
+                } else {
+                    // HM_MOE_FMT_A4_PROG: Lite 4-bit base-only (ZERO W_delta reads!)
+                    const uint2 bg = *(const device uint2*)(wg_row + g * 8u + lane_in_grp * 2u);
+                    const uint2 bu = *(const device uint2*)(wu_row + g * 8u + lane_in_grp * 2u);
+                    const uint4 x_lo = *(const device uint4*)(x0 + k0);
+                    const uint4 x_hi = *(const device uint4*)(x0 + k0 + 8u);
+
+                    const float2 sbg = hm_unpack_sb_u32(sbg_u32);
+                    const HmW16 wg = hm_unpack_affine4_prog_16_w16(bg, 4.0f * sbg.x, fma(1.5f, sbg.x, sbg.y));
+                    ga += hm_dot_bf16_16_w16(x_lo, x_hi, wg);
+
+                    const float2 sbu = hm_unpack_sb_u32(sbu_u32);
+                    const HmW16 wu = hm_unpack_affine4_prog_16_w16(bu, 4.0f * sbu.x, fma(1.5f, sbu.x, sbu.y));
                     ua += hm_dot_bf16_16_w16(x_lo, x_hi, wu);
                 }
             }
@@ -871,7 +1253,7 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
                 const uint sbg_u32 = sbg_u32_row[g];
                 const uint sbu_u32 = sbu_u32_row[g];
 
-                if constexpr (IS_6B) {
+                if constexpr (FMT == HM_MOE_FMT_A6_V1) {
                     const device uint* grp_g = wg_row + g * 12u;
                     const device uint* grp_u = wu_row + g * 12u;
                     const uint2 lo_g = *(const device uint2*)(grp_g + lane_in_grp * 2u);
@@ -892,7 +1274,7 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
                     if (ntok > 1u) u1 += hm_dot_bf16_16_ptr(x1 + k0, wu);
                     if (ntok > 2u) u2 += hm_dot_bf16_16_ptr(x2 + k0, wu);
                     if (ntok > 3u) u3 += hm_dot_bf16_16_ptr(x3 + k0, wu);
-                } else {
+                } else if constexpr (FMT == HM_MOE_FMT_A8_V1) {
                     const uint4 raw_g = ((const device uint4*)(wg_row + g * 16u))[lane_in_grp];
                     const uint4 raw_u = ((const device uint4*)(wu_row + g * 16u))[lane_in_grp];
 
@@ -905,6 +1287,42 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
 
                     const float2 sbu = hm_unpack_sb_u32(sbu_u32);
                     const HmW16 wu = hm_unpack_affine8_16_w16(raw_u, sbu.x, sbu.y);
+                    u0 += hm_dot_bf16_16_ptr(x0 + k0, wu);
+                    if (ntok > 1u) u1 += hm_dot_bf16_16_ptr(x1 + k0, wu);
+                    if (ntok > 2u) u2 += hm_dot_bf16_16_ptr(x2 + k0, wu);
+                    if (ntok > 3u) u3 += hm_dot_bf16_16_ptr(x3 + k0, wu);
+                } else if constexpr (FMT == HM_MOE_FMT_A6_PROG) {
+                    const uint2 bg = *(const device uint2*)(wg_row + g * 8u + lane_in_grp * 2u);
+                    const uint  dg = (dg_row + g * 4u)[lane_in_grp];
+                    const uint2 bu = *(const device uint2*)(wu_row + g * 8u + lane_in_grp * 2u);
+                    const uint  du = (du_row + g * 4u)[lane_in_grp];
+
+                    const float2 sbg = hm_unpack_sb_u32(sbg_u32);
+                    const HmW16 wg = hm_unpack_affine6_prog_16_w16(bg, dg, sbg.x, sbg.y);
+                    g0 += hm_dot_bf16_16_ptr(x0 + k0, wg);
+                    if (ntok > 1u) g1 += hm_dot_bf16_16_ptr(x1 + k0, wg);
+                    if (ntok > 2u) g2 += hm_dot_bf16_16_ptr(x2 + k0, wg);
+                    if (ntok > 3u) g3 += hm_dot_bf16_16_ptr(x3 + k0, wg);
+
+                    const float2 sbu = hm_unpack_sb_u32(sbu_u32);
+                    const HmW16 wu = hm_unpack_affine6_prog_16_w16(bu, du, sbu.x, sbu.y);
+                    u0 += hm_dot_bf16_16_ptr(x0 + k0, wu);
+                    if (ntok > 1u) u1 += hm_dot_bf16_16_ptr(x1 + k0, wu);
+                    if (ntok > 2u) u2 += hm_dot_bf16_16_ptr(x2 + k0, wu);
+                    if (ntok > 3u) u3 += hm_dot_bf16_16_ptr(x3 + k0, wu);
+                } else {
+                    const uint2 bg = *(const device uint2*)(wg_row + g * 8u + lane_in_grp * 2u);
+                    const uint2 bu = *(const device uint2*)(wu_row + g * 8u + lane_in_grp * 2u);
+
+                    const float2 sbg = hm_unpack_sb_u32(sbg_u32);
+                    const HmW16 wg = hm_unpack_affine4_prog_16_w16(bg, 4.0f * sbg.x, fma(1.5f, sbg.x, sbg.y));
+                    g0 += hm_dot_bf16_16_ptr(x0 + k0, wg);
+                    if (ntok > 1u) g1 += hm_dot_bf16_16_ptr(x1 + k0, wg);
+                    if (ntok > 2u) g2 += hm_dot_bf16_16_ptr(x2 + k0, wg);
+                    if (ntok > 3u) g3 += hm_dot_bf16_16_ptr(x3 + k0, wg);
+
+                    const float2 sbu = hm_unpack_sb_u32(sbu_u32);
+                    const HmW16 wu = hm_unpack_affine4_prog_16_w16(bu, 4.0f * sbu.x, fma(1.5f, sbu.x, sbu.y));
                     u0 += hm_dot_bf16_16_ptr(x0 + k0, wu);
                     if (ntok > 1u) u1 += hm_dot_bf16_16_ptr(x1 + k0, wu);
                     if (ntok > 2u) u2 += hm_dot_bf16_16_ptr(x2 + k0, wu);
@@ -949,7 +1367,8 @@ kernel void hm_moe_gate_up_silu_affine6_gemv(
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    moe_gate_up_silu_gemv_impl<true>(X, W_q, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, tgid, sgid, lane);
+    moe_gate_up_silu_gemv_impl<HM_MOE_FMT_A6_V1>(
+        X, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, tgid, sgid, lane);
 }
 
 kernel void hm_moe_gate_up_silu_affine8_gemv(
@@ -965,7 +1384,45 @@ kernel void hm_moe_gate_up_silu_affine8_gemv(
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    moe_gate_up_silu_gemv_impl<false>(X, W_q, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, tgid, sgid, lane);
+    moe_gate_up_silu_gemv_impl<HM_MOE_FMT_A8_V1>(
+        X, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, tgid, sgid, lane);
+}
+
+// HMQ v2 Full 6-bit Progressive gate+up+SiLU GEMV (0-ULP bit-exact with hm_moe_gate_up_silu_affine6_gemv)
+kernel void hm_moe_gate_up_silu_affine6_prog_gemv(
+    const device bfloat* X [[buffer(0)]],
+    const device uint* W_base [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device uint* active_ids [[buffer(5)]],
+    device bfloat* mid_out [[buffer(6)]],
+    constant MoeExpertArgs& a [[buffer(7)]],
+    const device uint* W_delta [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    moe_gate_up_silu_gemv_impl<HM_MOE_FMT_A6_PROG>(
+        X, W_base, W_delta, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, tgid, sgid, lane);
+}
+
+// HMQ v2 Lite 4-bit Base-Only Progressive gate+up+SiLU GEMV (W_base-only, ZERO W_delta reads!)
+kernel void hm_moe_gate_up_silu_affine4_prog_gemv(
+    const device bfloat* X [[buffer(0)]],
+    const device uint* W_base [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device uint* active_ids [[buffer(5)]],
+    device bfloat* mid_out [[buffer(6)]],
+    constant MoeExpertArgs& a [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    moe_gate_up_silu_gemv_impl<HM_MOE_FMT_A4_PROG>(
+        X, W_base, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, tgid, sgid, lane);
 }
 
 // ----------------------------------------------------------------------------
@@ -976,14 +1433,15 @@ kernel void hm_moe_gate_up_silu_affine8_gemv(
 
 // Cooperative 2-threads-per-row unpack of 64 weights into B_smem[64, 64] using 128-bit uint4 I/O.
 // half_idx == 0 -> weights 0..31, half_idx == 1 -> weights 32..63.
-template <bool IS_6B>
+template <int FMT>
 inline void hm_unpack_row_i8_half(
     const device uint* grp_u32,
+    const device uint* delta_grp_u32,
     uint half_idx,
     threadgroup int8_t* dst32
 ) {
     threadgroup uint4* dst4 = (threadgroup uint4*)dst32;
-    if constexpr (IS_6B) {
+    if constexpr (FMT == HM_MOE_FMT_A6_V1) {
         const uint4 lo4 = *(const device uint4*)(grp_u32 + half_idx * 4u);
         const uint hi_base = 8u + half_idx * 2u;
         const uint hi0 = grp_u32[hi_base + 0u];
@@ -1012,18 +1470,58 @@ inline void hm_unpack_row_i8_half(
         }
         dst4[0] = uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
         dst4[1] = uint4(out_w[4], out_w[5], out_w[6], out_w[7]);
-    } else {
+    } else if constexpr (FMT == HM_MOE_FMT_A8_V1) {
         const device uint4* src4 = (const device uint4*)grp_u32 + half_idx * 2u;
         const uint4 mask = uint4(0x80808080u);
         dst4[0] = src4[0] ^ mask;
         dst4[1] = src4[1] ^ mask;
+    } else if constexpr (FMT == HM_MOE_FMT_A6_PROG) {
+        const uint4 hi4 = *(const device uint4*)(grp_u32 + half_idx * 4u);
+        const uint2 lo2 = *(const device uint2*)(delta_grp_u32 + half_idx * 2u);
+
+        const uint hi_arr[4] = { hi4.x, hi4.y, hi4.z, hi4.w };
+        const uint lo_arr[4] = { lo2.x & 0xFFFFu, lo2.x >> 16u, lo2.y & 0xFFFFu, lo2.y >> 16u };
+
+        uint out_w[8];
+        #pragma unroll
+        for (uint w = 0u; w < 4u; ++w) {
+            const uint hi = hi_arr[w];
+            const uint lo = lo_arr[w];
+            const char4 c0 = char4(
+                int8_t(int((((hi >>  0u) & 0xFu) << 2u) | ((lo >>  0u) & 0x3u)) - 32),
+                int8_t(int((((hi >>  4u) & 0xFu) << 2u) | ((lo >>  2u) & 0x3u)) - 32),
+                int8_t(int((((hi >>  8u) & 0xFu) << 2u) | ((lo >>  4u) & 0x3u)) - 32),
+                int8_t(int((((hi >> 12u) & 0xFu) << 2u) | ((lo >>  6u) & 0x3u)) - 32));
+            const char4 c1 = char4(
+                int8_t(int((((hi >> 16u) & 0xFu) << 2u) | ((lo >>  8u) & 0x3u)) - 32),
+                int8_t(int((((hi >> 20u) & 0xFu) << 2u) | ((lo >> 10u) & 0x3u)) - 32),
+                int8_t(int((((hi >> 24u) & 0xFu) << 2u) | ((lo >> 12u) & 0x3u)) - 32),
+                int8_t(int((((hi >> 28u) & 0xFu) << 2u) | ((lo >> 14u) & 0x3u)) - 32));
+            out_w[w * 2u + 0u] = as_type<uint>(c0);
+            out_w[w * 2u + 1u] = as_type<uint>(c1);
+        }
+        dst4[0] = uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
+        dst4[1] = uint4(out_w[4], out_w[5], out_w[6], out_w[7]);
+    } else {
+        // HM_MOE_FMT_A4_PROG: Lite 4-bit base-only (hi4 in [0..15] directly as int8_t, ZERO delta reads!)
+        const uint4 hi4 = *(const device uint4*)(grp_u32 + half_idx * 4u);
+        const uint2 p0 = hm_prog4_unpack_8_i8(hi4.x);
+        const uint2 p1 = hm_prog4_unpack_8_i8(hi4.y);
+        const uint2 p2 = hm_prog4_unpack_8_i8(hi4.z);
+        const uint2 p3 = hm_prog4_unpack_8_i8(hi4.w);
+        dst4[0] = uint4(p0.x, p0.y, p1.x, p1.y);
+        dst4[1] = uint4(p2.x, p2.y, p3.x, p3.y);
     }
 }
 
-// All 128 threads load B_smem[64, 64] & precomputed sb_w[64] = {scale, Z*scale + bias} with OOB guard.
-template <bool IS_6B>
+// All 128 threads load B_smem[64, 64] & precomputed sb_w[64] with OOB guard:
+//   - v1 6b / prog6: sb_w = { scale, 32*scale + bias }    (q_i8 = q - 32)
+//   - v1 8b:         sb_w = { scale, 128*scale + bias }   (q_i8 = q - 128)
+//   - lite 4b:       sb_w = { 4*scale, 1.5*scale + bias } (q_i8 = hi4 in [0..15], zero offset = 0!)
+template <int FMT>
 inline void hm_load_b_tile_i8(
     const device uint* W_q,
+    const device uint* W_delta,
     const device HmScaleBias* W_sb,
     size_t base_row,
     uint n0,
@@ -1031,22 +1529,32 @@ inline void hm_load_b_tile_i8(
     uint g,
     uint n_grp,
     uint row_stride_u32,
-    float weight_zero_offset,
+    uint delta_stride_u32,
     threadgroup int8_t* B_smem,
     threadgroup float2* sb_w,
     uint tid
 ) {
     constexpr uint BK = 64u;
+    constexpr uint kGrpU32 = (FMT == HM_MOE_FMT_A6_V1) ? 12u
+                           : (FMT == HM_MOE_FMT_A8_V1) ? 16u : 8u;
     const uint ln = tid >> 1u;       // 0..63
     const uint half_idx = tid & 1u;  // 0 or 1
     threadgroup int8_t* dst32 = B_smem + ln * BK + half_idx * 32u;
     if (n0 + ln < n_limit) {
         const size_t row_idx = base_row + size_t(n0 + ln);
-        const device uint* grp = W_q + row_idx * size_t(row_stride_u32) + size_t(g) * (IS_6B ? 12u : 16u);
-        hm_unpack_row_i8_half<IS_6B>(grp, half_idx, dst32);
+        const device uint* grp = W_q + row_idx * size_t(row_stride_u32) + size_t(g) * kGrpU32;
+        const device uint* d_grp = (FMT == HM_MOE_FMT_A6_PROG)
+            ? (W_delta + row_idx * size_t(delta_stride_u32) + size_t(g) * 4u)
+            : nullptr;
+        hm_unpack_row_i8_half<FMT>(grp, d_grp, half_idx, dst32);
         if (half_idx == 0u) {
             const float2 sb = hm_unpack_sb(W_sb[row_idx * size_t(n_grp) + g]);
-            sb_w[ln] = float2(sb.x, fma(weight_zero_offset, sb.x, sb.y));
+            if constexpr (FMT == HM_MOE_FMT_A4_PROG) {
+                sb_w[ln] = float2(4.0f * sb.x, fma(1.5f, sb.x, sb.y));
+            } else {
+                constexpr float kZ = (FMT == HM_MOE_FMT_A8_V1) ? 128.0f : 32.0f;
+                sb_w[ln] = float2(sb.x, fma(kZ, sb.x, sb.y));
+            }
         }
     } else {
         threadgroup uint4* dst4 = (threadgroup uint4*)dst32;
@@ -1255,13 +1763,14 @@ struct MoeNaxSmem {
     float rw_cache[BM];
 };
 
-template <bool IS_6B, int BM, bool PREQ_X>
+template <int FMT, int BM, bool PREQ_X>
 inline void moe_gate_up_silu_nax_i8_impl(
     const device bfloat* X_bf16,
     const device int8_t* X_i8,
     const device float* S_a_buf,
     const device float* Sum_a_buf,
     const device uint* W_q,
+    const device uint* W_delta,
     const device HmScaleBias* W_sb,
     const device uint* expert_offsets,
     const device uint* sorted_tok_slot,
@@ -1274,7 +1783,6 @@ inline void moe_gate_up_silu_nax_i8_impl(
 ) {
     constexpr int BN = 64;
     constexpr int BK = 64;
-    constexpr float kWeightZeroOffset = IS_6B ? 32.0f : 128.0f;
 
     const uint e = active_ids[tgid.z];
     const uint off = expert_offsets[e];
@@ -1287,7 +1795,10 @@ inline void moe_gate_up_silu_nax_i8_impl(
 
     const uint K = a.hidden;
     const uint n_grp = K >> 6u;
-    const uint row_stride_u32 = IS_6B ? (n_grp * 12u) : (n_grp * 16u);
+    const uint row_stride_u32 = (FMT == HM_MOE_FMT_A6_V1) ? (n_grp * 12u)
+                              : (FMT == HM_MOE_FMT_A8_V1) ? (n_grp * 16u)
+                                                          : (n_grp * 8u);
+    const uint delta_stride_u32 = n_grp * 4u;
     const size_t exp_base_row = size_t(e) * size_t(2u * a.inter);
 
     threadgroup int8_t* A_smem = (threadgroup int8_t*)sm.A_u4;
@@ -1328,8 +1839,8 @@ inline void moe_gate_up_silu_nax_i8_impl(
         } else {
             hm_quantize_a_tile_bf16_to_i8<BM, true>(X_bf16, tok_cache, off, m0, cnt, K, k0, A_smem, a_meta, tid);
         }
-        hm_load_b_tile_i8<IS_6B>(W_q, W_sb, exp_base_row, n0, a.inter, g, n_grp, row_stride_u32,
-                                 kWeightZeroOffset, B_smem, sb_w, tid);
+        hm_load_b_tile_i8<FMT>(W_q, W_delta, W_sb, exp_base_row, n0, a.inter, g, n_grp,
+                               row_stride_u32, delta_stride_u32, B_smem, sb_w, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // Pass 1: Gate matmul on 122-TOPS int8 NAX
@@ -1346,8 +1857,8 @@ inline void moe_gate_up_silu_nax_i8_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // 2. All 128 threads cooperatively unpack Up weights into B_smem (A_smem stays hot in TG-SRAM!)
-        hm_load_b_tile_i8<IS_6B>(W_q, W_sb, exp_base_row + size_t(a.inter), n0, a.inter, g, n_grp, row_stride_u32,
-                                 kWeightZeroOffset, B_smem, sb_w, tid);
+        hm_load_b_tile_i8<FMT>(W_q, W_delta, W_sb, exp_base_row + size_t(a.inter), n0, a.inter, g, n_grp,
+                               row_stride_u32, delta_stride_u32, B_smem, sb_w, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // Pass 2: Up matmul on 122-TOPS int8 NAX
@@ -1392,8 +1903,8 @@ kernel void hm_moe_gate_up_silu_affine6_nax_i8(
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup MoeNaxSmem<64> sm;
-    moe_gate_up_silu_nax_i8_impl<true, 64, false>(
-        X, nullptr, nullptr, nullptr, W_q, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
+    moe_gate_up_silu_nax_i8_impl<HM_MOE_FMT_A6_V1, 64, false>(
+        X, nullptr, nullptr, nullptr, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
 }
 
 kernel void hm_moe_gate_up_silu_affine8_nax_i8(
@@ -1409,8 +1920,8 @@ kernel void hm_moe_gate_up_silu_affine8_nax_i8(
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup MoeNaxSmem<64> sm;
-    moe_gate_up_silu_nax_i8_impl<false, 64, false>(
-        X, nullptr, nullptr, nullptr, W_q, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
+    moe_gate_up_silu_nax_i8_impl<HM_MOE_FMT_A8_V1, 64, false>(
+        X, nullptr, nullptr, nullptr, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
 }
 
 // Pre-quantized X_i8 NAX kernels (eliminate 8x redundant per-N-tile re-quantization of X!)
@@ -1429,8 +1940,8 @@ kernel void hm_moe_gate_up_silu_affine6_nax_i8_preq(
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup MoeNaxSmem<64> sm;
-    moe_gate_up_silu_nax_i8_impl<true, 64, true>(
-        nullptr, X_i8, S_a, Sum_a, W_q, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
+    moe_gate_up_silu_nax_i8_impl<HM_MOE_FMT_A6_V1, 64, true>(
+        nullptr, X_i8, S_a, Sum_a, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
 }
 
 kernel void hm_moe_gate_up_silu_affine8_nax_i8_preq(
@@ -1448,8 +1959,8 @@ kernel void hm_moe_gate_up_silu_affine8_nax_i8_preq(
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup MoeNaxSmem<64> sm;
-    moe_gate_up_silu_nax_i8_impl<false, 64, true>(
-        nullptr, X_i8, S_a, Sum_a, W_q, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
+    moe_gate_up_silu_nax_i8_impl<HM_MOE_FMT_A8_V1, 64, true>(
+        nullptr, X_i8, S_a, Sum_a, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
 }
 
 kernel void hm_moe_gate_up_silu_affine6_nax_i8_preq_m16(
@@ -1467,8 +1978,8 @@ kernel void hm_moe_gate_up_silu_affine6_nax_i8_preq_m16(
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup MoeNaxSmem<16> sm;
-    moe_gate_up_silu_nax_i8_impl<true, 16, true>(
-        nullptr, X_i8, S_a, Sum_a, W_q, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
+    moe_gate_up_silu_nax_i8_impl<HM_MOE_FMT_A6_V1, 16, true>(
+        nullptr, X_i8, S_a, Sum_a, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
 }
 
 kernel void hm_moe_gate_up_silu_affine8_nax_i8_preq_m16(
@@ -1486,8 +1997,88 @@ kernel void hm_moe_gate_up_silu_affine8_nax_i8_preq_m16(
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup MoeNaxSmem<16> sm;
-    moe_gate_up_silu_nax_i8_impl<false, 16, true>(
-        nullptr, X_i8, S_a, Sum_a, W_q, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
+    moe_gate_up_silu_nax_i8_impl<HM_MOE_FMT_A8_V1, 16, true>(
+        nullptr, X_i8, S_a, Sum_a, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
+}
+
+// HMQ v2 Full 6-bit Progressive Pre-quantized X_i8 NAX kernels (BM=64: 9.5 KiB, BM=16: 5.75 KiB TG-SRAM!)
+kernel void hm_moe_gate_up_silu_affine6_prog_nax_i8_preq(
+    const device int8_t* X_i8 [[buffer(0)]],
+    const device uint* W_base [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device uint* active_ids [[buffer(5)]],
+    device bfloat* mid_out [[buffer(6)]],
+    const device float* S_a [[buffer(7)]],
+    const device float* Sum_a [[buffer(8)]],
+    constant MoeExpertArgs& a [[buffer(9)]],
+    const device uint* W_delta [[buffer(10)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup MoeNaxSmem<64> sm;
+    moe_gate_up_silu_nax_i8_impl<HM_MOE_FMT_A6_PROG, 64, true>(
+        nullptr, X_i8, S_a, Sum_a, W_base, W_delta, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
+}
+
+kernel void hm_moe_gate_up_silu_affine6_prog_nax_i8_preq_m16(
+    const device int8_t* X_i8 [[buffer(0)]],
+    const device uint* W_base [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device uint* active_ids [[buffer(5)]],
+    device bfloat* mid_out [[buffer(6)]],
+    const device float* S_a [[buffer(7)]],
+    const device float* Sum_a [[buffer(8)]],
+    constant MoeExpertArgs& a [[buffer(9)]],
+    const device uint* W_delta [[buffer(10)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup MoeNaxSmem<16> sm;
+    moe_gate_up_silu_nax_i8_impl<HM_MOE_FMT_A6_PROG, 16, true>(
+        nullptr, X_i8, S_a, Sum_a, W_base, W_delta, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
+}
+
+// HMQ v2 Lite 4-bit Base-Only Progressive Pre-quantized X_i8 NAX kernels (W_base-only, ZERO W_delta reads!)
+kernel void hm_moe_gate_up_silu_affine4_prog_nax_i8_preq(
+    const device int8_t* X_i8 [[buffer(0)]],
+    const device uint* W_base [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device uint* active_ids [[buffer(5)]],
+    device bfloat* mid_out [[buffer(6)]],
+    const device float* S_a [[buffer(7)]],
+    const device float* Sum_a [[buffer(8)]],
+    constant MoeExpertArgs& a [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup MoeNaxSmem<64> sm;
+    moe_gate_up_silu_nax_i8_impl<HM_MOE_FMT_A4_PROG, 64, true>(
+        nullptr, X_i8, S_a, Sum_a, W_base, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
+}
+
+kernel void hm_moe_gate_up_silu_affine4_prog_nax_i8_preq_m16(
+    const device int8_t* X_i8 [[buffer(0)]],
+    const device uint* W_base [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device uint* active_ids [[buffer(5)]],
+    device bfloat* mid_out [[buffer(6)]],
+    const device float* S_a [[buffer(7)]],
+    const device float* Sum_a [[buffer(8)]],
+    constant MoeExpertArgs& a [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup MoeNaxSmem<16> sm;
+    moe_gate_up_silu_nax_i8_impl<HM_MOE_FMT_A4_PROG, 16, true>(
+        nullptr, X_i8, S_a, Sum_a, W_base, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
 }
 
 // ----------------------------------------------------------------------------
@@ -1498,10 +2089,11 @@ kernel void hm_moe_gate_up_silu_affine8_nax_i8_preq_m16(
 //       - Issues row0 & row1 cold weight + scale/bias loads together (2x DRAM/L2 MLP!)
 //       - Hardware single-cycle simd_sum(), 0 stack allocas, 100% 0-ULP bit-exact!
 // ----------------------------------------------------------------------------
-template <bool IS_6B>
+template <int FMT>
 static inline __attribute__((always_inline)) void moe_down_gemv_impl(
     const device bfloat* mid_in,
     const device uint* W_q,
+    const device uint* W_delta,
     const device HmScaleBias* W_sb,
     const device uint* expert_offsets,
     const device uint* sorted_tok_slot,
@@ -1524,12 +2116,17 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
 
     const uint K = a.inter;
     const uint n_grp = K >> 6u;
-    const uint row_stride_u32 = IS_6B ? (n_grp * 12u) : (n_grp * 16u);
+    const uint row_stride_u32 = (FMT == HM_MOE_FMT_A6_V1) ? (n_grp * 12u)
+                              : (FMT == HM_MOE_FMT_A8_V1) ? (n_grp * 16u)
+                                                          : (n_grp * 8u);
+    const uint delta_stride_u32 = n_grp * 4u;
     const size_t row0_idx = size_t(e) * size_t(a.hidden) + size_t(row0);
     const size_t row1_idx = row0_idx + 1u;
 
     const device uint* w0_row = W_q + row0_idx * size_t(row_stride_u32);
     const device uint* w1_row = W_q + row1_idx * size_t(row_stride_u32);
+    const device uint* d0_row = (FMT == HM_MOE_FMT_A6_PROG) ? (W_delta + row0_idx * size_t(delta_stride_u32)) : nullptr;
+    const device uint* d1_row = (FMT == HM_MOE_FMT_A6_PROG) ? (W_delta + row1_idx * size_t(delta_stride_u32)) : nullptr;
     const device uint* sb0_u32 = (const device uint*)(W_sb + row0_idx * size_t(n_grp));
     const device uint* sb1_u32 = (const device uint*)(W_sb + row1_idx * size_t(n_grp));
     const uint lane_in_grp = lane & 3u;
@@ -1543,7 +2140,7 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
                 const uint g = k0 >> 6u;
                 const uint s0 = sb0_u32[g];
                 const uint s1 = r1_ok ? sb1_u32[g] : 0u;
-                if constexpr (IS_6B) {
+                if constexpr (FMT == HM_MOE_FMT_A6_V1) {
                     const device uint* g0 = w0_row + g * 12u;
                     const device uint* g1 = w1_row + g * 12u;
                     const uint2 lo0 = *(const device uint2*)(g0 + lane_in_grp * 2u);
@@ -1559,7 +2156,7 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
                         const float2 sb1 = hm_unpack_sb_u32(s1);
                         acc1 += hm_dot_bf16_16_w16(x_lo, x_hi, hm_unpack_affine6_16_w16(lo1, hi1, sb1.x, sb1.y));
                     }
-                } else {
+                } else if constexpr (FMT == HM_MOE_FMT_A8_V1) {
                     const uint4 r0 = ((const device uint4*)(w0_row + g * 16u))[lane_in_grp];
                     const uint4 r1 = r1_ok ? ((const device uint4*)(w1_row + g * 16u))[lane_in_grp] : uint4(0u);
                     const uint4 x_lo = *(const device uint4*)(x0 + k0);
@@ -1570,6 +2167,34 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
                     if (r1_ok) {
                         const float2 sb1 = hm_unpack_sb_u32(s1);
                         acc1 += hm_dot_bf16_16_w16(x_lo, x_hi, hm_unpack_affine8_16_w16(r1, sb1.x, sb1.y));
+                    }
+                } else if constexpr (FMT == HM_MOE_FMT_A6_PROG) {
+                    const uint2 b0 = *(const device uint2*)(w0_row + g * 8u + lane_in_grp * 2u);
+                    const uint  d0 = (d0_row + g * 4u)[lane_in_grp];
+                    const uint2 b1 = r1_ok ? *(const device uint2*)(w1_row + g * 8u + lane_in_grp * 2u) : uint2(0u);
+                    const uint  d1 = r1_ok ? (d1_row + g * 4u)[lane_in_grp] : 0u;
+                    const uint4 x_lo = *(const device uint4*)(x0 + k0);
+                    const uint4 x_hi = *(const device uint4*)(x0 + k0 + 8u);
+
+                    const float2 sb0 = hm_unpack_sb_u32(s0);
+                    acc0 += hm_dot_bf16_16_w16(x_lo, x_hi, hm_unpack_affine6_prog_16_w16(b0, d0, sb0.x, sb0.y));
+                    if (r1_ok) {
+                        const float2 sb1 = hm_unpack_sb_u32(s1);
+                        acc1 += hm_dot_bf16_16_w16(x_lo, x_hi, hm_unpack_affine6_prog_16_w16(b1, d1, sb1.x, sb1.y));
+                    }
+                } else {
+                    const uint2 b0 = *(const device uint2*)(w0_row + g * 8u + lane_in_grp * 2u);
+                    const uint2 b1 = r1_ok ? *(const device uint2*)(w1_row + g * 8u + lane_in_grp * 2u) : uint2(0u);
+                    const uint4 x_lo = *(const device uint4*)(x0 + k0);
+                    const uint4 x_hi = *(const device uint4*)(x0 + k0 + 8u);
+
+                    const float2 sb0 = hm_unpack_sb_u32(s0);
+                    acc0 += hm_dot_bf16_16_w16(x_lo, x_hi,
+                        hm_unpack_affine4_prog_16_w16(b0, 4.0f * sb0.x, fma(1.5f, sb0.x, sb0.y)));
+                    if (r1_ok) {
+                        const float2 sb1 = hm_unpack_sb_u32(s1);
+                        acc1 += hm_dot_bf16_16_w16(x_lo, x_hi,
+                            hm_unpack_affine4_prog_16_w16(b1, 4.0f * sb1.x, fma(1.5f, sb1.x, sb1.y)));
                     }
                 }
             }
@@ -1610,7 +2235,7 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
                 const uint4 x3_lo = (ntok > 3u) ? *(const device uint4*)(x3 + k0) : uint4(0u);
                 const uint4 x3_hi = (ntok > 3u) ? *(const device uint4*)(x3 + k0 + 8u) : uint4(0u);
 
-                if constexpr (IS_6B) {
+                if constexpr (FMT == HM_MOE_FMT_A6_V1) {
                     const device uint* g0 = w0_row + g * 12u;
                     const device uint* g1 = w1_row + g * 12u;
                     const uint2 lo0 = *(const device uint2*)(g0 + lane_in_grp * 2u);
@@ -1633,7 +2258,7 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
                         if (ntok > 2u) a12 += hm_dot_bf16_16_w16(x2_lo, x2_hi, w1);
                         if (ntok > 3u) a13 += hm_dot_bf16_16_w16(x3_lo, x3_hi, w1);
                     }
-                } else {
+                } else if constexpr (FMT == HM_MOE_FMT_A8_V1) {
                     const uint4 r0 = ((const device uint4*)(w0_row + g * 16u))[lane_in_grp];
                     const uint4 r1 = r1_ok ? ((const device uint4*)(w1_row + g * 16u))[lane_in_grp] : uint4(0u);
 
@@ -1647,6 +2272,46 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
                     if (r1_ok) {
                         const float2 sb1 = hm_unpack_sb_u32(s1);
                         const HmW16 w1 = hm_unpack_affine8_16_w16(r1, sb1.x, sb1.y);
+                        a10 += hm_dot_bf16_16_w16(x0_lo, x0_hi, w1);
+                        if (ntok > 1u) a11 += hm_dot_bf16_16_w16(x1_lo, x1_hi, w1);
+                        if (ntok > 2u) a12 += hm_dot_bf16_16_w16(x2_lo, x2_hi, w1);
+                        if (ntok > 3u) a13 += hm_dot_bf16_16_w16(x3_lo, x3_hi, w1);
+                    }
+                } else if constexpr (FMT == HM_MOE_FMT_A6_PROG) {
+                    const uint2 b0 = *(const device uint2*)(w0_row + g * 8u + lane_in_grp * 2u);
+                    const uint  d0 = (d0_row + g * 4u)[lane_in_grp];
+                    const uint2 b1 = r1_ok ? *(const device uint2*)(w1_row + g * 8u + lane_in_grp * 2u) : uint2(0u);
+                    const uint  d1 = r1_ok ? (d1_row + g * 4u)[lane_in_grp] : 0u;
+
+                    const float2 sb0 = hm_unpack_sb_u32(s0);
+                    const HmW16 w0 = hm_unpack_affine6_prog_16_w16(b0, d0, sb0.x, sb0.y);
+                    a00 += hm_dot_bf16_16_w16(x0_lo, x0_hi, w0);
+                    if (ntok > 1u) a01 += hm_dot_bf16_16_w16(x1_lo, x1_hi, w0);
+                    if (ntok > 2u) a02 += hm_dot_bf16_16_w16(x2_lo, x2_hi, w0);
+                    if (ntok > 3u) a03 += hm_dot_bf16_16_w16(x3_lo, x3_hi, w0);
+
+                    if (r1_ok) {
+                        const float2 sb1 = hm_unpack_sb_u32(s1);
+                        const HmW16 w1 = hm_unpack_affine6_prog_16_w16(b1, d1, sb1.x, sb1.y);
+                        a10 += hm_dot_bf16_16_w16(x0_lo, x0_hi, w1);
+                        if (ntok > 1u) a11 += hm_dot_bf16_16_w16(x1_lo, x1_hi, w1);
+                        if (ntok > 2u) a12 += hm_dot_bf16_16_w16(x2_lo, x2_hi, w1);
+                        if (ntok > 3u) a13 += hm_dot_bf16_16_w16(x3_lo, x3_hi, w1);
+                    }
+                } else {
+                    const uint2 b0 = *(const device uint2*)(w0_row + g * 8u + lane_in_grp * 2u);
+                    const uint2 b1 = r1_ok ? *(const device uint2*)(w1_row + g * 8u + lane_in_grp * 2u) : uint2(0u);
+
+                    const float2 sb0 = hm_unpack_sb_u32(s0);
+                    const HmW16 w0 = hm_unpack_affine4_prog_16_w16(b0, 4.0f * sb0.x, fma(1.5f, sb0.x, sb0.y));
+                    a00 += hm_dot_bf16_16_w16(x0_lo, x0_hi, w0);
+                    if (ntok > 1u) a01 += hm_dot_bf16_16_w16(x1_lo, x1_hi, w0);
+                    if (ntok > 2u) a02 += hm_dot_bf16_16_w16(x2_lo, x2_hi, w0);
+                    if (ntok > 3u) a03 += hm_dot_bf16_16_w16(x3_lo, x3_hi, w0);
+
+                    if (r1_ok) {
+                        const float2 sb1 = hm_unpack_sb_u32(s1);
+                        const HmW16 w1 = hm_unpack_affine4_prog_16_w16(b1, 4.0f * sb1.x, fma(1.5f, sb1.x, sb1.y));
                         a10 += hm_dot_bf16_16_w16(x0_lo, x0_hi, w1);
                         if (ntok > 1u) a11 += hm_dot_bf16_16_w16(x1_lo, x1_hi, w1);
                         if (ntok > 2u) a12 += hm_dot_bf16_16_w16(x2_lo, x2_hi, w1);
@@ -1713,7 +2378,8 @@ kernel void hm_moe_down_affine6_gemv(
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    moe_down_gemv_impl<true>(mid_in, W_q, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, tgid, sgid, lane);
+    moe_down_gemv_impl<HM_MOE_FMT_A6_V1>(
+        mid_in, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, tgid, sgid, lane);
 }
 
 kernel void hm_moe_down_affine8_gemv(
@@ -1730,16 +2396,57 @@ kernel void hm_moe_down_affine8_gemv(
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    moe_down_gemv_impl<false>(mid_in, W_q, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, tgid, sgid, lane);
+    moe_down_gemv_impl<HM_MOE_FMT_A8_V1>(
+        mid_in, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, tgid, sgid, lane);
+}
+
+// HMQ v2 Full 6-bit Progressive down_proj GEMV (0-ULP bit-exact with hm_moe_down_affine6_gemv)
+kernel void hm_moe_down_affine6_prog_gemv(
+    const device bfloat* mid_in [[buffer(0)]],
+    const device uint* W_base [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device float* sorted_weights [[buffer(5)]],
+    const device uint* active_ids [[buffer(6)]],
+    device bfloat* slot_out [[buffer(7)]],
+    constant MoeExpertArgs& a [[buffer(8)]],
+    const device uint* W_delta [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    moe_down_gemv_impl<HM_MOE_FMT_A6_PROG>(
+        mid_in, W_base, W_delta, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, tgid, sgid, lane);
+}
+
+// HMQ v2 Lite 4-bit Base-Only Progressive down_proj GEMV (W_base-only, ZERO W_delta reads!)
+kernel void hm_moe_down_affine4_prog_gemv(
+    const device bfloat* mid_in [[buffer(0)]],
+    const device uint* W_base [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device float* sorted_weights [[buffer(5)]],
+    const device uint* active_ids [[buffer(6)]],
+    device bfloat* slot_out [[buffer(7)]],
+    constant MoeExpertArgs& a [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    moe_down_gemv_impl<HM_MOE_FMT_A4_PROG>(
+        mid_in, W_base, nullptr, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, tgid, sgid, lane);
 }
 
 // ----------------------------------------------------------------------------
 // 4b. Expert down_proj * routing_weight NAX int8 x int8 (BM=64 and BM=16, indirect dispatch!)
 // ----------------------------------------------------------------------------
-template <bool IS_6B, int BM>
+template <int FMT, int BM>
 inline void moe_down_nax_i8_impl(
     const device bfloat* mid_in,
     const device uint* W_q,
+    const device uint* W_delta,
     const device HmScaleBias* W_sb,
     const device uint* expert_offsets,
     const device uint* sorted_tok_slot,
@@ -1753,7 +2460,6 @@ inline void moe_down_nax_i8_impl(
 ) {
     constexpr int BN = 64;
     constexpr int BK = 64;
-    constexpr float kWeightZeroOffset = IS_6B ? 32.0f : 128.0f;
 
     const uint e = active_ids[tgid.z];
     const uint off = expert_offsets[e];
@@ -1766,7 +2472,10 @@ inline void moe_down_nax_i8_impl(
 
     const uint K = a.inter;
     const uint n_grp = K >> 6u;
-    const uint row_stride_u32 = IS_6B ? (n_grp * 12u) : (n_grp * 16u);
+    const uint row_stride_u32 = (FMT == HM_MOE_FMT_A6_V1) ? (n_grp * 12u)
+                              : (FMT == HM_MOE_FMT_A8_V1) ? (n_grp * 16u)
+                                                          : (n_grp * 8u);
+    const uint delta_stride_u32 = n_grp * 4u;
     const size_t exp_base_row = size_t(e) * size_t(a.hidden);
 
     threadgroup int8_t* A_smem = (threadgroup int8_t*)sm.A_u4;
@@ -1805,8 +2514,8 @@ inline void moe_down_nax_i8_impl(
         const uint k0 = g * uint(BK);
 
         hm_quantize_a_tile_bf16_to_i8<BM, false>(mid_in, orig_slot_cache, off, m0, cnt, K, k0, A_smem, a_meta, tid);
-        hm_load_b_tile_i8<IS_6B>(W_q, W_sb, exp_base_row, n0, a.hidden, g, n_grp, row_stride_u32,
-                                 kWeightZeroOffset, B_smem, sb_w, tid);
+        hm_load_b_tile_i8<FMT>(W_q, W_delta, W_sb, exp_base_row, n0, a.hidden, g, n_grp,
+                               row_stride_u32, delta_stride_u32, B_smem, sb_w, tid);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         op.run(tA, tB, dot_i32);
@@ -1852,7 +2561,8 @@ kernel void hm_moe_down_affine6_nax_i8(
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup MoeNaxSmem<64> sm;
-    moe_down_nax_i8_impl<true, 64>(mid_in, W_q, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, sm, tgid, tid);
+    moe_down_nax_i8_impl<HM_MOE_FMT_A6_V1, 64>(
+        mid_in, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, sm, tgid, tid);
 }
 
 kernel void hm_moe_down_affine8_nax_i8(
@@ -1869,7 +2579,8 @@ kernel void hm_moe_down_affine8_nax_i8(
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup MoeNaxSmem<64> sm;
-    moe_down_nax_i8_impl<false, 64>(mid_in, W_q, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, sm, tgid, tid);
+    moe_down_nax_i8_impl<HM_MOE_FMT_A8_V1, 64>(
+        mid_in, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, sm, tgid, tid);
 }
 
 kernel void hm_moe_down_affine6_nax_i8_m16(
@@ -1886,7 +2597,8 @@ kernel void hm_moe_down_affine6_nax_i8_m16(
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup MoeNaxSmem<16> sm;
-    moe_down_nax_i8_impl<true, 16>(mid_in, W_q, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, sm, tgid, tid);
+    moe_down_nax_i8_impl<HM_MOE_FMT_A6_V1, 16>(
+        mid_in, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, sm, tgid, tid);
 }
 
 kernel void hm_moe_down_affine8_nax_i8_m16(
@@ -1903,12 +2615,91 @@ kernel void hm_moe_down_affine8_nax_i8_m16(
     uint tid [[thread_index_in_threadgroup]]
 ) {
     threadgroup MoeNaxSmem<16> sm;
-    moe_down_nax_i8_impl<false, 16>(mid_in, W_q, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, sm, tgid, tid);
+    moe_down_nax_i8_impl<HM_MOE_FMT_A8_V1, 16>(
+        mid_in, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, sm, tgid, tid);
+}
+
+// HMQ v2 Full 6-bit Progressive down_proj NAX i8 kernels (BM=64: 9.5 KiB, BM=16: 5.75 KiB TG-SRAM!)
+kernel void hm_moe_down_affine6_prog_nax_i8(
+    const device bfloat* mid_in [[buffer(0)]],
+    const device uint* W_base [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device float* sorted_weights [[buffer(5)]],
+    const device uint* active_ids [[buffer(6)]],
+    device bfloat* slot_out [[buffer(7)]],
+    constant MoeExpertArgs& a [[buffer(8)]],
+    const device uint* W_delta [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup MoeNaxSmem<64> sm;
+    moe_down_nax_i8_impl<HM_MOE_FMT_A6_PROG, 64>(
+        mid_in, W_base, W_delta, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, sm, tgid, tid);
+}
+
+kernel void hm_moe_down_affine6_prog_nax_i8_m16(
+    const device bfloat* mid_in [[buffer(0)]],
+    const device uint* W_base [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device float* sorted_weights [[buffer(5)]],
+    const device uint* active_ids [[buffer(6)]],
+    device bfloat* slot_out [[buffer(7)]],
+    constant MoeExpertArgs& a [[buffer(8)]],
+    const device uint* W_delta [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup MoeNaxSmem<16> sm;
+    moe_down_nax_i8_impl<HM_MOE_FMT_A6_PROG, 16>(
+        mid_in, W_base, W_delta, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, sm, tgid, tid);
+}
+
+// HMQ v2 Lite 4-bit Base-Only Progressive down_proj NAX i8 kernels (W_base-only, ZERO W_delta reads!)
+kernel void hm_moe_down_affine4_prog_nax_i8(
+    const device bfloat* mid_in [[buffer(0)]],
+    const device uint* W_base [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device float* sorted_weights [[buffer(5)]],
+    const device uint* active_ids [[buffer(6)]],
+    device bfloat* slot_out [[buffer(7)]],
+    constant MoeExpertArgs& a [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup MoeNaxSmem<64> sm;
+    moe_down_nax_i8_impl<HM_MOE_FMT_A4_PROG, 64>(
+        mid_in, W_base, nullptr, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, sm, tgid, tid);
+}
+
+kernel void hm_moe_down_affine4_prog_nax_i8_m16(
+    const device bfloat* mid_in [[buffer(0)]],
+    const device uint* W_base [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device float* sorted_weights [[buffer(5)]],
+    const device uint* active_ids [[buffer(6)]],
+    device bfloat* slot_out [[buffer(7)]],
+    constant MoeExpertArgs& a [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup MoeNaxSmem<16> sm;
+    moe_down_nax_i8_impl<HM_MOE_FMT_A4_PROG, 16>(
+        mid_in, W_base, nullptr, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, sm, tgid, tid);
 }
 
 // ----------------------------------------------------------------------------
-// 5. Vectorized uint4 Deterministic Gather (k=0..7) + Shared Expert Gate Add
+// 5. Vectorized uint4 Deterministic Gather (k=0..min(top_k,8)-1) + Shared Expert Gate Add
 //    Each thread processes 8 BF16 elements via 128-bit coalesced uint4 I/O!
+//    slot_out is ALWAYS indexed at [(m * 8u + k) * hidden] (matching sorted_tok_slot = (m<<3)|r)
+//    so configurable top_k in 1..8 works bit-exact for ALL M >= 1 with zero integer division!
 //    Grid: ((hidden + 7) / 8, M, 1) threads (also backward-compatible if caller
 //    dispatches hidden threads — extra threads exit immediately).
 // ----------------------------------------------------------------------------
@@ -1925,7 +2716,8 @@ kernel void hm_moe_gather_add_shared(
     const uint d0 = vec_idx << 3u;
     if (d0 >= a.hidden || m >= a.M) return;
 
-    const size_t base = size_t(m) * size_t(a.top_k);
+    const uint K = min(a.top_k, 8u);
+    const size_t base = size_t(m) * 8ul;
     if (((a.hidden & 7u) == 0u) && (d0 + 8u <= a.hidden)) {
         const size_t stride_u4 = size_t(a.hidden >> 3u);
         const device uint4* slot_u4 = (const device uint4*)slot_out;
@@ -1933,7 +2725,7 @@ kernel void hm_moe_gather_add_shared(
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
         float s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
 
-        if (a.top_k == 8u) {
+        if (K == 8u) {
             #pragma unroll
             for (uint k = 0u; k < 8u; ++k) {
                 const uint4 v = slot_u4[(base + k) * stride_u4 + size_t(vec_idx)];
@@ -1947,7 +2739,7 @@ kernel void hm_moe_gather_add_shared(
                 s6 += float(b3.x); s7 += float(b3.y);
             }
         } else {
-            for (uint k = 0u; k < a.top_k; ++k) {
+            for (uint k = 0u; k < K; ++k) {
                 const uint4 v = slot_u4[(base + k) * stride_u4 + size_t(vec_idx)];
                 const bfloat2 b0 = as_type<bfloat2>(v.x);
                 const bfloat2 b1 = as_type<bfloat2>(v.y);
@@ -1985,7 +2777,7 @@ kernel void hm_moe_gather_add_shared(
         const float sg = (a.add_shared != 0u) ? shared_gate[m] : 0.0f;
         for (uint d = d0; d < d_end; ++d) {
             float sum = 0.0f;
-            for (uint k = 0u; k < a.top_k; ++k) {
+            for (uint k = 0u; k < K; ++k) {
                 sum += float(slot_out[(base + k) * size_t(a.hidden) + size_t(d)]);
             }
             if (a.add_shared != 0u) {

@@ -1,5 +1,6 @@
 #include "hm/prefix_cache.hpp"
 #include "hm/json.hpp"
+#include "hm/logging.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +15,7 @@
 #include <functional>
 #include <limits>
 #include <stdexcept>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -650,6 +652,18 @@ Hash256 compute_image_hash(std::span<const uint8_t> image_bytes,
     return compute_image_hash(image_bytes.data(), image_bytes.size(), width, height);
 }
 
+Hash256 compute_profile_root_hash(ModelProfile profile) noexcept {
+    if (profile == ModelProfile::Full) {
+        return Hash256::zero();
+    }
+    static const Hash256 kLiteRoot = []() {
+        Blake3Hasher h;
+        h.update("HM_PROFILE_LITE_V1");
+        return h.finalize();
+    }();
+    return kLiteRoot;
+}
+
 // -----------------------------------------------------------------------------
 // MemoryKvPageStorage
 // -----------------------------------------------------------------------------
@@ -873,6 +887,7 @@ struct PrefixCache::L2Store {
 
     // Parallel F_NOCACHE pread worker pool (created only when L2 is enabled)
     std::unique_ptr<ParallelIoPool> io_pool;
+    int lock_fd = -1;
 
     L2Store(PrefixCache& owner_ref, const PrefixCacheConfig& cfg)
         : owner(owner_ref),
@@ -881,6 +896,50 @@ struct PrefixCache::L2Store {
         if (!enabled) return;
 
         root_dir = expand_cache_dir(cfg.cache_dir);
+        std::filesystem::create_directories(root_dir);
+
+        // Acquire exclusive non-blocking advisory lock so two HeavyMetal processes can never
+        // corrupt segments or index.bin concurrently.
+        if (cfg.lock_cache_dir) {
+            const auto lock_path = root_dir / ".heavymetal.lock";
+            lock_fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0644);
+            if (lock_fd < 0) {
+                const std::string err = std::strerror(errno);
+                if (cfg.fail_on_lock_conflict) {
+                    throw std::runtime_error("Cannot open L2 cache lock file " + lock_path.string() + ": " + err);
+                }
+                log_warn("prefix_cache", "Cannot open L2 lock file " + lock_path.string() + " (" + err + ") — running L1-only");
+                enabled = false;
+                return;
+            }
+            if (::flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+                const int fl_err = errno;
+                char pid_buf[64]{};
+                ssize_t nr = ::pread(lock_fd, pid_buf, sizeof(pid_buf) - 1, 0);
+                std::string holder = (nr > 0) ? std::string(pid_buf, static_cast<size_t>(nr)) : "unknown";
+                while (!holder.empty() && (holder.back() == '\n' || holder.back() == '\r' || holder.back() == ' ')) {
+                    holder.pop_back();
+                }
+                ::close(lock_fd);
+                lock_fd = -1;
+                const std::string msg = "L2 prefix cache directory " + root_dir.string() +
+                                        " is locked by another process (pid=" + holder + ", err=" +
+                                        std::strerror(fl_err) + ")";
+                if (cfg.fail_on_lock_conflict) {
+                    throw std::runtime_error(msg);
+                }
+                log_warn("prefix_cache", msg + " — degrading to L1-only for this instance");
+                enabled = false;
+                return;
+            }
+            char my_pid[32];
+            int plen = std::snprintf(my_pid, sizeof(my_pid), "%d\n", static_cast<int>(::getpid()));
+            if (plen > 0) {
+                (void)::ftruncate(lock_fd, 0);
+                (void)::pwrite(lock_fd, my_pid, static_cast<size_t>(plen), 0);
+            }
+        }
+
         segments_dir = root_dir / "segments";
         anchors_dir = root_dir / "anchors";
         images_dir = root_dir / "images";
@@ -901,14 +960,20 @@ struct PrefixCache::L2Store {
     }
 
     ~L2Store() {
-        if (!enabled) return;
-        flush_and_stop();
-        if (active_seg_fd >= 0) {
-            ::close(active_seg_fd);
-            active_seg_fd = -1;
+        if (enabled) {
+            flush_and_stop();
+            if (active_seg_fd >= 0) {
+                ::close(active_seg_fd);
+                active_seg_fd = -1;
+            }
+            std::lock_guard<std::mutex> lk(fd_mu);
+            read_fds.clear();
         }
-        std::lock_guard<std::mutex> lk(fd_mu);
-        read_fds.clear();
+        if (lock_fd >= 0) {
+            (void)::flock(lock_fd, LOCK_UN);
+            ::close(lock_fd);
+            lock_fd = -1;
+        }
     }
 
     bool try_release_allocated_locked(uint32_t page_id) {
@@ -2388,9 +2453,32 @@ PrefixCache::PrefixCache(PrefixCacheConfig config, KvPageStorageAdapter* storage
     l1_id_to_hash_.resize(config_.max_l1_pages);
     l1_pages_.reserve(config_.max_l1_pages);
 
+    if (!config_.namespace_fingerprint.empty()) {
+        Blake3Hasher h;
+        static constexpr std::string_view kDomain = "HM_KV_NS_V1:";
+        h.update(kDomain.data(), kDomain.size());
+        h.update(config_.namespace_fingerprint.data(), config_.namespace_fingerprint.size());
+        namespace_hash_ = h.finalize();
+        has_namespace_ = true;
+    }
+
     // Always allocate L2Store so per-page PageSlotState tracking works even when enable_l2 == false
     // (when disabled, L2Store creates no directories, threads, or I/O pools).
     l2_ = std::make_unique<L2Store>(*this, config_);
+}
+
+Hash256 PrefixCache::apply_namespace(const Hash256& root_hash) const noexcept {
+    if (!has_namespace_) return root_hash;
+    Blake3Hasher h;
+    static constexpr std::string_view kDomain = "HM_KV_NS_ROOT_V1:";
+    h.update(kDomain.data(), kDomain.size());
+    h.update(namespace_hash_.bytes.data(), namespace_hash_.bytes.size());
+    h.update(root_hash.bytes.data(), root_hash.bytes.size());
+    return h.finalize();
+}
+
+bool PrefixCache::l2_active() const noexcept {
+    return l2_ != nullptr && l2_->enabled;
 }
 
 PrefixCache::~PrefixCache() {
@@ -2578,7 +2666,8 @@ CommitPagesResult PrefixCache::commit_pages(const Hash256& parent_hash,
     res.page_ids.resize(n_pages);
     res.page_hashes.resize(n_pages);
 
-    Hash256 prev = parent_hash;
+    const Hash256 effective_parent = (start_token_offset == 0) ? apply_namespace(parent_hash) : parent_hash;
+    Hash256 prev = effective_parent;
     for (size_t i = 0; i < n_pages; ++i) {
         const uint32_t tok_off = start_token_offset + static_cast<uint32_t>(i) * kKvPageTokens;
         const auto slice = tokens.subspan(i * kKvPageTokens, kKvPageTokens);
@@ -2591,7 +2680,7 @@ CommitPagesResult PrefixCache::commit_pages(const Hash256& parent_hash,
     bool recycled_any = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        Hash256 cur_parent = parent_hash;
+        Hash256 cur_parent = effective_parent;
         for (size_t i = 0; i < n_pages; ++i) {
             const uint32_t pid = page_ids[i];
             if (pid >= config_.max_l1_pages) {
@@ -2904,13 +2993,14 @@ bool PrefixCache::unpin_anchor(const Hash256& anchor_hash) {
 // -----------------------------------------------------------------------------
 
 PrefixMatchResult PrefixCache::match_prefix(std::span<const int32_t> tokens,
-                                            std::span<const VisionSpan> vision_spans) {
+                                            std::span<const VisionSpan> vision_spans,
+                                            const Hash256& root_hash) {
     const uint32_t num_full_pages = static_cast<uint32_t>(tokens.size() / kKvPageTokens);
     if (num_full_pages == 0) return {};
 
     // Precompute chained page hashes lock-free.
     std::vector<Hash256> chain_hashes(num_full_pages);
-    Hash256 prev = Hash256::zero();
+    Hash256 prev = apply_namespace(root_hash);
     for (uint32_t p = 0; p < num_full_pages; ++p) {
         const auto slice = tokens.subspan(static_cast<size_t>(p) * kKvPageTokens, kKvPageTokens);
         prev = compute_page_hash(prev, slice, p * kKvPageTokens, vision_spans);
@@ -3372,12 +3462,13 @@ bool PrefixCache::unpin_page(const Hash256& page_hash) {
 }
 
 uint32_t PrefixCache::pin_prefix(std::span<const int32_t> tokens,
-                                 std::span<const VisionSpan> vision_spans) {
+                                 std::span<const VisionSpan> vision_spans,
+                                 const Hash256& root_hash) {
     const uint32_t num_pages = static_cast<uint32_t>(tokens.size() / kKvPageTokens);
     if (num_pages == 0) return 0;
 
     std::vector<Hash256> hashes(num_pages);
-    Hash256 prev = Hash256::zero();
+    Hash256 prev = apply_namespace(root_hash);
     for (uint32_t p = 0; p < num_pages; ++p) {
         prev = compute_page_hash(prev, tokens.subspan(static_cast<size_t>(p) * kKvPageTokens, kKvPageTokens),
                                  p * kKvPageTokens, vision_spans);
@@ -3417,12 +3508,13 @@ uint32_t PrefixCache::pin_prefix(std::span<const int32_t> tokens,
 }
 
 uint32_t PrefixCache::unpin_prefix(std::span<const int32_t> tokens,
-                                   std::span<const VisionSpan> vision_spans) {
+                                   std::span<const VisionSpan> vision_spans,
+                                   const Hash256& root_hash) {
     const uint32_t num_pages = static_cast<uint32_t>(tokens.size() / kKvPageTokens);
     if (num_pages == 0) return 0;
 
     std::vector<Hash256> hashes(num_pages);
-    Hash256 prev = Hash256::zero();
+    Hash256 prev = apply_namespace(root_hash);
     for (uint32_t p = 0; p < num_pages; ++p) {
         prev = compute_page_hash(prev, tokens.subspan(static_cast<size_t>(p) * kKvPageTokens, kKvPageTokens),
                                  p * kKvPageTokens, vision_spans);

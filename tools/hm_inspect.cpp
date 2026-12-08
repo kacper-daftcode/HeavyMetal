@@ -62,16 +62,28 @@ int main(int argc, char** argv) {
 
         if (verify_gpu) {
             std::printf("\n[HeavyMetal] Running zero-copy Metal 4.1 GPU vs CPU bit-exact checks...\n");
-            const std::vector<std::string> probe_names = {
-                "model.language_model.layers.0.mlp.experts.gate_up_proj",
-                "model.language_model.layers.0.mlp.experts.down_proj",
-                "model.language_model.layers.0.linear_attn.in_proj_qkvz.weight",
-                "model.language_model.layers.1.ple.kv_proj.weight",
-                "model.language_model.layers.3.self_attn.qkv_idx_proj.weight",
-                "model.language_model.layers.39.mlp.experts.gate_up_proj",
-                "mtp.layers.0.mlp.experts.gate_up_proj",
-                "lm_head.weight",
-            };
+            const std::vector<std::string> probe_names = m.is_bailing()
+                ? std::vector<std::string>{
+                    "model.word_embeddings.weight",
+                    "model.layers.0.attention.qkvfgb_proj.weight",
+                    "model.layers.0.mlp.gate_up_proj.weight",
+                    "model.layers.1.mlp.experts.gate_up_proj",
+                    "model.layers.1.mlp.experts.down_proj",
+                    "model.layers.3.attention.qkv_a_proj.weight",
+                    "model.layers.3.attention.q_b_proj.weight",
+                    "model.layers.23.mlp.experts.gate_up_proj",
+                    "lm_head.weight",
+                }
+                : std::vector<std::string>{
+                    "model.language_model.layers.0.mlp.experts.gate_up_proj",
+                    "model.language_model.layers.0.mlp.experts.down_proj",
+                    "model.language_model.layers.0.linear_attn.in_proj_qkvz.weight",
+                    "model.language_model.layers.1.ple.kv_proj.weight",
+                    "model.language_model.layers.3.self_attn.qkv_idx_proj.weight",
+                    "model.language_model.layers.39.mlp.experts.gate_up_proj",
+                    "mtp.layers.0.mlp.experts.gate_up_proj",
+                    "lm_head.weight",
+                };
             size_t total_err = 0;
             for (const auto& tn : probe_names) {
                 if (!m.find(tn)) continue;

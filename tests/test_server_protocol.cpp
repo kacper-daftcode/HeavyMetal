@@ -59,13 +59,27 @@ int count_open_fds() {
 }
 
 std::string find_model_dir() {
-    for (const char* p : {
-             "/Users/kacper/dev/models/Qwen4-35B-A3B",
-             "/Users/kacper/dev/models/Qwen4-35B-A3B-HeavyMetal-6b8b",
-         }) {
+    std::vector<std::string> candidates;
+    if (const char* env_src = std::getenv("HM_TEST_QWEN4_SRC_DIR"); env_src && env_src[0] != '\0') {
+        candidates.emplace_back(env_src);
+    }
+    if (const char* env_hmq = std::getenv("HM_TEST_QWEN4_DIR"); env_hmq && env_hmq[0] != '\0') {
+        candidates.emplace_back(env_hmq);
+    }
+    for (const auto& p : candidates) {
         if (std::filesystem::exists(std::filesystem::path(p) / "tiktoken.model")) {
             return p;
         }
+    }
+    return "";
+}
+
+std::string find_qwen4_py_dir() {
+    if (const char* env_src = std::getenv("HM_TEST_QWEN4_SRC_DIR"); env_src && env_src[0] != '\0') {
+        return env_src;
+    }
+    if (const char* env_hmq = std::getenv("HM_TEST_QWEN4_DIR"); env_hmq && env_hmq[0] != '\0') {
+        return env_hmq;
     }
     return "";
 }
@@ -395,11 +409,53 @@ void test_chat_template_and_parity(const hm::Qwen4Tokenizer* tok, const std::str
             }
         }
         CHECK(checked_user_seg);
+
+        // 1c-2. force_empty_think preserves msgs[0] effort (100% KV prefix match!) and appends single </think>
+        {
+            hm::ChatTemplateRequest base_req;
+            base_req.add_generation_prompt = true;
+            base_req.reasoning_effort = "low";
+            base_req.force_empty_think = false;
+            hm::JsonValue smsg = hm::JsonValue::object();
+            smsg.set("role", hm::JsonValue("system"));
+            smsg.set("content", hm::JsonValue("You are a voice assistant."));
+            hm::JsonValue umsg2 = hm::JsonValue::object();
+            umsg2.set("role", hm::JsonValue("user"));
+            umsg2.set("content", hm::JsonValue("Nie, dzięki."));
+            base_req.messages = {smsg, umsg2};
+
+            hm::ChatTemplateRequest skip_req = base_req;
+            skip_req.force_empty_think = true;
+
+            const std::string base_str = hm::Qwen4ChatRenderer::render_string(base_req);
+            const std::string skip_str = hm::Qwen4ChatRenderer::render_string(skip_req);
+            CHECK(skip_str.find("Reasoning effort is set to low.") != std::string::npos);
+            CHECK_EQ(skip_str, base_str + "</think>");
+
+            const auto base_toks = hm::Qwen4ChatRenderer::render_tokens(*tok, base_req);
+            const auto skip_toks = hm::Qwen4ChatRenderer::render_tokens(*tok, skip_req);
+            const int32_t think_close_id = tok->find_special("</think>");
+            CHECK(think_close_id >= 0);
+            CHECK_EQ(skip_toks.effective_reasoning_effort, std::string("low"));
+            CHECK_EQ(skip_toks.token_ids.size(), base_toks.token_ids.size() + 1u);
+            for (size_t k = 0; k < base_toks.token_ids.size(); ++k) {
+                CHECK_EQ(skip_toks.token_ids[k], base_toks.token_ids[k]);
+            }
+            CHECK_EQ(skip_toks.token_ids.back(), think_close_id);
+
+            // When reasoning_effort is already "off", force_empty_think must NOT emit duplicate </think>
+            hm::ChatTemplateRequest off_req = skip_req;
+            off_req.reasoning_effort = "off";
+            const std::string off_str = hm::Qwen4ChatRenderer::render_string(off_req);
+            CHECK(off_str.ends_with("<think></think>"));
+            CHECK(!off_str.ends_with("<think></think></think>"));
+        }
     }
 
     // 1d. Exact Python parity vs encoding_qwen4.py (strings + segment flags + token IDs if tiktoken available)
-    const std::string enc_py = "/Users/kacper/dev/models/Qwen4-35B-A3B/encoding_qwen4.py";
-    if (std::filesystem::exists(enc_py)) {
+    const std::string py_dir = find_qwen4_py_dir();
+    const std::string enc_py = py_dir.empty() ? "" : (std::filesystem::path(py_dir) / "encoding_qwen4.py").string();
+    if (!enc_py.empty() && std::filesystem::exists(enc_py)) {
         struct ParityCase {
             std::string name;
             std::string json_spec; // {messages, tools, add_generation_prompt, enable_thinking, reasoning_effort, preserve_thinking}
@@ -523,11 +579,12 @@ void test_chat_template_and_parity(const hm::Qwen4Tokenizer* tok, const std::str
             ofs << hm::dump_json_compact(py_in);
         }
 
-        // Prefer venv with transformers/tiktoken if available so we verify BOTH strings AND exact token IDs!
+        // Prefer HM_TEST_PYTHON (e.g. a venv with transformers/tiktoken) if provided so we verify BOTH strings AND token IDs
         std::string py_bin = "python3";
         bool check_py_tokens = false;
-        if (std::filesystem::exists("/Users/kacper/dev/fitq/.venv/bin/python")) {
-            py_bin = "/Users/kacper/dev/fitq/.venv/bin/python";
+        if (const char* env_py = std::getenv("HM_TEST_PYTHON");
+            env_py && env_py[0] != '\0' && std::filesystem::exists(env_py)) {
+            py_bin = env_py;
             check_py_tokens = true;
         }
 
@@ -535,7 +592,7 @@ void test_chat_template_and_parity(const hm::Qwen4Tokenizer* tok, const std::str
         {
             std::ofstream ofs(tmp_py_path);
             ofs << "import json, sys\n"
-                << "sys.path.insert(0, '/Users/kacper/dev/models/Qwen4-35B-A3B')\n"
+                << "sys.path.insert(0, '" << py_dir << "')\n"
                 << "import encoding_qwen4 as eq\n"
                 << "tok = None\n";
             if (check_py_tokens && !model_dir.empty()) {
@@ -904,8 +961,9 @@ void test_stream_parser_and_detector_parity() {
     }
 
     // 2d. Direct Python parity vs qwen4_detector.py (stubbing sglang base classes)
-    const std::string det_py = "/Users/kacper/dev/models/Qwen4-35B-A3B/qwen4_detector.py";
-    if (std::filesystem::exists(det_py)) {
+    const std::string det_py_dir = find_qwen4_py_dir();
+    const std::string det_py = det_py_dir.empty() ? "" : (std::filesystem::path(det_py_dir) / "qwen4_detector.py").string();
+    if (!det_py.empty() && std::filesystem::exists(det_py)) {
         // Strip <think>...</think> since qwen4_detector parses the post-think body
         size_t tc_start = full_output.find("</think>") + 8;
         std::string post_think = full_output.substr(tc_start);
@@ -955,7 +1013,7 @@ void test_stream_parser_and_detector_parity() {
                 << "sys.modules['sglang.srt.function_call'] = fc\n"
                 << "sys.modules['sglang.srt.function_call.base_format_detector'] = bfd\n"
                 << "sys.modules['sglang.srt.function_call.core_types'] = ct\n"
-                << "sys.path.insert(0, '/Users/kacper/dev/models/Qwen4-35B-A3B')\n"
+                << "sys.path.insert(0, '" << det_py_dir << "')\n"
                 << "import qwen4_detector as qd\n"
                 << "data = json.load(open('" << tmp_det << "'))\n"
                 << "det = qd.Qwen4Detector()\n"
@@ -995,6 +1053,28 @@ public:
     explicit MockBackend(const hm::Qwen4Tokenizer* tok) : tok_(tok) {}
 
     std::string model_id() override { return "qwen4-35b-a3b-heavymetal"; }
+    std::vector<std::string> model_ids() override {
+        return {"qwen4-35b-a3b-heavymetal", "qwen4-35b-a3b-heavymetal-lite"};
+    }
+
+    void run_completion(
+        const hm::CompletionRequest& req,
+        const hm::StreamCallback& on_chunk,
+        std::atomic<bool>& client_disconnected
+    ) override {
+        if (client_disconnected.load(std::memory_order_acquire)) return;
+        hm::StreamChunk c1;
+        c1.raw_text = "raw:" + req.model + ":";
+        on_chunk(c1);
+        hm::StreamChunk c2;
+        c2.raw_text = req.prompt;
+        on_chunk(c2);
+        hm::StreamChunk fin;
+        fin.is_final = true;
+        fin.finish_reason = "stop";
+        fin.usage = {5, 4, 0};
+        on_chunk(fin);
+    }
 
     hm::MetricsSnapshot get_metrics() override {
         hm::MetricsSnapshot m;
@@ -1008,6 +1088,19 @@ public:
         m.mtp_accept_rate = 0.72;
         m.uptime_sec = 123.4;
         return m;
+    }
+
+    hm::WakeResult wake() override {
+        const bool was = mock_loaded.exchange(true, std::memory_order_acq_rel);
+        mock_idle_sec.store(0.0, std::memory_order_release);
+        return hm::WakeResult{true, was, was ? 0.0 : 12.5};
+    }
+
+    hm::IdleStatus idle_status() const noexcept override {
+        return hm::IdleStatus{
+            mock_idle_timeout_sec.load(std::memory_order_acquire),
+            mock_loaded.load(std::memory_order_acquire) ? mock_idle_sec.load(std::memory_order_acquire) : 0.0,
+        };
     }
 
     bool unload_if_idle() override {
@@ -1099,7 +1192,7 @@ public:
 
         // Standard test response with prefilled thinking + Polish UTF-8 + XML tool call!
         std::string full;
-        if (req.effective_reasoning_effort != "off") {
+        if (req.effective_reasoning_effort != "off" && !req.effective_force_empty_think()) {
             full = "Myślę o obrazie i pogodzie: zażółć gęślą jaźń 🚀</think>";
         }
         full += "Widzę obraz (ąęćłńóśźż)! Wywołuję narzędzie.\n"
@@ -1145,6 +1238,8 @@ public:
     std::atomic<int> slow_chunks_emitted{0};
     std::atomic<bool> mock_busy{false};
     std::atomic<bool> mock_loaded{true};
+    std::atomic<uint32_t> mock_idle_timeout_sec{300};
+    std::atomic<double> mock_idle_sec{42.5};
 };
 
 void test_http_server_loopback(const hm::Qwen4Tokenizer* tok) {
@@ -1188,8 +1283,9 @@ void test_http_server_loopback(const hm::Qwen4Tokenizer* tok) {
         CHECK_EQ(r.status_code, 200);
         hm::JsonValue j = hm::JsonValue::parse(r.body);
         CHECK_EQ(j.at("object").as_string(), std::string("list"));
-        CHECK_EQ(j.at("data").as_array().size(), static_cast<size_t>(1));
+        CHECK_EQ(j.at("data").as_array().size(), static_cast<size_t>(2));
         CHECK_EQ(j.at("data").as_array()[0].at("id").as_string(), std::string("qwen4-35b-a3b-heavymetal"));
+        CHECK_EQ(j.at("data").as_array()[1].at("id").as_string(), std::string("qwen4-35b-a3b-heavymetal-lite"));
         CHECK_EQ(j.at("data").as_array()[0].at("owned_by").as_string(), std::string("heavymetal"));
 
         auto r2 = http_request(port, "GET", "/v1/models/qwen4-35b-a3b-heavymetal");
@@ -1686,8 +1782,214 @@ void test_http_server_loopback(const hm::Qwen4Tokenizer* tok) {
         auto r_v1_unload = http_request(port, "POST", "/v1/unload");
         CHECK_EQ(r_v1_unload.status_code, 200);
 
+        // 3k-4b. GET /health idle metadata + POST /v1/wake & POST /wake
+        {
+            auto r_w405 = http_request(port, "GET", "/v1/wake");
+            CHECK_EQ(r_w405.status_code, 405);
+
+            // Unloaded state -> /health reports idle_timeout_sec=300, idle_seconds=0
+            auto r_h0 = http_request(port, "GET", "/health");
+            CHECK_EQ(r_h0.status_code, 200);
+            {
+                hm::JsonValue jh = hm::JsonValue::parse(r_h0.body);
+                CHECK_EQ(jh.at("engine_loaded").as_bool(), false);
+                CHECK_EQ(jh.at("idle_timeout_sec").as_int(), static_cast<int64_t>(300));
+                CHECK_EQ(jh.at("idle_seconds").as_double(), 0.0);
+            }
+
+            // POST /v1/wake wakes from unloaded state
+            auto r_w1 = http_request(port, "POST", "/v1/wake");
+            CHECK_EQ(r_w1.status_code, 200);
+            {
+                hm::JsonValue jw = hm::JsonValue::parse(r_w1.body);
+                CHECK_EQ(jw.at("status").as_string(), std::string("awake"));
+                CHECK_EQ(jw.at("engine_loaded").as_bool(), true);
+                CHECK_EQ(jw.at("was_loaded").as_bool(), false);
+                CHECK(jw.at("wake_ms").as_double() > 0.0);
+                CHECK_EQ(jw.at("idle_timeout_sec").as_int(), static_cast<int64_t>(300));
+                CHECK_EQ(jw.at("idle_seconds").as_double(), 0.0);
+            }
+
+            // Simulate 42.5s idle, verify /health reports it, then POST /wake resets it to 0 in 0ms
+            backend->mock_idle_sec.store(42.5, std::memory_order_release);
+            auto r_h1 = http_request(port, "GET", "/health");
+            CHECK_EQ(r_h1.status_code, 200);
+            {
+                hm::JsonValue jh = hm::JsonValue::parse(r_h1.body);
+                CHECK_EQ(jh.at("engine_loaded").as_bool(), true);
+                CHECK_EQ(jh.at("idle_timeout_sec").as_int(), static_cast<int64_t>(300));
+                CHECK_EQ(jh.at("idle_seconds").as_double(), 42.5);
+            }
+
+            auto r_w2 = http_request(port, "POST", "/wake", "{}");
+            CHECK_EQ(r_w2.status_code, 200);
+            {
+                hm::JsonValue jw = hm::JsonValue::parse(r_w2.body);
+                CHECK_EQ(jw.at("status").as_string(), std::string("awake"));
+                CHECK_EQ(jw.at("engine_loaded").as_bool(), true);
+                CHECK_EQ(jw.at("was_loaded").as_bool(), true);
+                CHECK_EQ(jw.at("wake_ms").as_double(), 0.0);
+                CHECK_EQ(jw.at("idle_seconds").as_double(), 0.0);
+            }
+
+            auto r_h2 = http_request(port, "GET", "/health");
+            CHECK_EQ(r_h2.status_code, 200);
+            CHECK_EQ(hm::JsonValue::parse(r_h2.body).at("idle_seconds").as_double(), 0.0);
+            std::printf("  POST /v1/wake & /wake + GET /health idle metadata OK\n");
+        }
+
+        // 3k-4c. force_empty_think / skip_thinking & max_thinking_tokens / thinking_budget parsing + stream parser
+        {
+            // Conflicting aliases -> HTTP 400
+            auto r_c1 = http_request(
+                port, "POST", "/v1/chat/completions",
+                R"({"messages":[{"role":"user","content":"hi"}],"force_empty_think":true,"skip_thinking":false})");
+            CHECK_EQ(r_c1.status_code, 400);
+
+            auto r_c2 = http_request(
+                port, "POST", "/v1/chat/completions",
+                R"({"messages":[{"role":"user","content":"hi"}],"max_thinking_tokens":64,"thinking_budget":128})");
+            CHECK_EQ(r_c2.status_code, 400);
+
+            auto r_c3 = http_request(
+                port, "POST", "/v1/chat/completions",
+                R"({"messages":[{"role":"user","content":"hi"}],"max_thinking_tokens":-5})");
+            CHECK_EQ(r_c3.status_code, 400);
+
+            // force_empty_think:true with reasoning_effort:"low" keeps effort="low" but emits direct content (no reasoning)
+            const std::string skip_body =
+                R"({"messages":[{"role":"user","content":"Nie, dzięki."}],"reasoning_effort":"low","force_empty_think":true,"max_thinking_tokens":128,"stream":false,"tools":[)" +
+                hm::dump_json_compact(make_weather_tool()) + R"(]})";
+            auto r_skip = http_request(port, "POST", "/v1/chat/completions", skip_body);
+            CHECK_EQ(r_skip.status_code, 200);
+            {
+                hm::JsonValue js = hm::JsonValue::parse(r_skip.body);
+                const auto& msg = js.at("choices").as_array()[0].at("message");
+                CHECK(msg.find("reasoning_content") == nullptr);
+                CHECK_EQ(msg.at("content").as_string(), std::string("Widzę obraz (ąęćłńóśźż)! Wywołuję narzędzie.\n"));
+                CHECK_EQ(msg.at("tool_calls").as_array().size(), static_cast<size_t>(1));
+                CHECK_EQ(backend->last_req.effective_reasoning_effort, std::string("low"));
+                CHECK(backend->last_req.force_empty_think);
+                CHECK(backend->last_req.max_thinking_tokens.has_value());
+                CHECK_EQ(*backend->last_req.max_thinking_tokens, 128u);
+            }
+
+            // thinking_budget:0 via chat_template_kwargs acts as zero-thinking empty think without altering effort
+            const std::string zero_budget_body =
+                R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"low","chat_template_kwargs":{"thinking_budget":0},"stream":true,"tools":[)" +
+                hm::dump_json_compact(make_weather_tool()) + R"(]})";
+            auto r_zb = http_request(port, "POST", "/v1/chat/completions", zero_budget_body, "", true);
+            CHECK_EQ(r_zb.status_code, 200);
+            CHECK(r_zb.body.find("reasoning_content") == std::string::npos);
+            {
+                std::string zb_content;
+                size_t pos = 0;
+                while (pos < r_zb.body.size()) {
+                    size_t sep = r_zb.body.find("\n\n", pos);
+                    if (sep == std::string::npos) break;
+                    std::string frame = r_zb.body.substr(pos, sep - pos);
+                    pos = sep + 2;
+                    if (!frame.starts_with("data: ")) continue;
+                    std::string payload = frame.substr(6);
+                    if (payload == "[DONE]") break;
+                    hm::JsonValue ch = hm::JsonValue::parse(payload);
+                    const auto& choices = ch.at("choices").as_array();
+                    if (!choices.empty()) {
+                        const auto& d = choices[0].at("delta");
+                        if (const auto* ct = d.find("content"); ct && ct->is_string()) {
+                            zb_content += ct->as_string();
+                        }
+                    }
+                }
+                CHECK_EQ(zb_content, std::string("Widzę obraz (ąęćłńóśźż)! Wywołuję narzędzie.\n"));
+            }
+            CHECK_EQ(backend->last_req.effective_reasoning_effort, std::string("low"));
+            CHECK(backend->last_req.effective_force_empty_think());
+            CHECK(backend->last_req.max_thinking_tokens.has_value());
+            CHECK_EQ(*backend->last_req.max_thinking_tokens, 0u);
+
+            // skip_thinking alias + thinking_budget positive value
+            const std::string alias_body =
+                R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"low","skip_thinking":false,"thinking_budget":256,"stream":false})";
+            auto r_al = http_request(port, "POST", "/v1/chat/completions", alias_body);
+            CHECK_EQ(r_al.status_code, 200);
+            CHECK(!backend->last_req.force_empty_think);
+            CHECK(!backend->last_req.effective_force_empty_think());
+            CHECK(backend->last_req.max_thinking_tokens.has_value());
+            CHECK_EQ(*backend->last_req.max_thinking_tokens, 256u);
+            std::printf("  force_empty_think / skip_thinking & max_thinking_tokens / thinking_budget OK\n");
+        }
+
         backend->mock_loaded.store(true, std::memory_order_release);
         std::printf("  POST /unload (409 busy / 200 idle) + /metrics heavymetal_engine_loaded OK\n");
+
+        // 3k-5. Dual-model GET /v1/models + GET /v1/models/<lite> + POST /v1/completions (sync & SSE)
+        auto r_models2 = http_request(port, "GET", "/v1/models");
+        CHECK_EQ(r_models2.status_code, 200);
+        {
+            hm::JsonValue jm = hm::JsonValue::parse(r_models2.body);
+            const auto& arr = jm.at("data").as_array();
+            CHECK_EQ(arr.size(), static_cast<size_t>(2));
+            CHECK_EQ(arr[0].at("id").as_string(), std::string("qwen4-35b-a3b-heavymetal"));
+            CHECK_EQ(arr[1].at("id").as_string(), std::string("qwen4-35b-a3b-heavymetal-lite"));
+        }
+        auto r_lite_model = http_request(port, "GET", "/v1/models/qwen4-35b-a3b-heavymetal-lite");
+        CHECK_EQ(r_lite_model.status_code, 200);
+        CHECK_EQ(hm::JsonValue::parse(r_lite_model.body).at("id").as_string(),
+                 std::string("qwen4-35b-a3b-heavymetal-lite"));
+
+        const std::string cmpl_body =
+            R"({"model":"qwen4-35b-a3b-heavymetal-lite","prompt":"clean: hello","max_tokens":16,"temperature":0.0})";
+        auto r_cmpl = http_request(port, "POST", "/v1/completions", cmpl_body);
+        CHECK_EQ(r_cmpl.status_code, 200);
+        {
+            hm::JsonValue jc = hm::JsonValue::parse(r_cmpl.body);
+            CHECK_EQ(jc.at("object").as_string(), std::string("text_completion"));
+            CHECK_EQ(jc.at("model").as_string(), std::string("qwen4-35b-a3b-heavymetal-lite"));
+            CHECK_EQ(jc.at("choices").as_array()[0].at("text").as_string(),
+                     std::string("raw:qwen4-35b-a3b-heavymetal-lite:clean: hello"));
+            CHECK_EQ(jc.at("choices").as_array()[0].at("finish_reason").as_string(), std::string("stop"));
+            CHECK_EQ(jc.at("usage").at("prompt_tokens").as_int(), static_cast<int64_t>(5));
+        }
+
+        const std::string cmpl_sse_body =
+            R"({"model":"qwen4-35b-a3b-heavymetal-lite","prompt":"abc","stream":true,"stream_options":{"include_usage":true}})";
+        auto r_cmpl_sse = http_request(port, "POST", "/v1/completions", cmpl_sse_body);
+        CHECK_EQ(r_cmpl_sse.status_code, 200);
+        CHECK(r_cmpl_sse.body.find("\"object\":\"text_completion\"") != std::string::npos);
+        CHECK(r_cmpl_sse.body.find("raw:qwen4-35b-a3b-heavymetal-lite:") != std::string::npos);
+        CHECK(r_cmpl_sse.body.find("data: [DONE]") != std::string::npos);
+        std::printf("  dual /v1/models + POST /v1/completions (sync & SSE) OK\n");
+    }
+
+    // 3i-2. Seedless requests get fresh random seeds (never stuck on fixed seed=42), explicit seed stays exact
+    {
+        hm::JsonValue chat_no_seed = hm::JsonValue::parse(
+            R"({"messages":[{"role":"user","content":"hi"}]})");
+        auto cr1 = hm::HttpServer::parse_chat_completion_request(chat_no_seed, "test-model");
+        auto cr2 = hm::HttpServer::parse_chat_completion_request(chat_no_seed, "test-model");
+        CHECK(!cr1.has_seed);
+        CHECK(!cr2.has_seed);
+        CHECK(cr1.sampling.seed != cr2.sampling.seed);
+
+        hm::JsonValue chat_with_seed = hm::JsonValue::parse(
+            R"({"messages":[{"role":"user","content":"hi"}],"seed":1337})");
+        auto cr3 = hm::HttpServer::parse_chat_completion_request(chat_with_seed, "test-model");
+        CHECK(cr3.has_seed);
+        CHECK_EQ(cr3.sampling.seed, 1337ull);
+
+        hm::JsonValue cmpl_no_seed = hm::JsonValue::parse(R"({"prompt":"hi"})");
+        auto tr1 = hm::HttpServer::parse_completion_request(cmpl_no_seed, "test-model");
+        auto tr2 = hm::HttpServer::parse_completion_request(cmpl_no_seed, "test-model");
+        CHECK(!tr1.has_seed);
+        CHECK(!tr2.has_seed);
+        CHECK(tr1.sampling.seed != tr2.sampling.seed);
+
+        hm::JsonValue cmpl_with_seed = hm::JsonValue::parse(R"({"prompt":"hi","seed":4242})");
+        auto tr3 = hm::HttpServer::parse_completion_request(cmpl_with_seed, "test-model");
+        CHECK(tr3.has_seed);
+        CHECK_EQ(tr3.sampling.seed, 4242ull);
+        std::printf("  random per-request seed (omitted) + deterministic explicit seed OK\n");
     }
 
     // 3j. Graceful shutdown & zero leaked sockets/pipes

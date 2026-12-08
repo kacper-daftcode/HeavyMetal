@@ -30,6 +30,7 @@ size_t dtype_elem_size(DType dt) {
         case DType::FP16:
             return 2;
         case DType::FP32:
+        case DType::UINT32:
             return 4;
         case DType::INT64:
             return 8;
@@ -83,6 +84,11 @@ void SafetensorsReader::open(const std::filesystem::path& model_dir) {
     for (const auto& sp : shard_files) {
         map_shard(sp);
     }
+}
+
+void SafetensorsReader::open_file(const std::filesystem::path& file_path) {
+    close();
+    map_shard(file_path);
 }
 
 void SafetensorsReader::map_shard(const std::filesystem::path& shard_path) {

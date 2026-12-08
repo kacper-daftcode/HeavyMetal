@@ -19,9 +19,13 @@ struct LoadedTensor {
     void* mtl_buffer_raw = nullptr; // id<MTLBuffer> (__bridge void*) for file backing
     uint64_t data_offset = 0;
     uint64_t sb_offset = 0;
+    // Progressive HMQ v2 delta plane (nullptr / 0 for non-progressive or HMQ v1)
+    const uint8_t* delta_cpu = nullptr;
+    void* delta_mtl_buffer_raw = nullptr; // id<MTLBuffer> (__bridge void*) for weights_delta.hmq
+    uint64_t delta_offset = 0;
 };
 
-// Zero-copy mmap + Metal MTLBuffer(NoCopy) loader for HeavyMetal HMQ v1 models.
+// Zero-copy mmap + Metal MTLBuffer(NoCopy) loader for HeavyMetal HMQ v1 & Progressive HMQ v2 models.
 class HmqModelLoader {
 public:
     HmqModelLoader();
@@ -30,7 +34,8 @@ public:
     HmqModelLoader(const HmqModelLoader&) = delete;
     HmqModelLoader& operator=(const HmqModelLoader&) = delete;
 
-    // Maps weights.hmq into unified memory as zero-copy MTLBuffer.
+    // Maps weights.hmq (HMQ v1) or weights_base.hmq + weights_delta.hmq (HMQ v2)
+    // into unified memory as zero-copy MTLBuffers.
     // Maps ple.bin with mmap; if `ple_gpu_nocopy` is false (recommended for Qwen4Engine),
     // ple.bin stays pure CPU mmap (saving 38.15 GiB GPU working set and ~19 s GPU IOMMU wiring!).
     void load(
@@ -55,6 +60,7 @@ public:
     double last_load_ms() const noexcept;
     bool ple_gpu_mapped() const noexcept;
     bool ple_cpu_mapped() const noexcept;
+    bool is_progressive_v2() const noexcept;
 
 private:
     struct Impl;

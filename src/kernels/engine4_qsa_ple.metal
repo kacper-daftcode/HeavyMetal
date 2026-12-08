@@ -1591,3 +1591,475 @@ kernel void hm_argmax_f32(
         }
     }
 }
+
+// Mapped GPU argmax for vocab-pruned draft lm_head: finds argmax over [M, active_vocab]
+// and immediately translates shortlist index -> original Qwen4 vocab_id via vocab_map[best_i]!
+kernel void hm_argmax_mapped_f32(
+    const device float* logits [[buffer(0)]],   // [M, vocab_size]
+    const device int* vocab_map [[buffer(1)]],  // [vocab_size] -> original vocab ID
+    device int* out_ids [[buffer(2)]],          // [M] original vocab IDs
+    device float* out_vals [[buffer(3)]],       // [M] (written if write_vals != 0)
+    constant ArgmaxArgs& a [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint m = tgid;
+    if (m >= a.M) return;
+
+    const device float* row = logits + ulong(m) * ulong(a.vocab_size);
+    float best_v = -INFINITY;
+    uint  best_i = 0xFFFFFFFFu;
+
+    if ((uintptr_t(row) & 15ul) == 0ul) {
+        const uint vec_end = a.vocab_size >> 2u;
+        const device float4* row4 = (const device float4*)row;
+        for (uint vi = tid; vi < vec_end; vi += 512u) {
+            const float4 v4 = row4[vi];
+            const uint base = vi << 2u;
+            if (v4.x > best_v || (v4.x == best_v && base < best_i)) { best_v = v4.x; best_i = base; }
+            if (v4.y > best_v || (v4.y == best_v && (base + 1u) < best_i)) { best_v = v4.y; best_i = base + 1u; }
+            if (v4.z > best_v || (v4.z == best_v && (base + 2u) < best_i)) { best_v = v4.z; best_i = base + 2u; }
+            if (v4.w > best_v || (v4.w == best_v && (base + 3u) < best_i)) { best_v = v4.w; best_i = base + 3u; }
+        }
+        const uint tail_start = vec_end << 2u;
+        for (uint i = tail_start + tid; i < a.vocab_size; i += 512u) {
+            const float v = row[i];
+            if (v > best_v || (v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+    } else {
+        for (uint i = tid; i < a.vocab_size; i += 512u) {
+            const float v = row[i];
+            if (v > best_v || (v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint off = 16u; off >= 1u; off >>= 1u) {
+        const float ov = simd_shuffle_xor(best_v, off);
+        const uint  oi = simd_shuffle_xor(best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+
+    threadgroup float sg_val[16];
+    threadgroup uint  sg_idx[16];
+    if (lane == 0u) {
+        sg_val[sgid] = best_v;
+        sg_idx[sgid] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgid == 0u) {
+        float v = (lane < 16u) ? sg_val[lane] : -INFINITY;
+        uint  i = (lane < 16u) ? sg_idx[lane] : 0xFFFFFFFFu;
+        #pragma unroll
+        for (uint off = 8u; off >= 1u; off >>= 1u) {
+            const float ov = simd_shuffle_xor(v, off);
+            const uint  oi = simd_shuffle_xor(i, off);
+            if (ov > v || (ov == v && oi < i)) {
+                v = ov;
+                i = oi;
+            }
+        }
+        if (lane == 0u) {
+            out_ids[m] = (i == 0xFFFFFFFFu) ? 0 : vocab_map[i];
+            if (a.write_vals != 0u) out_vals[m] = v;
+        }
+    }
+}
+
+struct ScatterShortlistArgs {
+    uint M;
+    uint active_vocab;
+    uint full_vocab;
+    uint _pad;
+};
+
+// Fill [M * full_vocab] FP32 logits with -INFINITY using coalesced float4 stores.
+kernel void hm_fill_neg_inf_f32(
+    device float* dst [[buffer(0)]],
+    constant uint& total_elems [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    const uint base = gid * 4u;
+    if (base + 3u < total_elems) {
+        ((device float4*)dst)[gid] = float4(-INFINITY);
+    } else {
+        for (uint i = base; i < total_elems; ++i) {
+            dst[i] = -INFINITY;
+        }
+    }
+}
+
+// Scatter [M, active_vocab] shortlist logits into [M, full_vocab] via vocab_map[0..active_vocab-1].
+// Grid: ((active_vocab + 255) / 256, M, 1), TG: (256, 1, 1).
+kernel void hm_scatter_shortlist_logits_f32(
+    const device float* src [[buffer(0)]],
+    const device int* vocab_map [[buffer(1)]],
+    device float* dst [[buffer(2)]],
+    constant ScatterShortlistArgs& a [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint idx = gid.x;
+    const uint m = gid.y;
+    if (idx >= a.active_vocab || m >= a.M) return;
+    const int orig_id = vocab_map[idx];
+    if (orig_id >= 0 && uint(orig_id) < a.full_vocab) {
+        dst[ulong(m) * ulong(a.full_vocab) + ulong(orig_id)] =
+            src[ulong(m) * ulong(a.active_vocab) + ulong(idx)];
+    }
+}
+
+// ============================================================================
+// 8. Exact GPU Top-K Extraction + Optional Fused Stochastic Sampling (K <= 64)
+//    Theorem: Let T be the K-th largest of the 512 disjoint per-thread maxima.
+//    Then the true K-th largest element in the entire row is guaranteed >= T!
+//    - Pass 1: 1 pure coalesced float4 scan (ZERO atomics!) -> 512 maxima -> bitonic sort -> T.
+//    - Pass 2: 1 pure coalesced float4 scan -> atomic-collect only elements >= T (~21..70 hits!).
+//    - Step 3: Exact bitonic sort (val desc, orig_id asc) -> emit top-K (raw logits or softmax+top_p+sample).
+//    - Overflow (>1024 ties at T): do_sample==0 writes out_keep[m]=0 for exact CPU fallback;
+//      do_sample==1 clamps to 1024 and emits exact matching (sampled_id, q_dist) for lossless Leviathan-2023.
+//    Grid: (M, 1, 1), TG: (512, 1, 1). TG SRAM: 8.2 KB.
+// ============================================================================
+struct RowSamplingParams {
+    float inv_temp;
+    float top_p;
+    uint top_k;
+    uint _pad;
+};
+
+struct TopKSampleArgs {
+    uint M;
+    uint vocab_size;
+    uint row_stride;
+    uint out_stride;     // <= 64 (typically 64)
+    uint top_k;          // uniform top_k in [1, 64] when per_row_params == 0
+    uint use_vocab_map;  // 1 if vocab_map translates idx -> orig_id
+    uint do_sample;      // 0 = raw sorted top-k (vals, ids) + argmax; 1 = softmax + top_p + sample
+    uint per_row_params; // 1 = read (inv_temp, top_p, top_k) from row_params[m]
+    float inv_temp;
+    float top_p;
+    uint _pad0;
+    uint _pad1;
+};
+
+inline bool hm_topk_better(float av, int ai, float bv, int bi) {
+    return (av > bv) || (av == bv && ai < bi);
+}
+
+inline void hm_topk_push_cand(
+    float v,
+    uint idx,
+    float thresh,
+    bool finite_only,
+    uint use_vocab_map,
+    const device int* vocab_map,
+    threadgroup atomic_uint* tg_count,
+    threadgroup float* tg_cval,
+    threadgroup int* tg_cid
+) {
+    const bool keep = finite_only ? isfinite(v) : (v >= thresh);
+    if (keep) {
+        const uint slot = atomic_fetch_add_explicit(tg_count, 1u, memory_order_relaxed);
+        if (slot < 1024u) {
+            tg_cval[slot] = v;
+            tg_cid[slot] = (use_vocab_map != 0u) ? vocab_map[idx] : int(idx);
+        }
+    }
+}
+
+kernel void hm_topk_sample_f32(
+    const device float* logits [[buffer(0)]],             // [M, row_stride]
+    const device int* vocab_map [[buffer(1)]],            // [vocab_size] (used if use_vocab_map != 0)
+    const device float* rand_u [[buffer(2)]],             // [M] uniform [0, 1) (used if do_sample != 0)
+    const device RowSamplingParams* row_params [[buffer(3)]], // [M] (used if per_row_params != 0)
+    device int* out_ids [[buffer(4)]],                    // [M, out_stride] orig vocab IDs
+    device float* out_vals [[buffer(5)]],                 // [M, out_stride] raw logits (do_sample==0) or probs (do_sample==1)
+    device uint* out_keep [[buffer(6)]],                  // [M] count written (0 = overflow/fallback when do_sample==0)
+    device int* out_sampled_ids [[buffer(7)]],            // [M] argmax (do_sample==0) or sampled token (do_sample==1)
+    constant TopKSampleArgs& a [[buffer(8)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint m = tgid;
+    if (m >= a.M || a.vocab_size == 0u) return;
+
+    const uint raw_k = (a.per_row_params != 0u) ? row_params[m].top_k : a.top_k;
+    const uint eff_k_top = min(min(raw_k, a.out_stride), min(64u, a.vocab_size));
+    const float inv_temp = (a.per_row_params != 0u) ? row_params[m].inv_temp : a.inv_temp;
+    const float top_p = (a.per_row_params != 0u) ? row_params[m].top_p : a.top_p;
+
+    if (eff_k_top == 0u) {
+        if (tid == 0u) {
+            out_keep[m] = 0u;
+            out_sampled_ids[m] = (a.use_vocab_map != 0u) ? vocab_map[0] : 0;
+        }
+        return;
+    }
+
+    const device float* row = logits + ulong(m) * ulong(a.row_stride);
+    const bool aligned4 = ((uintptr_t(row) & 15ul) == 0ul);
+
+    threadgroup float tg_cval[1024];
+    threadgroup int   tg_cid[1024];
+    threadgroup atomic_uint tg_count;
+
+    // Pass 1: Pure coalesced float4 scan for per-thread maximum (ZERO atomics!)
+    float t_max = -INFINITY;
+    if (aligned4) {
+        const uint vec_end = a.vocab_size >> 2u;
+        const device float4* row4 = (const device float4*)row;
+        for (uint vi = tid; vi < vec_end; vi += 512u) {
+            const float4 v4 = row4[vi];
+            const float x0 = isnan(v4.x) ? -INFINITY : v4.x;
+            const float x1 = isnan(v4.y) ? -INFINITY : v4.y;
+            const float x2 = isnan(v4.z) ? -INFINITY : v4.z;
+            const float x3 = isnan(v4.w) ? -INFINITY : v4.w;
+            t_max = max(t_max, max(max(x0, x1), max(x2, x3)));
+        }
+        const uint tail_start = vec_end << 2u;
+        for (uint i = tail_start + tid; i < a.vocab_size; i += 512u) {
+            const float r = row[i];
+            const float v = isnan(r) ? -INFINITY : r;
+            t_max = max(t_max, v);
+        }
+    } else {
+        for (uint i = tid; i < a.vocab_size; i += 512u) {
+            const float r = row[i];
+            const float v = isnan(r) ? -INFINITY : r;
+            t_max = max(t_max, v);
+        }
+    }
+
+    tg_cval[tid] = t_max;
+    if (tid == 0u) atomic_store_explicit(&tg_count, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Parallel 512-element bitonic sort (descending) to find exact threshold T = K-th largest thread max
+    for (uint k = 2u; k <= 512u; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            const uint ixj = tid ^ j;
+            if (ixj > tid) {
+                const bool desc = ((tid & k) == 0u);
+                const float av = tg_cval[tid];
+                const float bv = tg_cval[ixj];
+                if (desc ? (av < bv) : (av > bv)) {
+                    tg_cval[tid] = bv;
+                    tg_cval[ixj] = av;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const float row_max = tg_cval[0];
+    const float thresh = tg_cval[eff_k_top - 1u];
+    const bool finite_only = !isfinite(thresh);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Degenerate row where every logit is -inf/NaN
+    if (!isfinite(row_max)) {
+        if (tid == 0u) {
+            if (a.do_sample == 0u) {
+                out_keep[m] = 0u; // exact CPU fallback
+                out_sampled_ids[m] = (a.use_vocab_map != 0u) ? vocab_map[0] : 0;
+            } else {
+                const int id0 = (a.use_vocab_map != 0u) ? vocab_map[0] : 0;
+                out_ids[ulong(m) * ulong(a.out_stride)] = id0;
+                out_vals[ulong(m) * ulong(a.out_stride)] = 1.0f;
+                out_keep[m] = 1u;
+                out_sampled_ids[m] = id0;
+            }
+        }
+        return;
+    }
+
+    // Pass 2: Coalesced float4 scan collecting ONLY candidates >= thresh (~21..70 elements total!)
+    if (aligned4) {
+        const uint vec_end = a.vocab_size >> 2u;
+        const device float4* row4 = (const device float4*)row;
+        for (uint vi = tid; vi < vec_end; vi += 512u) {
+            const float4 v4 = row4[vi];
+            const float x0 = isnan(v4.x) ? -INFINITY : v4.x;
+            const float x1 = isnan(v4.y) ? -INFINITY : v4.y;
+            const float x2 = isnan(v4.z) ? -INFINITY : v4.z;
+            const float x3 = isnan(v4.w) ? -INFINITY : v4.w;
+            const float vmax = max(max(x0, x1), max(x2, x3));
+            if (finite_only ? isfinite(vmax) : (vmax >= thresh)) {
+                const uint base = vi << 2u;
+                hm_topk_push_cand(x0, base + 0u, thresh, finite_only, a.use_vocab_map, vocab_map, &tg_count, tg_cval, tg_cid);
+                hm_topk_push_cand(x1, base + 1u, thresh, finite_only, a.use_vocab_map, vocab_map, &tg_count, tg_cval, tg_cid);
+                hm_topk_push_cand(x2, base + 2u, thresh, finite_only, a.use_vocab_map, vocab_map, &tg_count, tg_cval, tg_cid);
+                hm_topk_push_cand(x3, base + 3u, thresh, finite_only, a.use_vocab_map, vocab_map, &tg_count, tg_cval, tg_cid);
+            }
+        }
+        const uint tail_start = vec_end << 2u;
+        for (uint i = tail_start + tid; i < a.vocab_size; i += 512u) {
+            const float r = row[i];
+            const float v = isnan(r) ? -INFINITY : r;
+            hm_topk_push_cand(v, i, thresh, finite_only, a.use_vocab_map, vocab_map, &tg_count, tg_cval, tg_cid);
+        }
+    } else {
+        for (uint i = tid; i < a.vocab_size; i += 512u) {
+            const float r = row[i];
+            const float v = isnan(r) ? -INFINITY : r;
+            hm_topk_push_cand(v, i, thresh, finite_only, a.use_vocab_map, vocab_map, &tg_count, tg_cval, tg_cid);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint n_cand = atomic_load_explicit(&tg_count, memory_order_relaxed);
+    if (n_cand == 0u || (n_cand > 1024u && a.do_sample == 0u)) {
+        if (tid == 0u) {
+            out_keep[m] = 0u; // overflow (>1024 ties at threshold): trigger exact CPU fallback
+            out_sampled_ids[m] = (a.use_vocab_map != 0u) ? vocab_map[0] : 0;
+        }
+        return;
+    }
+    if (n_cand > 1024u) n_cand = 1024u;
+
+    // Step 3: Exact parallel bitonic sort of n_cand candidates (val desc, orig_id asc)
+    uint sort_n = 2u;
+    while (sort_n < n_cand) sort_n <<= 1u;
+
+    if (sort_n <= 512u) {
+        if (tid >= n_cand && tid < sort_n) {
+            tg_cval[tid] = -INFINITY;
+            tg_cid[tid] = 0x7FFFFFFF;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint k = 2u; k <= sort_n; k <<= 1u) {
+            for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                if (tid < sort_n) {
+                    const uint ixj = tid ^ j;
+                    if (ixj > tid) {
+                        const bool desc = ((tid & k) == 0u);
+                        const float av = tg_cval[tid];
+                        const int   ai = tg_cid[tid];
+                        const float bv = tg_cval[ixj];
+                        const int   bi = tg_cid[ixj];
+                        const bool b_better = hm_topk_better(bv, bi, av, ai);
+                        if (desc ? b_better : !b_better) {
+                            tg_cval[tid] = bv; tg_cid[tid] = bi;
+                            tg_cval[ixj] = av; tg_cid[ixj] = ai;
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    } else {
+        // sort_n == 1024 (2 elements per thread, race-free across all stages)
+        if (tid + 512u >= n_cand) {
+            tg_cval[tid + 512u] = -INFINITY;
+            tg_cid[tid + 512u] = 0x7FFFFFFF;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint k = 2u; k <= 1024u; k <<= 1u) {
+            for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                for (uint pass = 0u; pass < 2u; ++pass) {
+                    const uint idx = tid + pass * 512u;
+                    const uint ixj = idx ^ j;
+                    if (ixj > idx) {
+                        const bool desc = ((idx & k) == 0u);
+                        const float av = tg_cval[idx];
+                        const int   ai = tg_cid[idx];
+                        const float bv = tg_cval[ixj];
+                        const int   bi = tg_cid[ixj];
+                        const bool b_better = hm_topk_better(bv, bi, av, ai);
+                        if (desc ? b_better : !b_better) {
+                            tg_cval[idx] = bv; tg_cid[idx] = bi;
+                            tg_cval[ixj] = av; tg_cid[ixj] = ai;
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    const uint keep_k = min(n_cand, eff_k_top);
+    const ulong out_base = ulong(m) * ulong(a.out_stride);
+
+    if (a.do_sample == 0u) {
+        if (tid < keep_k) {
+            out_ids[out_base + tid] = tg_cid[tid];
+            out_vals[out_base + tid] = tg_cval[tid];
+        }
+        if (tid == 0u) {
+            out_keep[m] = keep_k;
+            out_sampled_ids[m] = tg_cid[0];
+        }
+        return;
+    }
+
+    // Step 4 (do_sample == 1): Exact softmax + top_p + categorical draw using rand_u[m]
+    if (tid == 0u) {
+        const float max_l = tg_cval[0];
+        float probs[64];
+        float sum = 0.0f;
+        if (isfinite(max_l)) {
+            for (uint i = 0u; i < keep_k; ++i) {
+                const float v = tg_cval[i];
+                const float pr = isfinite(v) ? exp((v - max_l) * inv_temp) : 0.0f;
+                probs[i] = pr;
+                sum += pr;
+            }
+        } else {
+            for (uint i = 0u; i < keep_k; ++i) probs[i] = 0.0f;
+        }
+        if (sum > 0.0f && isfinite(sum)) {
+            const float inv_sum = 1.0f / sum;
+            for (uint i = 0u; i < keep_k; ++i) probs[i] *= inv_sum;
+        } else {
+            const float unif = 1.0f / float(keep_k);
+            for (uint i = 0u; i < keep_k; ++i) probs[i] = unif;
+        }
+
+        uint keep = keep_k;
+        if (top_p > 0.0f && top_p < 1.0f) {
+            float cum = 0.0f;
+            for (uint i = 0u; i < keep_k; ++i) {
+                cum += probs[i];
+                if (cum >= top_p) {
+                    keep = i + 1u;
+                    break;
+                }
+            }
+        }
+
+        float kept_sum = 0.0f;
+        for (uint i = 0u; i < keep; ++i) kept_sum += probs[i];
+        const bool valid_kept = (kept_sum > 0.0f && isfinite(kept_sum));
+        const float inv_kept = valid_kept ? (1.0f / kept_sum) : (1.0f / float(keep));
+
+        const float r = rand_u[m];
+        float acc = 0.0f;
+        int sampled = tg_cid[keep - 1u];
+        bool picked = false;
+        for (uint i = 0u; i < keep; ++i) {
+            const float pr = valid_kept ? (probs[i] * inv_kept) : inv_kept;
+            out_ids[out_base + i] = tg_cid[i];
+            out_vals[out_base + i] = pr;
+            acc += pr;
+            if (!picked && r < acc) {
+                sampled = tg_cid[i];
+                picked = true;
+            }
+        }
+        out_keep[m] = keep;
+        out_sampled_ids[m] = sampled;
+    }
+}

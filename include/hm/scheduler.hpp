@@ -26,8 +26,8 @@ namespace hm {
 // 1. Request, Priority, Slot State, and Metrics Types
 // ============================================================================
 
-inline constexpr uint32_t kMaxBatchSlots = 8;
-inline constexpr uint32_t kDefaultMaxBatchTokens = 32; // C=8 x (1 + K_mtp=3) = 32 (Metal 4.1 NAX sweet spot)
+inline constexpr uint32_t kMaxBatchSlots = 32;
+inline constexpr uint32_t kDefaultMaxBatchTokens = 32; // C=8 x (1 + K_mtp=3) = 32 (or C=32 for Edge0!)
 
 enum class RequestPriority : uint8_t {
     Background = 0,  // Multi-agent / subagent / offline batch request
@@ -50,20 +50,47 @@ enum class SlotPhase : uint8_t {
     Finished = 3,
 };
 
+struct RequestCompletionStats {
+    uint64_t mtp_accepted = 0;
+    uint64_t mtp_drafted = 0;
+    double decode_tok_s = 0.0;
+    uint32_t thinking_tokens_used = 0;
+    bool thinking_capped = false;
+};
+
 using TokenDeltaCallback = std::function<void(int32_t token_id, bool finished, FinishReason reason)>;
 using PrefixMatchCallback = std::function<void(uint32_t prefix_matched_tokens, bool hit_l1, bool hit_l2)>;
+using CompletionStatsCallback = std::function<void(const RequestCompletionStats&)>;
+using DecisionLogitsCallback = std::function<void(std::vector<float> candidate_logits, uint32_t cached_tokens)>;
+using LogitMaskCallback = std::function<void(float* logits, size_t row_vocab, const int32_t* id_map)>;
+using TokenAcceptedCallback = std::function<void(int32_t token_id)>;
 
 struct InferenceRequest {
     uint64_t request_id = 0; // Auto-assigned monotonically if 0
     RequestPriority priority = RequestPriority::Normal;
+    ModelProfile profile = ModelProfile::Full;
     std::vector<int32_t> prompt_ids;
     std::vector<VisionSpan> vision_spans;
     SamplingParams sampling_params{};
+    // Optional thinking token budget: when > 0 and think_close_token_id >= 0,
+    // the slot starts inside <think> and forces think_close_token_id once
+    // max_thinking_tokens thinking tokens have been emitted without closing.
+    uint32_t max_thinking_tokens = 0; // 0 = unlimited
+    int32_t think_close_token_id = -1;
     bool mtp_enabled = true;
     uint32_t mtp_draft_k = 3;
-    bool is_turn_boundary = true; // Anchor GDN state at end of prompt prefill / completion
+    bool is_turn_boundary = true;      // Anchor GDN state at end of prompt prefill / completion
+    bool pin_prefix_on_commit = false; // Pin prompt prefix in L1/L2 cache (e.g. Anthropic cache_control)
+    // Optional Jev single-pass decision mode: runs prefill only, extracts exact FP32 logits for
+    // `decision_candidate_tokens` at the final prompt token, invokes `on_decision_logits`, and stops!
+    std::vector<int32_t> decision_candidate_tokens;
+    DecisionLogitsCallback on_decision_logits;
+    // Optional per-step logit constraint mask (Structured Outputs / tool_choice="none")
+    LogitMaskCallback apply_logit_mask;
+    TokenAcceptedCallback on_token_accepted;
     TokenDeltaCallback on_delta;
     PrefixMatchCallback on_admitted;
+    CompletionStatsCallback on_complete;
 };
 
 // Public read-only snapshot of an active (or recently inspected) batch slot.
@@ -71,6 +98,7 @@ struct SlotSnapshot {
     uint32_t slot_id = 0;
     uint64_t request_id = 0;
     RequestPriority priority = RequestPriority::Normal;
+    ModelProfile profile = ModelProfile::Full;
     SlotPhase phase = SlotPhase::Empty;
 
     uint32_t prompt_len = 0;
@@ -93,7 +121,7 @@ struct SlotSnapshot {
 };
 
 struct SchedulerConfig {
-    uint32_t max_slots = kMaxBatchSlots;           // C in [1, 8]
+    uint32_t max_slots = 8;                        // C in [1, 32] (default 8; Edge0 supports up to 32)
     uint32_t max_batch_tokens = kDefaultMaxBatchTokens; // M = sum(1 + K_mtp) <= 32
     uint32_t prefill_chunk = 4096;                 // Full NAX prefill chunk when no interactive decoder active
     uint32_t adaptive_tail_chunk = 1024;           // Adaptive tail / balanced prefill budget
@@ -148,26 +176,40 @@ struct StepSummary {
 struct PrefillChunkRequest {
     uint32_t slot_id = 0;
     uint64_t request_id = 0;
+    ModelProfile profile = ModelProfile::Full;
     uint32_t past_len = 0;
     std::span<const int32_t> tokens;
+    std::span<const int32_t> prompt_tokens; // Optional full prompt for dynamic shortlist tracking across PrefixCache hits
     std::span<const uint32_t> kv_page_ids;
     bool need_last_logits = false;
     bool need_last_hidden = false;
+    int32_t gpu_top_k = 0;                  // When in [1, 64], extract sorted top-K (ids, raw_logits) on GPU
+    float gpu_inv_temp = 0.0f;              // When > 0 and !has_penalties, extract sorted top-64 + exact exp_sum on GPU
+    bool allow_compact_shortlist = false;   // True when caller supports compact Lite shortlist view + id_map (skips 248K scatter!)
 };
 
 struct PrefillChunkOutput {
     std::vector<float> last_logits;          // [vocab_size] FP32 when need_last_logits == true
     std::vector<bf16_t> last_hidden_4s;      // Optional [8192] BF16 when need_last_hidden == true
     const float* last_logits_view = nullptr; // Optional zero-copy view into backend shared logits buffer
+    const int32_t* last_id_map = nullptr;    // Optional shortlist vocab map when last_logits_view is compact Lite shortlist
+    size_t last_logits_vocab = 0;            // Row vocab size of last_logits_view (0 => backend->vocab_size())
     int32_t last_argmax = -1;                // Optional GPU-computed argmax token ID (>= 0 if valid)
+    std::vector<int32_t> last_topk_ids;      // Optional GPU-extracted sorted top-K orig vocab IDs
+    std::vector<float> last_topk_vals;       // Optional GPU-extracted sorted top-K raw logits
+    float last_exp_sum = 0.0f;               // Optional GPU-computed exact sum_i exp((x_i - max)*inv_temp)
 };
 
 struct DecodeVerifySlotInput {
     uint32_t slot_id = 0;
+    ModelProfile profile = ModelProfile::Full;
     uint32_t past_len = 0;
     int32_t committed_token = 0;
     std::span<const int32_t> draft_tokens; // Length K in [0, 3]
     std::span<const uint32_t> kv_page_ids;
+    int32_t gpu_top_k = 0;                  // When in [1, 64], extract sorted top-K (ids, raw_logits) on GPU
+    float gpu_inv_temp = 0.0f;              // When > 0 and !has_penalties, extract sorted top-64 + exact exp_sum on GPU
+    bool allow_compact_shortlist = false;   // True when caller supports compact Lite shortlist view + id_map (skips 248K scatter!)
 };
 
 struct DecodeVerifySlotOutput {
@@ -177,8 +219,16 @@ struct DecodeVerifySlotOutput {
     // Optional zero-copy view into backend shared logits buffer (preferred over target_logits if non-null)
     const float* target_logits_view = nullptr;
     size_t target_logits_count = 0;
+    const int32_t* target_id_map = nullptr;   // Optional shortlist vocab map when target_logits_view is compact Lite shortlist
+    size_t target_row_vocab = 0;              // Row vocab size of target_logits_view (0 => backend->vocab_size())
     // Optional GPU-computed argmax token IDs [1 + K] (used directly for unpenalized greedy verify!)
     std::vector<int32_t> target_argmax;
+    // Optional GPU-extracted sorted top-K (orig vocab IDs & raw logits) for zero-CPU-scan stochastic verify!
+    std::vector<int32_t> target_topk_ids;     // [(1 + K) * target_topk_stride]
+    std::vector<float> target_topk_vals;      // [(1 + K) * target_topk_stride]
+    std::vector<uint32_t> target_topk_counts; // [1 + K] (0 => overflow/fallback to target_logits_view)
+    std::vector<float> target_exp_sums;       // Optional [1 + K] exact GPU sum_i exp((x_i - max)*inv_temp)
+    uint32_t target_topk_stride = 0;
 };
 
 struct CommitVerifySlotInput {
@@ -190,6 +240,7 @@ struct CommitVerifySlotInput {
 
 struct DraftMtp3Request {
     uint32_t slot_id = 0;
+    ModelProfile profile = ModelProfile::Full;
     uint32_t pos = 0;               // MTP KV position (seq_len - 1)
     int32_t committed_token = 0;
     uint32_t k = 3;
@@ -198,6 +249,24 @@ struct DraftMtp3Request {
     const SamplingParams* sampling = nullptr;
     std::mt19937_64* rng = nullptr;
     const std::unordered_map<int32_t, int32_t>* seen_counts = nullptr;
+    // Prompt & generated token IDs for dynamic shortlist / zero-cost N-gram drafting (optional, zero-copy spans)
+    std::span<const int32_t> prompt_tokens;
+    std::span<const int32_t> generated_tokens;
+};
+
+struct DecodeBurstInput {
+    uint32_t slot_id = 0;
+    ModelProfile profile = ModelProfile::Full;
+    uint32_t past_len = 0;
+    int32_t committed_token = 0;
+    uint32_t burst_k = 4;               // Sequential M=1 steps fused into ONE Metal CB
+    std::span<const uint32_t> kv_page_ids;
+    SamplingParams sampling_params{};   // Penalties guaranteed inactive
+    uint64_t rng_seed = 0;              // Per-burst PRNG seed drawn from slot.rng
+};
+
+struct DecodeBurstResult {
+    std::vector<int32_t> emitted_tokens; // Length == burst_k (empty => fallback to decode_verify_batch)
 };
 
 class BatchStepBackend {
@@ -220,6 +289,14 @@ public:
     virtual std::vector<DecodeVerifySlotOutput> decode_verify_batch(
         std::span<const DecodeVerifySlotInput> slots
     ) = 0;
+
+    // Optional C=1 GPU-side multi-token burst decode (eliminates per-token CB submit/wait bubble).
+    // Default returns 0 -> disabled (Qwen4 and mock backends completely untouched).
+    virtual uint32_t max_single_slot_burst_k() const noexcept { return 0u; }
+    virtual DecodeBurstResult decode_burst_single(const DecodeBurstInput& req) {
+        (void)req;
+        return {};
+    }
 
     // Notify backend of verified sequence length for `slot_id` so it commits the
     // accepted prefix [past_len .. new_seq_len) and rolls back rejected draft tokens.
@@ -315,9 +392,11 @@ private:
         uint32_t slot_id = 0;
         uint64_t request_id = 0;
         RequestPriority priority = RequestPriority::Normal;
+        ModelProfile profile = ModelProfile::Full;
         SlotPhase phase = SlotPhase::Empty;
         bool cancel_requested = false;
         bool delta_finished_sent = false;
+        bool complete_sent = false;
 
         std::vector<int32_t> prompt_ids;
         std::vector<VisionSpan> vision_spans;
@@ -335,6 +414,11 @@ private:
         uint32_t last_anchor_seq_len = 0;
 
         SamplingParams sampling_params{};
+        uint32_t max_thinking_tokens = 0;
+        int32_t think_close_token_id = -1;
+        bool in_thinking = false;
+        uint32_t thinking_tokens_used = 0;
+        bool thinking_capped = false;
         bool mtp_enabled = true;
         uint32_t mtp_draft_k = 3;
         bool is_turn_boundary = true;
@@ -344,6 +428,12 @@ private:
         bool prefix_hit_l2 = false;
         TokenDeltaCallback on_delta;
         PrefixMatchCallback on_admitted;
+        CompletionStatsCallback on_complete;
+        bool pin_prefix_on_commit = false;
+        std::vector<int32_t> decision_candidate_tokens;
+        DecisionLogitsCallback on_decision_logits;
+        LogitMaskCallback apply_logit_mask;
+        TokenAcceptedCallback on_token_accepted;
 
         // Decode / MTP3 speculative state
         int32_t pending_committed_token = -1;
@@ -383,6 +473,17 @@ private:
         bool hit_l2 = false;
     };
 
+    struct DeferredCompleteCallback {
+        CompletionStatsCallback cb;
+        RequestCompletionStats stats{};
+    };
+
+    struct DeferredDecisionCallback {
+        DecisionLogitsCallback cb;
+        std::vector<float> logits;
+        uint32_t cached_tokens = 0;
+    };
+
     static bool is_stop_token(const SamplingParams& p, int32_t tok) noexcept;
     static void update_snapshot_incremental(SlotSnapshot& dst, const Slot& s);
     uint32_t effective_mtp_draft_k(uint32_t slot_draft_k, uint32_t active_decoders) const noexcept;
@@ -390,16 +491,22 @@ private:
     void apply_pending_cancels_locked();
     void publish_state_locked();
     void admit_pending_locked(std::vector<DeferredCallback>& callbacks,
-                              std::vector<DeferredAdmitCallback>& admit_callbacks);
+                              std::vector<DeferredAdmitCallback>& admit_callbacks,
+                              std::vector<DeferredCompleteCallback>& complete_callbacks);
     bool ensure_slot_pages(Slot& slot, uint32_t target_seq_len);
     void commit_completed_pages_and_anchors(Slot& slot, bool at_turn_boundary);
     uint32_t compute_prefill_chunk_len(const Slot& slot, bool has_interactive_decoder, bool has_any_decoder) const;
     void finalize_slot_locked(Slot& slot, FinishReason reason, bool emit_terminal_callback,
-                              std::vector<DeferredCallback>& callbacks);
+                              std::vector<DeferredCallback>& callbacks,
+                              std::vector<DeferredCompleteCallback>& complete_callbacks);
     void run_prefill_step(uint32_t slot_id, bool has_interactive_decoder, bool has_any_decoder,
-                          StepSummary& summary, std::vector<DeferredCallback>& callbacks);
+                          StepSummary& summary, std::vector<DeferredCallback>& callbacks,
+                          std::vector<DeferredCompleteCallback>& complete_callbacks,
+                          std::vector<DeferredDecisionCallback>& decision_callbacks);
     void run_decode_batch_step(const std::vector<uint32_t>& batch_slot_ids,
-                               StepSummary& summary, std::vector<DeferredCallback>& callbacks);
+                               bool allow_burst,
+                               StepSummary& summary, std::vector<DeferredCallback>& callbacks,
+                               std::vector<DeferredCompleteCallback>& complete_callbacks);
 
     BatchStepBackend* backend_ = nullptr;
     PrefixCache* prefix_cache_ = nullptr;

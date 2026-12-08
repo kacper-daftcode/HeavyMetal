@@ -17,7 +17,7 @@ from safetensors import safe_open
 
 @torch.no_grad()
 def pytorch_quantize_affine_g64(w: torch.Tensor, bits: int, group_size: int = 64) -> torch.Tensor:
-    """Exact copy of quantize_affine_g64 from /Users/kacper/dev/fitq/scripts/eval_m5max_candidates.py."""
+    """Reference group-64 affine quantization matching HeavyMetal HMQ format."""
     orig_dtype = w.dtype
     *lead, K = w.shape
     assert K % group_size == 0

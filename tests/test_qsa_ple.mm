@@ -3,6 +3,7 @@
 
 #include "hm/loader.hpp"
 #include "hm/metal_context.hpp"
+#include "hm/mtp3.hpp"
 #include "hm/qsa_ple.hpp"
 #include "hm/types.hpp"
 
@@ -1188,11 +1189,190 @@ void test_argmax(const hm::MetalContext& ctx, const hm::QsaPleDispatcher& disp) 
     }
 }
 
+void test_topk_sample(const hm::MetalContext& ctx, const hm::QsaPleDispatcher& disp) {
+    std::printf("\n[6b] Testing hm_topk_sample_f32 (Exact GPU Top-K + Fused Stochastic Sampling)...\n");
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
+    id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)ctx.mtl_queue_raw();
+
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> nd(0.0f, 3.5f);
+
+    // Case 1: Direct Full 248,320 vocab, M=4, do_sample=false, top_k=20 (exact ties + NaN + -inf + few-finite row)
+    {
+        const uint32_t M = 4;
+        const uint32_t V = 248320;
+        const uint32_t K = 20;
+        const uint32_t stride = 64;
+        std::vector<float> logits(size_t(M) * V);
+        for (float& v : logits) v = nd(rng);
+
+        // Row 0: normal + exact ties across different threads
+        logits[0 * V + 50000] = 25.0f;
+        logits[0 * V + 1000] = 25.0f; // lower ID 1000 must sort before 50000
+        logits[0 * V + 200000] = std::numeric_limits<float>::quiet_NaN();
+        // Row 1: exact 10-way tie right at threshold
+        for (uint32_t j = 0; j < 25; ++j) logits[1 * V + 1000 + j * 513] = 30.0f;
+        // Row 2: only 5 finite values, rest -inf
+        for (uint32_t i = 0; i < V; ++i) logits[2 * V + i] = -INFINITY;
+        logits[2 * V + 7] = 5.0f;
+        logits[2 * V + 99] = 4.0f;
+        logits[2 * V + 123456] = 6.0f;
+        logits[2 * V + 248319] = 3.5f;
+        logits[2 * V + 42] = 4.0f; // tie with 99 -> 42 before 99
+        // Row 3: pathological > 1024 identical max values -> MUST return keep==0 (CPU fallback)
+        for (uint32_t i = 0; i < 2000; ++i) logits[3 * V + i * 7] = 50.0f;
+
+        id<MTLBuffer> bLogits = make_buf(dev, logits.data(), logits.size() * 4);
+        id<MTLBuffer> bIds = make_buf(dev, nullptr, size_t(M) * stride * 4);
+        id<MTLBuffer> bVals = make_buf(dev, nullptr, size_t(M) * stride * 4);
+        id<MTLBuffer> bKeep = make_buf(dev, nullptr, size_t(M) * 4);
+        id<MTLBuffer> bSamp = make_buf(dev, nullptr, size_t(M) * 4);
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        disp.encode_topk_sample_f32(
+            (__bridge void*)enc,
+            (__bridge void*)bLogits, 0,
+            nullptr, 0,
+            nullptr, 0,
+            nullptr, 0,
+            (__bridge void*)bIds, 0,
+            (__bridge void*)bVals, 0,
+            (__bridge void*)bKeep, 0,
+            (__bridge void*)bSamp, 0,
+            M, V, V, stride, K, /*do_sample=*/false
+        );
+        [enc endEncoding];
+        commit_and_wait(cb, "topk_extract_full");
+
+        const int32_t* g_ids = static_cast<const int32_t*>([bIds contents]);
+        const float* g_vals = static_cast<const float*>([bVals contents]);
+        const uint32_t* g_keep = static_cast<const uint32_t*>([bKeep contents]);
+        const int32_t* g_samp = static_cast<const int32_t*>([bSamp contents]);
+
+        hm::SamplingParams sp{};
+        sp.temperature = 0.8f;
+        sp.top_p = 0.95f;
+        sp.top_k = static_cast<int32_t>(K);
+
+        CHECK_TRUE(g_keep[0] == K, "Row 0 keep != K");
+        CHECK_TRUE(g_keep[1] == K, "Row 1 keep != K");
+        CHECK_TRUE(g_keep[2] == 5u, "Row 2 finite-only keep != 5");
+        CHECK_TRUE(g_keep[3] == 0u, "Row 3 >1024 tie overflow must return keep==0");
+        CHECK_TRUE(g_ids[0 * stride + 0] == 1000 && g_ids[0 * stride + 1] == 50000, "Row 0 tie-break wrong");
+        CHECK_TRUE(g_samp[0] == 1000 && g_samp[2] == 123456, "argmax output wrong");
+
+        for (uint32_t m = 0; m < 3; ++m) {
+            auto ref_dist = hm::detail::build_filtered_distribution(
+                logits.data() + size_t(m) * V, V, sp, nullptr, nullptr);
+            auto gpu_dist = hm::detail::build_filtered_distribution_from_topk(
+                g_ids + size_t(m) * stride, g_vals + size_t(m) * stride, g_keep[m], sp);
+            CHECK_TRUE(ref_dist.ids == gpu_dist.ids, "GPU topk filtered IDs mismatch vs CPU!");
+            CHECK_TRUE(ref_dist.probs.size() == gpu_dist.probs.size(), "GPU topk probs size mismatch!");
+            for (size_t i = 0; i < ref_dist.probs.size(); ++i) {
+                CHECK_TRUE(std::fabs(ref_dist.probs[i] - gpu_dist.probs[i]) < 1e-12,
+                           "GPU topk double-precision probs mismatch vs CPU!");
+            }
+        }
+        std::printf("  topk_sample_f32 (M=4, V=248320, K=20, ties+NaN+overflow) EXACT BIT-PARITY!\n");
+    }
+
+    // Case 2: Mapped Lite shortlist (98304 + 137 = 98441), do_sample=true, per-row params!
+    {
+        const uint32_t M = 3;
+        const uint32_t V = 98441;
+        const uint32_t stride = 64;
+        std::vector<int32_t> vmap(V);
+        for (uint32_t i = 0; i < V; ++i) vmap[i] = static_cast<int32_t>((i * 2654435761u) % 248320u);
+        // Ensure uniqueness for test determinism
+        std::vector<uint8_t> used(248320u, 0u);
+        uint32_t next_free = 0u;
+        for (uint32_t i = 0; i < V; ++i) {
+            uint32_t id = static_cast<uint32_t>(vmap[i]);
+            if (used[id]) {
+                while (used[next_free]) ++next_free;
+                id = next_free++;
+            }
+            used[id] = 1u;
+            vmap[i] = static_cast<int32_t>(id);
+        }
+
+        std::vector<float> logits(size_t(M) * V);
+        for (float& v : logits) v = nd(rng);
+        std::vector<float> rand_u = {0.01f, 0.50f, 0.99f};
+        std::vector<hm::QsaPleDispatcher::RowSamplingParams> rparams = {
+            {1.0f / 0.7f, 0.90f, 20u, 0u},
+            {1.0f / 1.0f, 0.95f, 40u, 0u},
+            {1.0f / 1.2f, 1.00f, 64u, 0u},
+        };
+
+        id<MTLBuffer> bLogits = make_buf(dev, logits.data(), logits.size() * 4);
+        id<MTLBuffer> bMap = make_buf(dev, vmap.data(), vmap.size() * 4);
+        id<MTLBuffer> bRand = make_buf(dev, rand_u.data(), rand_u.size() * 4);
+        id<MTLBuffer> bRP = make_buf(dev, rparams.data(), rparams.size() * sizeof(hm::QsaPleDispatcher::RowSamplingParams));
+        id<MTLBuffer> bIds = make_buf(dev, nullptr, size_t(M) * stride * 4);
+        id<MTLBuffer> bProbs = make_buf(dev, nullptr, size_t(M) * stride * 4);
+        id<MTLBuffer> bKeep = make_buf(dev, nullptr, size_t(M) * 4);
+        id<MTLBuffer> bSamp = make_buf(dev, nullptr, size_t(M) * 4);
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        disp.encode_topk_sample_f32(
+            (__bridge void*)enc,
+            (__bridge void*)bLogits, 0,
+            (__bridge void*)bMap, 0,
+            (__bridge void*)bRand, 0,
+            (__bridge void*)bRP, 0,
+            (__bridge void*)bIds, 0,
+            (__bridge void*)bProbs, 0,
+            (__bridge void*)bKeep, 0,
+            (__bridge void*)bSamp, 0,
+            M, V, V, stride, 64u, /*do_sample=*/true
+        );
+        [enc endEncoding];
+        commit_and_wait(cb, "topk_sample_mapped");
+
+        const int32_t* g_ids = static_cast<const int32_t*>([bIds contents]);
+        const float* g_probs = static_cast<const float*>([bProbs contents]);
+        const uint32_t* g_keep = static_cast<const uint32_t*>([bKeep contents]);
+        const int32_t* g_samp = static_cast<const int32_t*>([bSamp contents]);
+
+        const float temps[3] = {0.7f, 1.0f, 1.2f};
+        for (uint32_t m = 0; m < M; ++m) {
+            hm::SamplingParams sp{};
+            sp.temperature = temps[m];
+            sp.top_p = rparams[m].top_p;
+            sp.top_k = static_cast<int32_t>(rparams[m].top_k);
+            auto ref_dist = hm::detail::build_filtered_distribution(
+                logits.data() + size_t(m) * V, V, sp, nullptr, vmap.data());
+
+            const uint32_t keep = g_keep[m];
+            CHECK_TRUE(keep > 0u && keep <= rparams[m].top_k, "Invalid keep in mapped stochastic mode!");
+            CHECK_TRUE(keep == ref_dist.ids.size(), "Mapped stochastic keep size mismatch vs CPU!");
+            double sum_p = 0.0;
+            bool found_sampled = false;
+            for (uint32_t i = 0; i < keep; ++i) {
+                CHECK_TRUE(g_ids[m * stride + i] == ref_dist.ids[i], "Mapped stochastic ID order mismatch!");
+                CHECK_TRUE(std::fabs(double(g_probs[m * stride + i]) - ref_dist.probs[i]) < 1e-5,
+                           "Mapped stochastic prob mismatch vs CPU!");
+                sum_p += double(g_probs[m * stride + i]);
+                if (g_ids[m * stride + i] == g_samp[m]) found_sampled = true;
+            }
+            CHECK_TRUE(std::fabs(sum_p - 1.0) < 1e-5, "Mapped stochastic probs do not sum to 1!");
+            CHECK_TRUE(found_sampled, "Sampled token not in returned q_dist!");
+        }
+        std::printf("  topk_sample_f32 (M=3, V=98441 mapped, per-row T/top_p/top_k) EXACT MATCH!\n");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::string metallib_path;
-    std::string model_dir = "/Users/kacper/dev/models/Qwen4-35B-A3B-HeavyMetal-6b8b";
+    std::string model_dir;
+    if (const char* env_dir = std::getenv("HM_TEST_QWEN4_DIR"); env_dir && env_dir[0] != '\0') {
+        model_dir = env_dir;
+    }
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--metallib" && i + 1 < argc) metallib_path = argv[++i];
@@ -1213,6 +1393,7 @@ int main(int argc, char** argv) {
         test_qsa_prep_mrope(ctx, disp);
         test_qsa_indexer_and_attention(ctx, disp);
         test_argmax(ctx, disp);
+        test_topk_sample(ctx, disp);
 
         std::printf("\n[test_qsa_ple] ALL ENGINE 4 QSA & PLE TESTS PASSED!\n");
         return 0;

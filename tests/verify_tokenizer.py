@@ -4,6 +4,7 @@ and official HuggingFace/tiktoken Qwen4Tokenizer across diverse text, code, Unic
 """
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -16,9 +17,13 @@ def escape_line(s: str) -> str:
 
 
 def main() -> int:
-    model_dir = "/Users/kacper/dev/models/Qwen4-35B-A3B"
-    hm_dir = "/Users/kacper/dev/models/Qwen4-35B-A3B-HeavyMetal-6b8b"
-    bin_path = "/Users/kacper/dev/HeavyMetal/build/test_tokenizer"
+    repo_root = Path(__file__).resolve().parent.parent
+    model_dir = os.environ.get("HM_TEST_QWEN4_SRC_DIR", sys.argv[1] if len(sys.argv) > 1 else "")
+    hm_dir = os.environ.get("HM_TEST_QWEN4_DIR", sys.argv[2] if len(sys.argv) > 2 else model_dir)
+    bin_path = os.environ.get("HM_TEST_TOKENIZER_BIN", str(repo_root / "build" / "test_tokenizer"))
+    if not model_dir:
+        print("Usage: verify_tokenizer.py <qwen4_hf_dir> [qwen4_hmq_dir] (or set HM_TEST_QWEN4_SRC_DIR)", file=sys.stderr)
+        return 2
 
     tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
 
@@ -47,8 +52,8 @@ def main() -> int:
 
     # Also test real chunks of HeavyMetal source files!
     for fpath in [
-        "/Users/kacper/dev/HeavyMetal/include/hm/quant_spec.hpp",
-        "/Users/kacper/dev/HeavyMetal/docs/ARCHITECTURE.md",
+        repo_root / "include" / "hm" / "quant_spec.hpp",
+        repo_root / "docs" / "ARCHITECTURE.md",
     ]:
         txt = Path(fpath).read_text()
         for off in range(0, min(len(txt), 8000), 1000):

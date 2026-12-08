@@ -450,8 +450,13 @@ kernel void hm_selected_logprob_f32(
         const float val = (lane < 16u) ? sg_sums[lane] : 0.0f;
         const float total = simd_sum(val);
         if (lane == 0u) {
-            const int tok = selected_ids[k];
-            const float tok_l = (tok >= 0 && uint(tok) < a.vocab_size) ? row[uint(tok)] : max_v;
+            float tok_l = max_v;
+            if (a._pad0 == 0u) {
+                const int tok = selected_ids[k];
+                if (tok >= 0 && uint(tok) < a.vocab_size) {
+                    tok_l = row[uint(tok)];
+                }
+            }
             out_logprobs[k] = (tok_l - max_v) - log(max(total, 1e-30f));
         }
     }

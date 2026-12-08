@@ -114,6 +114,31 @@ struct ArgmaxArgs {
 };
 static_assert(sizeof(ArgmaxArgs) == 16);
 
+struct ScatterShortlistArgs {
+    uint32_t M;
+    uint32_t active_vocab;
+    uint32_t full_vocab;
+    uint32_t _pad;
+};
+static_assert(sizeof(ScatterShortlistArgs) == 16);
+
+struct TopKSampleArgs {
+    uint32_t M;
+    uint32_t vocab_size;
+    uint32_t row_stride;
+    uint32_t out_stride;
+    uint32_t top_k;
+    uint32_t use_vocab_map;
+    uint32_t do_sample;
+    uint32_t per_row_params;
+    float inv_temp;
+    float top_p;
+    uint32_t _pad0;
+    uint32_t _pad1;
+};
+static_assert(sizeof(TopKSampleArgs) == 48);
+static_assert(sizeof(QsaPleDispatcher::RowSamplingParams) == 16);
+
 inline id<MTLComputePipelineState> bridge_pso(void* raw) {
     return (__bridge id<MTLComputePipelineState>)raw;
 }
@@ -150,7 +175,11 @@ QsaPleDispatcher::QsaPleDispatcher(const MetalContext& ctx)
       pso_qsa_attn_bf16_gated_(ctx_.mtl_pipeline_raw("hm_qsa_attn_bf16_gated")),
       pso_qsa_attn_bf16_splitk_(ctx_.mtl_pipeline_raw("hm_qsa_attn_bf16_splitk")),
       pso_qsa_attn_splitk_reduce_gated_(ctx_.mtl_pipeline_raw("hm_qsa_attn_splitk_reduce_gated")),
-      pso_argmax_f32_(ctx_.mtl_pipeline_raw("hm_argmax_f32")) {}
+      pso_argmax_f32_(ctx_.mtl_pipeline_raw("hm_argmax_f32")),
+      pso_argmax_mapped_f32_(ctx_.mtl_pipeline_raw("hm_argmax_mapped_f32")),
+      pso_fill_neg_inf_f32_(ctx_.mtl_pipeline_raw("hm_fill_neg_inf_f32")),
+      pso_scatter_shortlist_logits_f32_(ctx_.mtl_pipeline_raw("hm_scatter_shortlist_logits_f32")),
+      pso_topk_sample_f32_(ctx_.mtl_pipeline_raw("hm_topk_sample_f32")) {}
 
 void QsaPleDispatcher::encode_embed_tokens_to_hc4(
     void* mtl_encoder_raw,
@@ -538,6 +567,116 @@ void QsaPleDispatcher::encode_argmax_f32(
     [enc setBuffer:(__bridge id<MTLBuffer>)(out_vals_buf ? out_vals_buf : out_ids_buf)
             offset:(out_vals_buf ? out_vals_off : 0) atIndex:2];
     [enc setBytes:&args length:sizeof(args) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+}
+
+void QsaPleDispatcher::encode_argmax_mapped_f32(
+    void* mtl_encoder_raw,
+    void* logits_f32_buf, uint64_t logits_f32_off,
+    void* vocab_map_buf, uint64_t vocab_map_off,
+    void* out_ids_buf, uint64_t out_ids_off,
+    void* out_vals_buf, uint64_t out_vals_off,
+    uint32_t M,
+    uint32_t active_vocab_size
+) const {
+    if (M == 0u || active_vocab_size == 0u) return;
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
+    ArgmaxArgs args{M, active_vocab_size, (out_vals_buf != nullptr) ? 1u : 0u, 0u};
+
+    [enc setComputePipelineState:bridge_pso(pso_argmax_mapped_f32_)];
+    [enc setBuffer:(__bridge id<MTLBuffer>)logits_f32_buf offset:logits_f32_off atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)vocab_map_buf offset:vocab_map_off atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)out_ids_buf offset:out_ids_off atIndex:2];
+    [enc setBuffer:(__bridge id<MTLBuffer>)(out_vals_buf ? out_vals_buf : out_ids_buf)
+            offset:(out_vals_buf ? out_vals_off : 0) atIndex:3];
+    [enc setBytes:&args length:sizeof(args) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+}
+
+void QsaPleDispatcher::encode_scatter_shortlist_logits_f32(
+    void* mtl_encoder_raw,
+    void* src_shortlist_buf, uint64_t src_shortlist_off,
+    void* vocab_map_buf, uint64_t vocab_map_off,
+    void* dst_full_buf, uint64_t dst_full_off,
+    uint32_t M,
+    uint32_t active_vocab_size,
+    uint32_t full_vocab_size
+) const {
+    if (M == 0u || active_vocab_size == 0u || full_vocab_size == 0u) return;
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
+
+    const uint32_t total_elems = M * full_vocab_size;
+    const uint32_t n_vec4 = (total_elems + 3u) / 4u;
+    [enc setComputePipelineState:bridge_pso(pso_fill_neg_inf_f32_)];
+    [enc setBuffer:(__bridge id<MTLBuffer>)dst_full_buf offset:dst_full_off atIndex:0];
+    [enc setBytes:&total_elems length:sizeof(total_elems) atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake((n_vec4 + 255u) / 256u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    ScatterShortlistArgs sargs{M, active_vocab_size, full_vocab_size, 0u};
+    [enc setComputePipelineState:bridge_pso(pso_scatter_shortlist_logits_f32_)];
+    [enc setBuffer:(__bridge id<MTLBuffer>)src_shortlist_buf offset:src_shortlist_off atIndex:0];
+    [enc setBuffer:(__bridge id<MTLBuffer>)vocab_map_buf offset:vocab_map_off atIndex:1];
+    [enc setBuffer:(__bridge id<MTLBuffer>)dst_full_buf offset:dst_full_off atIndex:2];
+    [enc setBytes:&sargs length:sizeof(sargs) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake((active_vocab_size + 255u) / 256u, M, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void QsaPleDispatcher::encode_topk_sample_f32(
+    void* mtl_encoder_raw,
+    void* logits_f32_buf, uint64_t logits_f32_off,
+    void* vocab_map_buf, uint64_t vocab_map_off,
+    void* rand_u_buf, uint64_t rand_u_off,
+    void* row_params_buf, uint64_t row_params_off,
+    void* out_ids_buf, uint64_t out_ids_off,
+    void* out_vals_buf, uint64_t out_vals_off,
+    void* out_keep_buf, uint64_t out_keep_off,
+    void* out_sampled_ids_buf, uint64_t out_sampled_ids_off,
+    uint32_t M,
+    uint32_t vocab_size,
+    uint32_t row_stride,
+    uint32_t out_stride,
+    uint32_t top_k,
+    bool do_sample,
+    float temperature,
+    float top_p
+) const {
+    if (M == 0u || vocab_size == 0u || out_stride == 0u) return;
+    id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)mtl_encoder_raw;
+    const float inv_temp = 1.0f / std::max(temperature, 1e-6f);
+    TopKSampleArgs args{
+        M,
+        vocab_size,
+        (row_stride >= vocab_size) ? row_stride : vocab_size,
+        out_stride,
+        top_k,
+        (vocab_map_buf != nullptr) ? 1u : 0u,
+        do_sample ? 1u : 0u,
+        (row_params_buf != nullptr) ? 1u : 0u,
+        inv_temp,
+        top_p,
+        0u,
+        0u
+    };
+
+    id<MTLBuffer> bLogits = (__bridge id<MTLBuffer>)logits_f32_buf;
+    id<MTLBuffer> bMap = (__bridge id<MTLBuffer>)(vocab_map_buf ? vocab_map_buf : out_ids_buf);
+    id<MTLBuffer> bRand = (__bridge id<MTLBuffer>)(rand_u_buf ? rand_u_buf : out_vals_buf);
+    id<MTLBuffer> bRowP = (__bridge id<MTLBuffer>)(row_params_buf ? row_params_buf : out_vals_buf);
+
+    [enc setComputePipelineState:bridge_pso(pso_topk_sample_f32_)];
+    [enc setBuffer:bLogits offset:logits_f32_off atIndex:0];
+    [enc setBuffer:bMap offset:(vocab_map_buf ? vocab_map_off : 0) atIndex:1];
+    [enc setBuffer:bRand offset:(rand_u_buf ? rand_u_off : 0) atIndex:2];
+    [enc setBuffer:bRowP offset:(row_params_buf ? row_params_off : 0) atIndex:3];
+    [enc setBuffer:(__bridge id<MTLBuffer>)out_ids_buf offset:out_ids_off atIndex:4];
+    [enc setBuffer:(__bridge id<MTLBuffer>)out_vals_buf offset:out_vals_off atIndex:5];
+    [enc setBuffer:(__bridge id<MTLBuffer>)out_keep_buf offset:out_keep_off atIndex:6];
+    [enc setBuffer:(__bridge id<MTLBuffer>)out_sampled_ids_buf offset:out_sampled_ids_off atIndex:7];
+    [enc setBytes:&args length:sizeof(args) atIndex:8];
     [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
 }
 

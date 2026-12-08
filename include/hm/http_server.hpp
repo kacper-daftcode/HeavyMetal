@@ -1,7 +1,9 @@
 #pragma once
 
 #include "hm/chat_template.hpp"
+#include "hm/jev_engine.hpp"
 #include "hm/json.hpp"
+#include "hm/power_monitor.hpp"
 #include "hm/sampler.hpp"
 
 #include <atomic>
@@ -37,6 +39,34 @@ struct MetricsSnapshot {
     uint64_t total_requests = 0;
     uint64_t total_prompt_tokens = 0;
     uint64_t total_completion_tokens = 0;
+    uint64_t gpu_allocated_bytes = 0;
+};
+
+// Per-model status snapshot for /health and /metrics in multi-model servers.
+struct ModelRuntimeStatus {
+    std::string id;
+    std::vector<std::string> aliases;
+    std::string arch;
+    bool loaded = false;
+    uint32_t active_slots = 0;
+    uint32_t queued = 0;
+    uint32_t idle_timeout_sec = 0;
+    double idle_seconds = 0.0;
+    double tok_s = 0.0;
+    uint64_t estimated_memory_bytes = 0;
+};
+
+// Result returned by InferenceBackend::wake().
+struct WakeResult {
+    bool engine_loaded = true;
+    bool was_loaded = true;        // true if already loaded before this wake() call
+    double wake_ms = 0.0;          // 0.0 when already loaded; reload latency in ms when woken from idle
+};
+
+// Idle timer metadata returned by InferenceBackend::idle_status() for GET /health.
+struct IdleStatus {
+    uint32_t idle_timeout_sec = 0; // configured auto-unload timeout in seconds (0 = disabled)
+    double idle_seconds = 0.0;     // seconds since last activity (0.0 when busy or unloaded)
 };
 
 // Token usage statistics for OpenAI `usage` responses.
@@ -57,6 +87,8 @@ struct ChatCompletionRequest {
     std::vector<JsonValue> messages;
     std::vector<JsonValue> tools;
     JsonValue tool_choice;                        // null, string, or object
+    JsonValue response_format;                    // null, {"type":"text"|"json_object"|"json_schema", ...}
+    bool pin_prefix = false;                      // Pin prompt prefix in L1/L2 PrefixCache (e.g. cache_control)
     bool stream = false;
     bool stream_include_usage = false;
 
@@ -67,6 +99,8 @@ struct ChatCompletionRequest {
 
     std::optional<bool> enable_thinking;          // from chat_template_kwargs or top-level
     std::optional<std::string> reasoning_effort;  // "xhigh" | "high" | "low" | "off"
+    bool force_empty_think = false;               // from force_empty_think / skip_thinking (keeps msgs[0] effort & KV cache)
+    std::optional<uint32_t> max_thinking_tokens;  // from max_thinking_tokens / thinking_budget (0 = force empty think)
     bool preserve_thinking = true;
     std::string effective_reasoning_effort = "high";
 
@@ -79,6 +113,11 @@ struct ChatCompletionRequest {
     bool allow_local_file_images = false;
     size_t max_local_image_bytes = 32ull * 1024ull * 1024ull;
 
+    // True when thinking is explicitly bypassed at generation prompt without altering msgs[0].
+    bool effective_force_empty_think() const noexcept {
+        return force_empty_think || (max_thinking_tokens.has_value() && *max_thinking_tokens == 0u);
+    }
+
     // Build a ChatTemplateRequest ready for Qwen4ChatRenderer::render_tokens().
     ChatTemplateRequest to_chat_template_request(bool add_generation_prompt = true) const {
         ChatTemplateRequest r;
@@ -87,11 +126,30 @@ struct ChatCompletionRequest {
         r.add_generation_prompt = add_generation_prompt;
         r.enable_thinking = enable_thinking;
         r.reasoning_effort = reasoning_effort;
+        r.force_empty_think = effective_force_empty_think();
         r.preserve_thinking = preserve_thinking;
         r.allow_local_file_images = allow_local_file_images;
         r.max_local_image_bytes = max_local_image_bytes;
         return r;
     }
+};
+
+// Parsed OpenAI POST /v1/completions request (raw text completion, zero chat-template overhead).
+struct CompletionRequest {
+    std::string request_id;                       // e.g. "cmpl-<hex>"
+    std::string model;
+    std::string prompt;
+    bool stream = false;
+    bool stream_include_usage = false;
+    bool echo = false;
+
+    std::optional<uint32_t> max_tokens;
+    SamplingParams sampling;
+    bool has_seed = false;
+    std::vector<std::string> stop;
+
+    JsonValue raw_body;
+    std::function<bool()> poll_disconnected;
 };
 
 // Incremental chunk delivered from InferenceBackend::run_chat_completion() to HttpServer.
@@ -123,11 +181,76 @@ public:
     virtual ~InferenceBackend() = default;
 
     virtual std::string model_id() = 0;
+    // All exposed model IDs for GET /v1/models (e.g. {"qwen4-35b-a3b", "qwen4-35b-a3b-lite"}).
+    virtual std::vector<std::string> model_ids() { return {model_id()}; }
+    virtual bool has_model(const std::string& id) {
+        const auto ids = model_ids();
+        for (const auto& m : ids) {
+            if (m == id) return true;
+        }
+        return id == model_id();
+    }
+    virtual bool uses_bailing_tool_format() const noexcept { return false; }
+    virtual bool uses_bailing_tool_format_for_model(const std::string& /*model*/) const noexcept {
+        return uses_bailing_tool_format();
+    }
+    // Resolve virtual model IDs such as "auto" to a concrete registered model ID.
+    virtual std::string resolve_model_for_request(
+        const ChatCompletionRequest& req,
+        std::string* out_reason = nullptr
+    ) {
+        if (out_reason) out_reason->clear();
+        return req.model;
+    }
+    // Optional macOS battery/thermal telemetry & effective power policy for /health & /metrics.
+    virtual std::optional<PowerSnapshot> power_snapshot() const { return std::nullopt; }
+    virtual std::optional<EffectivePowerPolicy> power_policy() const { return std::nullopt; }
+    // Optional single-pass zero-AR Jev logit extraction for POST /v1/decide.
+    virtual JevScoreOutput score_decision_candidates(
+        const std::string& /*model*/,
+        const std::string& /*prefix*/,
+        const std::string& /*suffix*/,
+        const std::vector<std::string>& /*images*/,
+        const std::vector<std::string>& /*candidate_labels*/,
+        bool /*allow_local_file_images*/,
+        std::atomic<bool>& /*client_disconnected*/
+    ) {
+        throw std::runtime_error("Single-pass decision scoring (/v1/decide) is not supported by this backend");
+    }
     virtual MetricsSnapshot get_metrics() = 0;
 
-    // Optional lifecycle hook: unload model & GPU buffers if idle (returns true if unloaded or already idle).
+    // Optional lifecycle hooks: wake/keep-alive, idle status, per-model status, and idle unload.
+    virtual WakeResult wake() {
+        const bool loaded = is_loaded();
+        return WakeResult{loaded, loaded, 0.0};
+    }
+    virtual WakeResult wake_model(const std::string& /*model*/) {
+        return wake();
+    }
+    virtual IdleStatus idle_status() const noexcept {
+        return IdleStatus{0, 0.0};
+    }
     virtual bool unload_if_idle() { return false; }
+    virtual bool unload_model_if_idle(const std::string& /*model*/) {
+        return unload_if_idle();
+    }
     virtual bool is_loaded() const noexcept { return true; }
+    virtual std::vector<ModelRuntimeStatus> model_statuses() {
+        ModelRuntimeStatus st;
+        st.id = model_id();
+        for (const auto& mid : model_ids()) {
+            if (mid != st.id) st.aliases.push_back(mid);
+        }
+        st.loaded = is_loaded();
+        const IdleStatus is = idle_status();
+        st.idle_timeout_sec = is.idle_timeout_sec;
+        st.idle_seconds = is.idle_seconds;
+        const MetricsSnapshot ms = get_metrics();
+        st.active_slots = ms.active_slots;
+        st.queued = ms.queued;
+        st.tok_s = ms.tok_s;
+        return {std::move(st)};
+    }
 
     // Execute one chat completion request. Calls `on_chunk` for each generated piece and
     // once with `is_final = true` at completion. Poll `client_disconnected.load()` to abort
@@ -137,6 +260,33 @@ public:
         const StreamCallback& on_chunk,
         std::atomic<bool>& client_disconnected
     ) = 0;
+
+    // Execute one raw text completion request (POST /v1/completions).
+    // Default implementation wraps the prompt into a non-thinking chat request so mocks keep working.
+    virtual void run_completion(
+        const CompletionRequest& req,
+        const StreamCallback& on_chunk,
+        std::atomic<bool>& client_disconnected
+    ) {
+        ChatCompletionRequest creq;
+        creq.request_id = req.request_id;
+        creq.model = req.model;
+        creq.stream = req.stream;
+        creq.stream_include_usage = req.stream_include_usage;
+        creq.max_tokens = req.max_tokens;
+        creq.sampling = req.sampling;
+        creq.has_seed = req.has_seed;
+        creq.stop = req.stop;
+        creq.enable_thinking = false;
+        creq.effective_reasoning_effort = "off";
+        creq.raw_body = req.raw_body;
+        creq.poll_disconnected = req.poll_disconnected;
+        JsonValue msg = JsonValue::object();
+        msg.set("role", JsonValue("user"));
+        msg.set("content", JsonValue(req.prompt));
+        creq.messages.push_back(std::move(msg));
+        run_chat_completion(creq, on_chunk, client_disconnected);
+    }
 };
 
 struct HttpServerConfig {
@@ -152,6 +302,10 @@ struct HttpServerConfig {
     size_t max_pending_connections = 256;              // cap on queued accepted sockets
     bool allow_local_file_images = false;              // LFI protection: disable file:// and /path over HTTP by default
     size_t max_local_image_bytes = 32ull * 1024ull * 1024ull; // 32 MiB cap for local image files
+    std::string api_key;                               // Optional Bearer token; empty disables auth
+    std::vector<std::string> cors_allowed_origins = {"*"}; // Empty = disable CORS; {"*"} = wildcard; or explicit list
+    bool strict_model_validation = false;              // Return 404 when requested model is not registered
+    bool access_log = false;                           // Emit structured access log entries via hm::Logger
 };
 
 // Native C++20 multi-threaded POSIX TCP HTTP/1.1 + SSE OpenAI-compatible server.
@@ -185,6 +339,12 @@ public:
         size_t max_local_image_bytes = 32ull * 1024ull * 1024ull
     );
 
+    // Parse & validate an OpenAI POST /v1/completions JSON body (also exposed for testing).
+    static CompletionRequest parse_completion_request(
+        const JsonValue& body,
+        const std::string& default_model_id
+    );
+
 private:
     struct HttpRequest {
         std::string method;
@@ -205,27 +365,43 @@ private:
                            int& out_error_status, std::string& out_error_msg, bool first_request);
     bool handle_request(int client_fd, const HttpRequest& req, bool keep_alive);
 
-    bool handle_health(int client_fd, bool keep_alive);
-    bool handle_models(int client_fd, std::string_view model_subpath, bool keep_alive);
-    bool handle_metrics(int client_fd, std::string_view query, bool keep_alive);
+    bool handle_health(int client_fd, const HttpRequest& req, bool keep_alive);
+    bool handle_wake(int client_fd, const HttpRequest& req, bool keep_alive);
+    bool handle_unload(int client_fd, const HttpRequest& req, bool keep_alive);
+    bool handle_models(int client_fd, const HttpRequest& req, std::string_view model_subpath, bool keep_alive);
+    bool handle_metrics(int client_fd, const HttpRequest& req, std::string_view query, bool keep_alive);
     bool handle_chat_completions(int client_fd, const HttpRequest& req, bool keep_alive);
+    bool handle_completions(int client_fd, const HttpRequest& req, bool keep_alive);
+    bool handle_anthropic_messages(int client_fd, const HttpRequest& req, bool keep_alive);
+    bool handle_decide(int client_fd, const HttpRequest& req, bool keep_alive);
+
+    bool check_auth(const HttpRequest& req) const noexcept;
+    std::string build_cors_headers(const HttpRequest& req) const;
 
     bool send_response(int client_fd, int status, std::string_view status_text,
-                       std::string_view content_type, std::string_view body, bool keep_alive);
+                       std::string_view content_type, std::string_view body, bool keep_alive,
+                       std::string_view extra_headers = {});
     bool send_openai_error(int client_fd, int status, std::string_view message,
-                           std::string_view error_type, bool keep_alive);
+                           std::string_view error_type, bool keep_alive,
+                           std::string_view extra_headers = {},
+                           std::string_view error_code = {});
+    bool send_anthropic_error(int client_fd, int status, std::string_view error_type,
+                              std::string_view message, bool keep_alive,
+                              std::string_view extra_headers = {});
     bool send_all(int client_fd, const char* data, size_t len, std::atomic<bool>* disconnected = nullptr);
     bool send_chunked(int client_fd, std::string_view payload, std::atomic<bool>* disconnected = nullptr);
     int poll_read_or_wakeup(int fd, int timeout_ms);
 
     std::shared_ptr<InferenceBackend> backend_;
     HttpServerConfig cfg_;
+    JevRunner jev_runner_{kJevDefaultPriorCacheCapacity};
 
-    int listen_fd_ = -1;
+    std::vector<int> listen_fds_;
     int wakeup_pipe_[2] = {-1, -1};
     std::atomic<uint16_t> bound_port_{0};
     std::atomic<bool> running_{false};
     std::atomic<bool> stopping_{false};
+    std::atomic<uint32_t> active_workers_{0};
 
     std::chrono::steady_clock::time_point start_time_;
     int64_t created_epoch_ = 0;
@@ -233,6 +409,8 @@ private:
     std::atomic<uint64_t> total_requests_{0};
     std::atomic<uint64_t> total_prompt_tokens_{0};
     std::atomic<uint64_t> total_completion_tokens_{0};
+    std::atomic<uint64_t> http_errors_4xx_{0};
+    std::atomic<uint64_t> http_errors_5xx_{0};
 
     std::mutex lifecycle_mu_;
     std::mutex state_mu_;

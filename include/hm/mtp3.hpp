@@ -51,27 +51,29 @@ inline int32_t greedy_argmax_penalized(
     const float* logits,
     size_t vocab_size,
     const SamplingParams& p,
-    const std::unordered_map<int32_t, int32_t>* seen_counts
+    const std::unordered_map<int32_t, int32_t>* seen_counts,
+    const int32_t* id_map = nullptr
 ) noexcept {
     if (!logits || vocab_size == 0) return 0;
     const bool has_penalties = (seen_counts != nullptr && !seen_counts->empty() &&
                                 (p.presence_penalty != 0.0f || p.repetition_penalty != 1.0f));
-    int32_t best_id = 0;
+    int32_t best_id = id_map ? id_map[0] : 0;
     float best_val = -std::numeric_limits<float>::infinity();
     if (!has_penalties) {
         for (size_t i = 0; i < vocab_size; ++i) {
             const float v = logits[i];
             if (v > best_val) {
                 best_val = v;
-                best_id = static_cast<int32_t>(i);
+                best_id = id_map ? id_map[i] : static_cast<int32_t>(i);
             }
         }
     } else {
         for (size_t i = 0; i < vocab_size; ++i) {
-            const float v = apply_sampling_penalties(logits[i], static_cast<int32_t>(i), p, seen_counts);
+            const int32_t orig_id = id_map ? id_map[i] : static_cast<int32_t>(i);
+            const float v = apply_sampling_penalties(logits[i], orig_id, p, seen_counts);
             if (v > best_val) {
                 best_val = v;
-                best_id = static_cast<int32_t>(i);
+                best_id = orig_id;
             }
         }
     }
@@ -116,11 +118,14 @@ struct FilteredDistribution {
 };
 
 // Exact temperature + top-k + top-p + penalty filtered probability distribution matching hm::Sampler.
+// When `id_map != nullptr`, entry `i` maps to original vocab ID `id_map[i]` and the returned
+// FilteredDistribution is always sparse over original vocab IDs (lossless Leviathan-2023 q_dist!).
 inline FilteredDistribution build_filtered_distribution(
     const float* logits,
     size_t vocab_size,
     const SamplingParams& p,
-    const std::unordered_map<int32_t, int32_t>* seen_counts
+    const std::unordered_map<int32_t, int32_t>* seen_counts,
+    const int32_t* id_map = nullptr
 ) {
     FilteredDistribution dist;
     if (!logits || vocab_size == 0) return dist;
@@ -133,21 +138,49 @@ inline FilteredDistribution build_filtered_distribution(
     const float neg_inf = -std::numeric_limits<float>::infinity();
 
     auto safe_logit = [&](size_t i) noexcept -> float {
+        const int32_t orig_id = id_map ? id_map[i] : static_cast<int32_t>(i);
         const float raw = has_penalties
-                              ? apply_sampling_penalties(logits[i], static_cast<int32_t>(i), p, seen_counts)
+                              ? apply_sampling_penalties(logits[i], orig_id, p, seen_counts)
                               : logits[i];
         return std::isnan(raw) ? neg_inf : raw;
     };
 
-    // Pure temperature softmax without top-k / top-p truncation: single O(V) dense pass
+    // Pure temperature softmax without top-k / top-p truncation: single O(V) pass
     if (!use_topk && !use_topp) {
-        dist.dense = true;
-        dist.dense_probs.resize(vocab_size);
         float max_l = neg_inf;
         for (size_t i = 0; i < vocab_size; ++i) {
             const float v = safe_logit(i);
             if (v > max_l) max_l = v;
         }
+        if (id_map != nullptr) {
+            dist.dense = false;
+            dist.ids.resize(vocab_size);
+            dist.probs.resize(vocab_size);
+            double sum = 0.0;
+            if (std::isfinite(max_l)) {
+                for (size_t i = 0; i < vocab_size; ++i) {
+                    const float v = safe_logit(i);
+                    const double pr = std::isfinite(v)
+                                          ? std::exp((static_cast<double>(v) - static_cast<double>(max_l)) * inv_temp)
+                                          : 0.0;
+                    dist.ids[i] = id_map[i];
+                    dist.probs[i] = pr;
+                    sum += pr;
+                }
+            } else {
+                for (size_t i = 0; i < vocab_size; ++i) dist.ids[i] = id_map[i];
+            }
+            if (sum > 0.0 && std::isfinite(sum)) {
+                const double inv_sum = 1.0 / sum;
+                for (double& pr : dist.probs) pr *= inv_sum;
+            } else {
+                const double unif = 1.0 / static_cast<double>(vocab_size);
+                for (double& pr : dist.probs) pr = unif;
+            }
+            return dist;
+        }
+        dist.dense = true;
+        dist.dense_probs.resize(vocab_size);
         double sum = 0.0;
         if (std::isfinite(max_l)) {
             for (size_t i = 0; i < vocab_size; ++i) {
@@ -184,7 +217,7 @@ inline FilteredDistribution build_filtered_distribution(
         heap.reserve(k);
         WorseFirst cmp;
         for (size_t i = 0; i < vocab_size; ++i) {
-            const int32_t id = static_cast<int32_t>(i);
+            const int32_t id = id_map ? id_map[i] : static_cast<int32_t>(i);
             const float v = safe_logit(i);
             if (heap.size() < k) {
                 heap.emplace_back(v, id);
@@ -199,7 +232,7 @@ inline FilteredDistribution build_filtered_distribution(
     } else {
         cands.resize(vocab_size);
         for (size_t i = 0; i < vocab_size; ++i) {
-            cands[i] = {safe_logit(i), static_cast<int32_t>(i)};
+            cands[i] = {safe_logit(i), id_map ? id_map[i] : static_cast<int32_t>(i)};
         }
     }
 
@@ -252,6 +285,220 @@ inline FilteredDistribution build_filtered_distribution(
         dist.probs[i] = valid_kept ? (probs[i] * inv_kept) : inv_kept;
     }
     return dist;
+}
+
+// Fast O(K <= 64) exact double-precision FilteredDistribution builder from GPU-extracted
+// sorted top-K (ids, raw_logits). Produces bit-exact parity with build_filtered_distribution()
+// when no penalties are active and 0 < top_k <= 64!
+inline FilteredDistribution build_filtered_distribution_from_topk(
+    const int32_t* ids,
+    const float* raw_logits,
+    size_t count,
+    const SamplingParams& p
+) {
+    FilteredDistribution dist;
+    if (!ids || !raw_logits || count == 0) return dist;
+
+    const double inv_temp = 1.0 / static_cast<double>(std::max(p.temperature, 1e-6f));
+    const bool use_topp = (p.top_p > 0.0f && p.top_p < 1.0f);
+    const double max_l = static_cast<double>(raw_logits[0]);
+
+    double probs[64];
+    const size_t n = std::min<size_t>(count, 64u);
+    double sum = 0.0;
+    if (std::isfinite(max_l)) {
+        for (size_t i = 0; i < n; ++i) {
+            const double val = static_cast<double>(raw_logits[i]);
+            const double pr = std::isfinite(val) ? std::exp((val - max_l) * inv_temp) : 0.0;
+            probs[i] = pr;
+            sum += pr;
+        }
+    } else {
+        for (size_t i = 0; i < n; ++i) probs[i] = 0.0;
+    }
+    if (sum > 0.0 && std::isfinite(sum)) {
+        const double inv_sum = 1.0 / sum;
+        for (size_t i = 0; i < n; ++i) probs[i] *= inv_sum;
+    } else {
+        const double unif = 1.0 / static_cast<double>(n);
+        for (size_t i = 0; i < n; ++i) probs[i] = unif;
+    }
+
+    size_t keep = n;
+    if (use_topp) {
+        double cum = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            cum += probs[i];
+            if (cum >= static_cast<double>(p.top_p)) {
+                keep = i + 1;
+                break;
+            }
+        }
+    }
+
+    double kept_sum = 0.0;
+    for (size_t i = 0; i < keep; ++i) kept_sum += probs[i];
+    const bool valid_kept = (kept_sum > 0.0 && std::isfinite(kept_sum));
+    const double inv_kept = valid_kept ? (1.0 / kept_sum) : (1.0 / static_cast<double>(keep));
+
+    dist.dense = false;
+    dist.ids.resize(keep);
+    dist.probs.resize(keep);
+    for (size_t i = 0; i < keep; ++i) {
+        dist.ids[i] = ids[i];
+        dist.probs[i] = valid_kept ? (probs[i] * inv_kept) : inv_kept;
+    }
+    return dist;
+}
+
+// Fast O(K <= 64) 100% EXACT nucleus (top_p < 1.0, top_k == 0) FilteredDistribution builder
+// using GPU-extracted sorted top-64 (ids, raw_logits) + exact full-vocab Z = sum_i exp((x_i - max) / temp).
+// Returns empty FilteredDistribution if top-64 cumulative probability < top_p + 1e-5 (triggering exact CPU fallback).
+inline FilteredDistribution build_filtered_distribution_from_topk_with_z(
+    const int32_t* ids,
+    const float* raw_logits,
+    size_t count,
+    float total_exp_sum,
+    const SamplingParams& p
+) {
+    FilteredDistribution dist;
+    if (!ids || !raw_logits || count == 0 || !(total_exp_sum > 0.0f) || !std::isfinite(total_exp_sum)) {
+        return dist;
+    }
+    const double inv_temp = 1.0 / static_cast<double>(std::max(p.temperature, 1e-6f));
+    const double max_l = static_cast<double>(raw_logits[0]);
+    if (!std::isfinite(max_l)) return dist;
+
+    const double Z = static_cast<double>(total_exp_sum);
+    const double inv_Z = 1.0 / Z;
+    const size_t n = std::min<size_t>(count, 64u);
+    const double target_p = static_cast<double>(p.top_p);
+
+    double probs[64];
+    double cum = 0.0;
+    size_t keep = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const double val = static_cast<double>(raw_logits[i]);
+        const double pr = std::isfinite(val) ? (std::exp((val - max_l) * inv_temp) * inv_Z) : 0.0;
+        probs[i] = pr;
+        cum += pr;
+        if (keep == 0 && cum >= target_p) {
+            keep = i + 1;
+        }
+    }
+    // Require safety margin (1e-5) so FP32 vs FP64 Z rounding can never mis-truncate the nucleus boundary!
+    if (keep == 0 || (keep == n && cum < target_p + 1e-5)) {
+        return dist; // Rare high-entropy token: fall back to exact full-vocab scan
+    }
+
+    double kept_sum = 0.0;
+    for (size_t i = 0; i < keep; ++i) kept_sum += probs[i];
+    if (!(kept_sum > 0.0) || !std::isfinite(kept_sum)) return dist;
+    const double inv_kept = 1.0 / kept_sum;
+
+    dist.dense = false;
+    dist.ids.resize(keep);
+    dist.probs.resize(keep);
+    for (size_t i = 0; i < keep; ++i) {
+        dist.ids[i] = ids[i];
+        dist.probs[i] = probs[i] * inv_kept;
+    }
+    return dist;
+}
+
+// Fast O(K <= 64) 100% EXACT full-softmax sampler (top_k == 0, top_p >= 1.0, !has_penalties)
+// using GPU-extracted sorted top-64 + exact full-vocab Z. Draws u ~ U(0, Z - excl_exp);
+// if u falls inside top-64 mass (>99% of tokens!), samples in ~1 us; else scans full_logits exactly!
+inline int32_t sample_full_softmax_from_topk_with_z(
+    const int32_t* ids,
+    const float* raw_logits,
+    size_t count,
+    float total_exp_sum,
+    const float* full_logits,
+    size_t vocab_size,
+    const SamplingParams& p,
+    std::mt19937_64& rng,
+    int32_t exclude_id = -1
+) {
+    const double inv_temp = 1.0 / static_cast<double>(std::max(p.temperature, 1e-6f));
+    const double max_l = (count > 0 && raw_logits) ? static_cast<double>(raw_logits[0]) : -1e30;
+    if (ids && raw_logits && count > 0 && std::isfinite(max_l) &&
+        total_exp_sum > 0.0f && std::isfinite(total_exp_sum)) {
+        const size_t n = std::min<size_t>(count, 64u);
+        double exps[64];
+        double top_sum = 0.0;
+        double excl_exp = 0.0;
+        bool excl_in_top = false;
+        for (size_t i = 0; i < n; ++i) {
+            const double val = static_cast<double>(raw_logits[i]);
+            const double e = std::isfinite(val) ? std::exp((val - max_l) * inv_temp) : 0.0;
+            if (ids[i] == exclude_id) {
+                exps[i] = 0.0;
+                excl_exp = e;
+                excl_in_top = true;
+            } else {
+                exps[i] = e;
+                top_sum += e;
+            }
+        }
+        if (exclude_id >= 0 && !excl_in_top && full_logits && static_cast<size_t>(exclude_id) < vocab_size) {
+            const double v = static_cast<double>(full_logits[exclude_id]);
+            if (std::isfinite(v)) excl_exp = std::exp((v - max_l) * inv_temp);
+        }
+        const double Z_eff = std::max(top_sum, static_cast<double>(total_exp_sum) - excl_exp);
+        if (Z_eff > 1e-12 && std::isfinite(Z_eff)) {
+            std::uniform_real_distribution<double> udist(0.0, Z_eff);
+            const double r = udist(rng);
+            if (r < top_sum) {
+                double acc = 0.0;
+                int32_t last_valid = ids[0];
+                for (size_t i = 0; i < n; ++i) {
+                    if (exps[i] > 0.0) {
+                        last_valid = ids[i];
+                        acc += exps[i];
+                        if (r < acc) return last_valid;
+                    }
+                }
+                return last_valid;
+            }
+            // Rare tail draw (< 1%): sample strictly from tokens NOT in top-64 for 100% exact marginal!
+            if (full_logits && vocab_size > 0) {
+                auto in_top = [&](int32_t tok) noexcept -> bool {
+                    for (size_t j = 0; j < n; ++j) {
+                        if (ids[j] == tok) return true;
+                    }
+                    return false;
+                };
+                double exact_tail_z = 0.0;
+                for (size_t i = 0; i < vocab_size; ++i) {
+                    const int32_t ti = static_cast<int32_t>(i);
+                    if (ti == exclude_id || in_top(ti)) continue;
+                    const float v = full_logits[i];
+                    if (std::isfinite(v)) exact_tail_z += std::exp((static_cast<double>(v) - max_l) * inv_temp);
+                }
+                if (exact_tail_z > 1e-12) {
+                    std::uniform_real_distribution<double> u2(0.0, exact_tail_z);
+                    const double r2 = u2(rng);
+                    double acc = 0.0;
+                    int32_t last_id = ids[0];
+                    for (size_t i = 0; i < vocab_size; ++i) {
+                        const int32_t ti = static_cast<int32_t>(i);
+                        if (ti == exclude_id || in_top(ti)) continue;
+                        const float v = full_logits[i];
+                        if (std::isfinite(v)) {
+                            last_id = ti;
+                            acc += std::exp((static_cast<double>(v) - max_l) * inv_temp);
+                            if (r2 < acc) return last_id;
+                        }
+                    }
+                    return last_id;
+                }
+            }
+        }
+    }
+    // Fallback
+    auto full_dist = build_filtered_distribution(full_logits, vocab_size, p, nullptr);
+    return full_dist.sample(rng);
 }
 
 inline int32_t sample_residual_distribution(
@@ -399,6 +646,85 @@ struct SpeculativeVerifyResult {
     int32_t rejected_index = -1;         // First rejected draft index in [0, K-1], or -1 if all accepted
 };
 
+// Fast O(K * 64) 100% EXACT stochastic verification for full-softmax (top_k == 0, top_p >= 1.0, !has_penalties)
+// when draft_tokens are deterministic 1-hot drafts (e.g. N-gram prompt-lookup, q(d_i) = 1.0) or K == 0!
+inline bool try_verify_speculative_onehot_topk_z(
+    std::span<const int32_t> draft_tokens,
+    const float* target_logits,
+    size_t vocab_size,
+    const int32_t* topk_ids,
+    const float* topk_vals,
+    const uint32_t* topk_counts,
+    uint32_t topk_stride,
+    const float* exp_sums,
+    const SamplingParams& params,
+    std::mt19937_64& rng,
+    SpeculativeVerifyResult& out_res
+) {
+    const uint32_t K = static_cast<uint32_t>(draft_tokens.size());
+    if (!topk_ids || !topk_vals || !topk_counts || !exp_sums || topk_stride == 0u) return false;
+    for (uint32_t r = 0; r <= K; ++r) {
+        if (topk_counts[r] == 0u || topk_counts[r] > topk_stride ||
+            !(exp_sums[r] > 0.0f) || !std::isfinite(exp_sums[r])) {
+            return false;
+        }
+    }
+    const double inv_temp = 1.0 / static_cast<double>(std::max(params.temperature, 1e-6f));
+    out_res = SpeculativeVerifyResult{};
+    out_res.num_drafted = K;
+    out_res.emitted_tokens.reserve(K + 1u);
+
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+    for (uint32_t i = 0; i < K; ++i) {
+        const size_t off = size_t(i) * size_t(topk_stride);
+        const int32_t* r_ids = topk_ids + off;
+        const float* r_vals = topk_vals + off;
+        const uint32_t cnt = topk_counts[i];
+        const float Z = exp_sums[i];
+        const float* full_row = target_logits ? (target_logits + size_t(i) * vocab_size) : nullptr;
+        const int32_t d = draft_tokens[i];
+        const double max_l = static_cast<double>(r_vals[0]);
+
+        double p_d = 0.0;
+        bool found_d = false;
+        for (uint32_t j = 0; j < cnt; ++j) {
+            if (r_ids[j] == d) {
+                const double v = static_cast<double>(r_vals[j]);
+                if (std::isfinite(v)) p_d = std::exp((v - max_l) * inv_temp) / static_cast<double>(Z);
+                found_d = true;
+                break;
+            }
+        }
+        if (!found_d && full_row && d >= 0 && static_cast<size_t>(d) < vocab_size) {
+            const double v = static_cast<double>(full_row[d]);
+            if (std::isfinite(v)) p_d = std::exp((v - max_l) * inv_temp) / static_cast<double>(Z);
+        }
+        p_d = std::clamp(p_d, 0.0, 1.0);
+
+        if (u01(rng) < p_d) {
+            out_res.emitted_tokens.push_back(d);
+            ++out_res.num_accepted;
+        } else {
+            const int32_t corr = detail::sample_full_softmax_from_topk_with_z(
+                r_ids, r_vals, cnt, Z, full_row, vocab_size, params, rng, d);
+            out_res.emitted_tokens.push_back(corr);
+            out_res.all_accepted = false;
+            out_res.rejected_index = static_cast<int32_t>(i);
+            return true;
+        }
+    }
+
+    const size_t off_k = size_t(K) * size_t(topk_stride);
+    const float* bonus_row = target_logits ? (target_logits + size_t(K) * vocab_size) : nullptr;
+    const int32_t bonus = detail::sample_full_softmax_from_topk_with_z(
+        topk_ids + off_k, topk_vals + off_k, topk_counts[K], exp_sums[K],
+        bonus_row, vocab_size, params, rng, -1);
+    out_res.emitted_tokens.push_back(bonus);
+    out_res.all_accepted = true;
+    out_res.rejected_index = -1;
+    return true;
+}
+
 // Exact greedy AND stochastic speculative rejection sampling (Leviathan et al. 2023).
 //   - Greedy (params.temperature <= 0): 100% bit-exact parity with standard autoregressive argmax.
 //     When `precomputed_target_argmax` (>= K + 1 entries) is provided and no penalties are active,
@@ -418,7 +744,9 @@ inline SpeculativeVerifyResult verify_speculative(
     std::mt19937_64& rng,
     const std::unordered_map<int32_t, int32_t>* seen_counts = nullptr,
     std::span<const detail::FilteredDistribution> precomputed_draft_dists = {},
-    std::span<const int32_t> precomputed_target_argmax = {}
+    std::span<const int32_t> precomputed_target_argmax = {},
+    std::span<const detail::FilteredDistribution> precomputed_target_dists = {},
+    const int32_t* target_id_map = nullptr
 ) {
     const uint32_t K = static_cast<uint32_t>(draft_tokens.size());
     SpeculativeVerifyResult res{};
@@ -448,7 +776,9 @@ inline SpeculativeVerifyResult verify_speculative(
         return res;
     }
 
-    if (!target_logits || vocab_size == 0) {
+    const bool has_precomputed_p = (!has_penalties && params.temperature > 0.0f &&
+                                    precomputed_target_dists.size() >= size_t(K + 1u));
+    if (!has_precomputed_p && (!target_logits || vocab_size == 0)) {
         throw std::invalid_argument("verify_speculative: target_logits and vocab_size must be non-zero");
     }
 
@@ -463,7 +793,8 @@ inline SpeculativeVerifyResult verify_speculative(
     if (params.temperature <= 0.0f) {
         for (uint32_t i = 0; i < K; ++i) {
             const float* t_row = target_logits + size_t(i) * vocab_size;
-            const int32_t target_tok = detail::greedy_argmax_penalized(t_row, vocab_size, params, active_seen);
+            const int32_t target_tok =
+                detail::greedy_argmax_penalized(t_row, vocab_size, params, active_seen, target_id_map);
             if (target_tok == draft_tokens[i]) {
                 res.emitted_tokens.push_back(draft_tokens[i]);
                 ++res.num_accepted;
@@ -477,7 +808,8 @@ inline SpeculativeVerifyResult verify_speculative(
         }
         // All K draft tokens accepted -> emit bonus token from row K
         const float* bonus_row = target_logits + size_t(K) * vocab_size;
-        const int32_t bonus_tok = detail::greedy_argmax_penalized(bonus_row, vocab_size, params, active_seen);
+        const int32_t bonus_tok =
+            detail::greedy_argmax_penalized(bonus_row, vocab_size, params, active_seen, target_id_map);
         res.emitted_tokens.push_back(bonus_tok);
         res.all_accepted = true;
         res.rejected_index = -1;
@@ -493,8 +825,16 @@ inline SpeculativeVerifyResult verify_speculative(
 
     std::uniform_real_distribution<double> u01(0.0, 1.0);
     for (uint32_t i = 0; i < K; ++i) {
-        const float* t_row = target_logits + size_t(i) * vocab_size;
-        auto p_dist = detail::build_filtered_distribution(t_row, vocab_size, params, active_seen);
+        detail::FilteredDistribution computed_p;
+        const detail::FilteredDistribution* p_ptr = nullptr;
+        if (has_precomputed_p && !precomputed_target_dists[i].ids.empty()) {
+            p_ptr = &precomputed_target_dists[i];
+        } else {
+            const float* t_row = target_logits + size_t(i) * vocab_size;
+            computed_p = detail::build_filtered_distribution(t_row, vocab_size, params, active_seen, target_id_map);
+            p_ptr = &computed_p;
+        }
+        const detail::FilteredDistribution& p_dist = *p_ptr;
 
         detail::FilteredDistribution computed_q;
         const detail::FilteredDistribution* q_ptr = nullptr;
@@ -526,9 +866,13 @@ inline SpeculativeVerifyResult verify_speculative(
     }
 
     // All K accepted -> sample bonus token from p_target[K]
-    const float* bonus_row = target_logits + size_t(K) * vocab_size;
-    auto bonus_dist = detail::build_filtered_distribution(bonus_row, vocab_size, params, active_seen);
-    res.emitted_tokens.push_back(bonus_dist.sample(rng));
+    if (has_precomputed_p && !precomputed_target_dists[K].ids.empty()) {
+        res.emitted_tokens.push_back(precomputed_target_dists[K].sample(rng));
+    } else {
+        const float* bonus_row = target_logits + size_t(K) * vocab_size;
+        auto bonus_dist = detail::build_filtered_distribution(bonus_row, vocab_size, params, active_seen, target_id_map);
+        res.emitted_tokens.push_back(bonus_dist.sample(rng));
+    }
     res.all_accepted = true;
     res.rejected_index = -1;
     return res;
@@ -726,7 +1070,8 @@ public:
         void* max_vals_buf, uint64_t max_vals_off,
         void* out_logprobs_buf, uint64_t out_logprobs_off,
         uint32_t K,
-        uint32_t vocab_size = 248320
+        uint32_t vocab_size = 248320,
+        bool use_max_as_selected = false
     ) const;
 
 private:
@@ -750,12 +1095,20 @@ struct Mtp3Config {
     uint32_t max_draft_k = 3;     // Qwen4 MTP3 default K = 3
     uint32_t prefill_chunk = 512;
     bool fast_i8_prefill = false;
-    bool use_affine4_draft_head = true;  // On-the-fly 4-bit draft lm_head for M<=2 (0 target KL loss!)
+    bool use_affine4_draft_head = true;  // On-the-fly 4-bit draft lm_head (0 target KL loss!)
     bool quantize_hc_affine8 = false;    // Optional 8-bit HC weights inside MTP3 drafter (off by default: 0 KL!)
+    // Optional Core vocab shortlist (original Qwen4 vocab IDs) for pruned 4-bit draft lm_head
+    // (0 target KL loss via exact Leviathan-2023 verify!). Empty = full 248,320 vocab.
+    std::vector<int32_t> draft_vocab_core_ids;
+    uint32_t max_dynamic_extra_vocab = 4096; // Cap on per-batch prompt-unique extra vocab rows
+    // Prefix length within `draft_vocab_core_ids` used for Lite profile (e.g. Core 48K inside Core 96K -> +0 B RAM!)
+    uint32_t lite_core_vocab_size = 0;
+    uint32_t lite_moe_topk = 8;
 };
 
 struct MtpBatchDraftItem {
     uint32_t slot_id = 0;
+    ModelProfile profile = ModelProfile::Full;
     const bf16_t* h_last_4stream = nullptr; // [8192] BF16 (used when h_last_buf == nullptr)
     void* h_last_buf = nullptr;             // Optional zero-copy GPU buffer (bridged id<MTLBuffer>)
     uint64_t h_last_off = 0;                // Byte offset into h_last_buf
@@ -776,6 +1129,8 @@ struct MtpBatchDraftItem {
     uint32_t sync_pos = 0;
     // Skip hm_selected_logprob_f32 in greedy path when caller does not inspect draft_logprobs!
     bool need_logprobs = true;
+    // Prompt-augmented dynamic shortlist: unique token IDs from prompt/context outside Core shortlist
+    std::span<const int32_t> extra_vocab_ids;
 };
 
 class Mtp3Drafter {
@@ -796,6 +1151,14 @@ public:
     bool is_initialized() const noexcept;
     const Mtp3Config& config() const noexcept;
     uint32_t vocab_size() const noexcept;
+    bool has_vocab_shortlist() const noexcept;
+    uint32_t core_shortlist_size() const noexcept;
+    bool is_in_core_shortlist(int32_t token_id) const noexcept;
+    uint32_t lite_core_shortlist_size() const noexcept;
+    bool is_in_lite_core_shortlist(int32_t token_id) const noexcept;
+    // Shared zero-extra-RAM access to MTP3's 4-bit lm_head buffer & core vocab IDs for Lite trunk lm_head!
+    const QuantizedAffine4Matrix& shared_lm_head_a4() const noexcept;
+    const std::vector<int32_t>& core_vocab_ids() const noexcept;
 
     // Reset MTP QSA KV cache & indexer state for `slot_id`.
     void reset(uint32_t slot_id = 0);
@@ -815,7 +1178,8 @@ public:
         uint32_t M,
         uint32_t past_len,
         uint32_t slot_id = 0,
-        const int32_t* rope_pos_3d = nullptr
+        const int32_t* rope_pos_3d = nullptr,
+        ModelProfile profile = ModelProfile::Full
     );
 
     // Zero-copy GPU buffer variant of prefill_mtp (h_streams_buf is bridged id<MTLBuffer>).
@@ -826,7 +1190,8 @@ public:
         uint32_t M,
         uint32_t past_len,
         uint32_t slot_id = 0,
-        const int32_t* rope_pos_3d = nullptr
+        const int32_t* rope_pos_3d = nullptr,
+        ModelProfile profile = ModelProfile::Full
     );
 
     // Run K chained MTP draft steps (default K=3) starting from 4-stream hidden `h_last_4stream [8192]`

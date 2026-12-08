@@ -1424,6 +1424,86 @@ static void test_engine3_hc_fused(const hm::MetalContext& ctx) {
         }
     }
 
+    // Affine8 split-K HC down_inject & 4-stream MLP up_mix verification (M=1, 4, 8, 12)
+    {
+        hm::HmqTensorEntry e_di;
+        e_di.name = "test.hc_di_a8";
+        e_di.dtype = hm::DType::BF16;
+        e_di.shape = {int64_t(LR + HC), int64_t(H_ALL)};
+        hm::LoadedTensor lt_di{&e_di, nullptr, nullptr, (__bridge void*)bWdi, 0, 0};
+
+        id<MTLBuffer> bDiQ = make_buf(dev, nullptr, size_t(LR + HC) * H_ALL);
+        id<MTLBuffer> bDiSb = make_buf(dev, nullptr, size_t(LR + HC) * (H_ALL / 64u) * 4u);
+        id<MTLBuffer> bUpQ = make_buf(dev, nullptr, size_t(H_ALL) * LR);
+        id<MTLBuffer> bUpSb = make_buf(dev, nullptr, size_t(H_ALL) * (LR / 64u) * 4u);
+        hm::QuantizedAffine8Matrix di_a8{(__bridge void*)bDiQ, (__bridge void*)bDiSb, 0, 0, LR + HC, H_ALL};
+        hm::QuantizedAffine8Matrix up_a8{(__bridge void*)bUpQ, (__bridge void*)bUpSb, 0, 0, H_ALL, LR};
+
+        {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            kd.encode_quantize_bf16_to_affine8((__bridge void*)enc, lt_di, di_a8);
+            kd.encode_quantize_bf16_to_affine8((__bridge void*)enc, lt_up, up_a8);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+
+        for (uint32_t M : {1u, 4u, 8u, 12u}) {
+            std::vector<hm::bf16_t> hn(size_t(M) * H_ALL);
+            for (auto& v : hn) v = hm::float_to_bf16_rne(nd(rng));
+            id<MTLBuffer> bHnorm = make_buf(dev, hn.data(), hn.size() * 2u);
+            id<MTLBuffer> bDaRef = make_buf(dev, nullptr, size_t(M) * LR * 2u);
+            id<MTLBuffer> bIwRef = make_buf(dev, nullptr, size_t(M) * HC * 4u);
+            id<MTLBuffer> bMxRef = make_buf(dev, nullptr, size_t(M) * H * 2u);
+            id<MTLBuffer> bDaA8  = make_buf(dev, nullptr, size_t(M) * LR * 2u);
+            id<MTLBuffer> bIwA8  = make_buf(dev, nullptr, size_t(M) * HC * 4u);
+            id<MTLBuffer> bMxA8  = make_buf(dev, nullptr, size_t(M) * H * 2u);
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            kd.encode_hc_down_inject_fused((__bridge void*)enc, (__bridge void*)bHnorm, 0, lt_di,
+                                           (__bridge void*)bDaRef, 0, (__bridge void*)bIwRef, 0,
+                                           M, true, H, HC, LR);
+            kd.encode_hc_up_mix_fused((__bridge void*)enc, (__bridge void*)bDaRef, 0, lt_up,
+                                      (__bridge void*)bHnorm, 0, (__bridge void*)bMxRef, 0,
+                                      M, H, HC, LR);
+            kd.encode_hc_down_inject_fused_a8((__bridge void*)enc, (__bridge void*)bHnorm, 0, di_a8,
+                                              (__bridge void*)bDaA8, 0, (__bridge void*)bIwA8, 0,
+                                              M, true, H, HC, LR);
+            kd.encode_hc_up_mix_fused_a8((__bridge void*)enc, (__bridge void*)bDaA8, 0, up_a8,
+                                         (__bridge void*)bHnorm, 0, (__bridge void*)bMxA8, 0,
+                                         M, H, HC, LR);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                std::fprintf(stderr, "HC A8 split-K command buffer failed (M=%u)\n", M);
+                std::exit(1);
+            }
+
+            std::vector<float> da_r(size_t(M) * LR), da_a(size_t(M) * LR);
+            std::vector<float> iw_r(size_t(M) * HC), iw_a(size_t(M) * HC);
+            std::vector<float> mx_r(size_t(M) * H),  mx_a(size_t(M) * H);
+            const auto* pr = static_cast<const hm::bf16_t*>([bDaRef contents]);
+            const auto* pa = static_cast<const hm::bf16_t*>([bDaA8 contents]);
+            for (size_t i = 0; i < da_r.size(); ++i) { da_r[i] = hm::bf16_to_float(pr[i]); da_a[i] = hm::bf16_to_float(pa[i]); }
+            std::memcpy(iw_r.data(), [bIwRef contents], iw_r.size() * 4u);
+            std::memcpy(iw_a.data(), [bIwA8 contents], iw_a.size() * 4u);
+            const auto* mr = static_cast<const hm::bf16_t*>([bMxRef contents]);
+            const auto* ma = static_cast<const hm::bf16_t*>([bMxA8 contents]);
+            for (size_t i = 0; i < mx_r.size(); ++i) { mx_r[i] = hm::bf16_to_float(mr[i]); mx_a[i] = hm::bf16_to_float(ma[i]); }
+
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "HC A8 split-K down_act vs BF16 (M=%u)", M);
+            CHECK_COS(lbl, da_r, da_a, 0.9999);
+            std::snprintf(lbl, sizeof(lbl), "HC A8 split-K inject_w vs BF16 (M=%u)", M);
+            CHECK_COS(lbl, iw_r, iw_a, 0.9999);
+            std::snprintf(lbl, sizeof(lbl), "HC A8 4-stream up_mix vs BF16 (M=%u)", M);
+            CHECK_COS(lbl, mx_r, mx_a, 0.9999);
+        }
+    }
+
     // Non-multiple-of-256 k_vec tail & scalar K fallback verification (M=1, 4, 8)
     {
         struct HcEdge { uint32_t h, hc, lr; const char* tag; };
@@ -1752,6 +1832,37 @@ static void test_engine3_gdn_wy_prefill(const hm::MetalContext& ctx) {
         std::memcpy(S_wy.data(), [bS_wy contents], S_wy.size() * 4);
         CHECK_COS("encode_gdn_core auto-WY y_out (M=64)", y_seq, y_wy, 0.99999);
         CHECK_COS("encode_gdn_core auto-WY final S (M=64)", S_seq, S_wy, 0.99999);
+
+        // Confirm encode_gdn_core actually executed WY (0-bit diff vs direct encode_gdn_delta_wy_prefill!)
+        id<MTLBuffer> bS_wy2 = make_buf(dev, S_init.data(), S_init.size() * 4);
+        id<MTLBuffer> bCore_wy2 = make_buf(dev, nullptr, size_t(M) * Z_DIM * 2);
+        {
+            id<MTLCommandBuffer> cb2 = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
+            kd.encode_gdn_delta_wy_prefill(
+                (__bridge void*)enc2,
+                (__bridge void*)bQkvC_wy, 0,
+                (__bridge void*)bAB, 0,
+                lt_alog, lt_dtb,
+                (__bridge void*)bS_wy2, 0,
+                (__bridge void*)bCore_wy2, 0,
+                M, 1e-6f);
+            [enc2 endEncoding];
+            [cb2 commit];
+            [cb2 waitUntilCompleted];
+        }
+        size_t wy_bit_diffs = 0;
+        const auto* c1 = static_cast<const uint16_t*>([bCore_wy contents]);
+        const auto* c2 = static_cast<const uint16_t*>([bCore_wy2 contents]);
+        for (size_t i = 0; i < size_t(M) * Z_DIM; ++i) {
+            if (c1[i] != c2[i]) ++wy_bit_diffs;
+        }
+        std::printf("  %-44s bit_diffs=%zu\n", "encode_gdn_core == explicit WY (M=64)", wy_bit_diffs);
+        if (wy_bit_diffs != 0) {
+            std::fprintf(stderr, "FAILED: encode_gdn_core M=64 did NOT execute hm_gdn_delta_wy_prefill (%zu diffs)!\n",
+                         wy_bit_diffs);
+            std::exit(1);
+        }
     }
 
     // Extreme Real-Qwen4 Stress Test (M = 64, 130, 512):
@@ -2566,9 +2677,451 @@ static void run_m5max_benchmarks(const hm::MetalContext& ctx, const std::string&
     }
 }
 
+// ============================================================================
+// Test 4: HMQ v2 Progressive Dense & MoE Kernels (Full 0-ULP + Lite 4-bit + top_k)
+// ============================================================================
+static void test_progressive_v2_kernels(const hm::MetalContext& ctx) {
+    std::printf("[M1 Test 4] HMQ v2 Progressive Dense & MoE (Full 0-ULP + Lite Base-Only + top_k=8,6,4)\n");
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
+    id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)ctx.mtl_queue_raw();
+    hm::KernelDispatcher kd(ctx);
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+
+    // ---- 4A. Progressive AFFINE8_PROG_G64 Dense (M=1,4,8,16,64 + fast_i8 + indexed + requant) ----
+    {
+        const uint32_t N = 512, K = 512;
+        const size_t n_grp = size_t(N) * size_t(K / 64u);
+        std::vector<hm::bf16_t> W_bf(size_t(N) * K);
+        for (auto& v : W_bf) v = hm::float_to_bf16_rne(nd(rng));
+
+        std::vector<uint8_t> W_v1_q(size_t(N) * K);
+        std::vector<hm::AffineScaleBias> W_sb(n_grp);
+        hm::quantize_rows_affine8(W_bf.data(), N, K, W_v1_q.data(), W_sb.data());
+
+        std::vector<uint8_t> W_base(n_grp * 32u), W_delta(n_grp * 32u);
+        for (size_t g = 0; g < n_grp; ++g) {
+            hm::repack_affine8_v1_to_prog_group(
+                W_v1_q.data() + g * 64u, W_base.data() + g * 32u, W_delta.data() + g * 32u);
+        }
+
+        // Exact CPU 4-bit Lite weight reference
+        std::vector<float> W_lite_ref(size_t(N) * K);
+        for (size_t g = 0; g < n_grp; ++g) {
+            hm::bf16_t tmp[64];
+            hm::dequantize_affine8_prog_lite(W_base.data() + g * 32u, W_sb[g], tmp);
+            for (int i = 0; i < 64; ++i) W_lite_ref[g * 64u + i] = hm::bf16_to_float(tmp[i]);
+        }
+
+        // Pack v1 into single buffer [data | sb], v2 into [base | sb] + separate [delta]
+        const uint64_t v1_sb_off = hm::align_up(W_v1_q.size(), 128u);
+        id<MTLBuffer> bWv1 = make_buf(dev, nullptr, v1_sb_off + W_sb.size() * 4u);
+        std::memcpy([bWv1 contents], W_v1_q.data(), W_v1_q.size());
+        std::memcpy(static_cast<uint8_t*>([bWv1 contents]) + v1_sb_off, W_sb.data(), W_sb.size() * 4u);
+
+        const uint64_t v2_sb_off = hm::align_up(W_base.size(), 128u);
+        id<MTLBuffer> bWv2Base = make_buf(dev, nullptr, v2_sb_off + W_sb.size() * 4u);
+        std::memcpy([bWv2Base contents], W_base.data(), W_base.size());
+        std::memcpy(static_cast<uint8_t*>([bWv2Base contents]) + v2_sb_off, W_sb.data(), W_sb.size() * 4u);
+        id<MTLBuffer> bWv2Delta = make_buf(dev, W_delta.data(), W_delta.size());
+
+        hm::HmqTensorEntry e_v1{}, e_v2{};
+        e_v1.name = "test_a8_v1";   e_v1.dtype = hm::DType::AFFINE8_G64;      e_v1.shape = {N, K};
+        e_v2.name = "test_a8_prog"; e_v2.dtype = hm::DType::AFFINE8_PROG_G64; e_v2.shape = {N, K};
+
+        hm::LoadedTensor t_v1{};
+        t_v1.entry = &e_v1; t_v1.mtl_buffer_raw = (__bridge void*)bWv1;
+        t_v1.data_offset = 0; t_v1.sb_offset = v1_sb_off;
+
+        hm::LoadedTensor t_v2_full{};
+        t_v2_full.entry = &e_v2; t_v2_full.mtl_buffer_raw = (__bridge void*)bWv2Base;
+        t_v2_full.data_offset = 0; t_v2_full.sb_offset = v2_sb_off;
+        t_v2_full.delta_mtl_buffer_raw = (__bridge void*)bWv2Delta; t_v2_full.delta_offset = 0;
+
+        // Intentionally NULL delta_mtl_buffer_raw for Lite to prove ZERO W_delta accesses!
+        hm::LoadedTensor t_v2_lite = t_v2_full;
+        t_v2_lite.delta_mtl_buffer_raw = nullptr;
+
+        id<MTLBuffer> bPfWbf = make_buf(dev, nullptr, size_t(N) * K * 2u);
+        id<MTLBuffer> bPfXi8 = make_buf(dev, nullptr, 64u * K);
+        id<MTLBuffer> bPfSa  = make_buf(dev, nullptr, 64u * (K / 64u) * 4u);
+        id<MTLBuffer> bPfSum = make_buf(dev, nullptr, 64u * (K / 64u) * 4u);
+        hm::PrefillScratchBuffers pf_sc{
+            (__bridge void*)bPfWbf, (__bridge void*)bPfXi8, nullptr,
+            (__bridge void*)bPfSa, nullptr, (__bridge void*)bPfSum
+        };
+
+        for (uint32_t M : {1u, 4u, 8u, 16u, 64u}) {
+            std::vector<hm::bf16_t> X(size_t(M) * K);
+            for (auto& v : X) v = hm::float_to_bf16_rne(nd(rng));
+            id<MTLBuffer> bX = make_buf(dev, X.data(), X.size() * 2u);
+            id<MTLBuffer> bYv1 = make_buf(dev, nullptr, size_t(M) * N * 4u);
+            id<MTLBuffer> bYv2Full = make_buf(dev, nullptr, size_t(M) * N * 4u);
+            id<MTLBuffer> bYv2Lite = make_buf(dev, nullptr, size_t(M) * N * 4u);
+
+            auto run_lin = [&](const hm::LoadedTensor& w, id<MTLBuffer> bY,
+                               bool fast_i8, hm::ModelProfile prof) {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                kd.encode_affine8_linear((__bridge void*)enc, (__bridge void*)bX, 0, w,
+                                         nullptr, 0, (__bridge void*)bY, 0,
+                                         M, /*out_is_f32=*/true, &pf_sc, fast_i8, prof);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                if ([cb status] != MTLCommandBufferStatusCompleted) {
+                    std::fprintf(stderr, "FAILED prog dense CB (M=%u)!\n", M);
+                    std::exit(1);
+                }
+            };
+
+            run_lin(t_v1, bYv1, false, hm::ModelProfile::Full);
+            run_lin(t_v2_full, bYv2Full, false, hm::ModelProfile::Full);
+            run_lin(t_v2_lite, bYv2Lite, false, hm::ModelProfile::Lite);
+
+            const auto* p_v1 = static_cast<const float*>([bYv1 contents]);
+            const auto* p_f  = static_cast<const float*>([bYv2Full contents]);
+            const auto* p_l  = static_cast<const float*>([bYv2Lite contents]);
+            std::vector<float> v1_vec(p_v1, p_v1 + size_t(M) * N);
+            std::vector<float> f_vec(p_f, p_f + size_t(M) * N);
+            std::vector<float> l_vec(p_l, p_l + size_t(M) * N);
+
+            size_t bit_diffs = 0;
+            for (size_t i = 0; i < v1_vec.size(); ++i) {
+                if (std::memcmp(&v1_vec[i], &f_vec[i], 4) != 0) ++bit_diffs;
+            }
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "Prog8 Full vs v1 (M=%u, BF16)", M);
+            CHECK_COS(lbl, v1_vec, f_vec, 0.999999);
+            if (M <= 8u && bit_diffs != 0) {
+                std::fprintf(stderr, "FAILED %s: expected 0 bit diffs for M<=8, got %zu!\n", lbl, bit_diffs);
+                std::exit(1);
+            }
+
+            // Lite vs exact CPU centered 4-bit reference
+            std::vector<float> lite_ref(size_t(M) * N, 0.0f);
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t n = 0; n < N; ++n) {
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        acc += hm::bf16_to_float(X[size_t(m) * K + k]) * W_lite_ref[size_t(n) * K + k];
+                    }
+                    lite_ref[size_t(m) * N + n] = acc;
+                }
+            }
+            std::snprintf(lbl, sizeof(lbl), "Prog8 Lite 4b Base-Only (M=%u)", M);
+            CHECK_COS(lbl, lite_ref, l_vec, 0.9999);
+
+            if (M == 64u) {
+                run_lin(t_v1, bYv1, true, hm::ModelProfile::Full);
+                run_lin(t_v2_full, bYv2Full, true, hm::ModelProfile::Full);
+                std::vector<float> v1_i8(static_cast<const float*>([bYv1 contents]),
+                                         static_cast<const float*>([bYv1 contents]) + size_t(M) * N);
+                std::vector<float> v2_i8(static_cast<const float*>([bYv2Full contents]),
+                                         static_cast<const float*>([bYv2Full contents]) + size_t(M) * N);
+                CHECK_COS("Prog8 Full vs v1 (M=64, fast_i8)", v1_i8, v2_i8, 0.999999);
+            }
+        }
+
+        // Indexed GEMV (Full 0-ULP + Lite 4b) & Requant to A4 (indexed + identity)
+        {
+            const uint32_t M = 4u, U = 37u;
+            std::vector<hm::bf16_t> X(size_t(M) * K);
+            for (auto& v : X) v = hm::float_to_bf16_rne(nd(rng));
+            std::vector<int32_t> rids(U);
+            for (uint32_t u = 0; u < U; ++u) rids[u] = static_cast<int32_t>((u * 13u + 5u) % N);
+
+            id<MTLBuffer> bX = make_buf(dev, X.data(), X.size() * 2u);
+            id<MTLBuffer> bIds = make_buf(dev, rids.data(), rids.size() * 4u);
+            id<MTLBuffer> bYv1 = make_buf(dev, nullptr, size_t(M) * U * 4u);
+            id<MTLBuffer> bYv2F = make_buf(dev, nullptr, size_t(M) * U * 4u);
+            id<MTLBuffer> bYv2L = make_buf(dev, nullptr, size_t(M) * U * 4u);
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            kd.encode_affine8_indexed_gemv_f32((__bridge void*)enc, (__bridge void*)bX, 0, t_v1,
+                                               (__bridge void*)bIds, 0, (__bridge void*)bYv1, 0, M, U, U, 0, hm::ModelProfile::Full);
+            kd.encode_affine8_indexed_gemv_f32((__bridge void*)enc, (__bridge void*)bX, 0, t_v2_full,
+                                               (__bridge void*)bIds, 0, (__bridge void*)bYv2F, 0, M, U, U, 0, hm::ModelProfile::Full);
+            kd.encode_affine8_indexed_gemv_f32((__bridge void*)enc, (__bridge void*)bX, 0, t_v2_lite,
+                                               (__bridge void*)bIds, 0, (__bridge void*)bYv2L, 0, M, U, U, 0, hm::ModelProfile::Lite);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+
+            const auto* pv1 = static_cast<const float*>([bYv1 contents]);
+            const auto* pf  = static_cast<const float*>([bYv2F contents]);
+            const auto* pl  = static_cast<const float*>([bYv2L contents]);
+            size_t diffs = 0;
+            for (size_t i = 0; i < size_t(M) * U; ++i) {
+                if (std::memcmp(&pv1[i], &pf[i], 4) != 0) ++diffs;
+            }
+            std::printf("  %-44s bit_diffs=%zu / %u\n", "Prog8 Full indexed GEMV vs v1 (M=4, U=37)", diffs, M * U);
+            if (diffs != 0) { std::fprintf(stderr, "FAILED Prog8 Full indexed GEMV parity!\n"); std::exit(1); }
+
+            std::vector<float> ref_l(size_t(M) * U, 0.0f);
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t u = 0; u < U; ++u) {
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < K; ++k) {
+                        acc += hm::bf16_to_float(X[size_t(m) * K + k]) * W_lite_ref[size_t(rids[u]) * K + k];
+                    }
+                    ref_l[size_t(m) * U + u] = acc;
+                }
+            }
+            std::vector<float> got_l(pl, pl + size_t(M) * U);
+            CHECK_COS("Prog8 Lite indexed GEMV 4b (M=4, U=37)", ref_l, got_l, 0.9999);
+
+            // Requant indexed parity (v1 vs v2 prog -> 0 bit diffs in Q4 + SB!)
+            id<MTLBuffer> bQ4v1 = make_buf(dev, nullptr, size_t(U) * (K / 2u));
+            id<MTLBuffer> bSBv1 = make_buf(dev, nullptr, size_t(U) * (K / 64u) * 4u);
+            id<MTLBuffer> bQ4v2 = make_buf(dev, nullptr, size_t(U) * (K / 2u));
+            id<MTLBuffer> bSBv2 = make_buf(dev, nullptr, size_t(U) * (K / 64u) * 4u);
+            hm::QuantizedAffine4Matrix m1{(__bridge void*)bQ4v1, (__bridge void*)bSBv1, 0, 0, U, K};
+            hm::QuantizedAffine4Matrix m2{(__bridge void*)bQ4v2, (__bridge void*)bSBv2, 0, 0, U, K};
+            id<MTLCommandBuffer> cb2 = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc2 = [cb2 computeCommandEncoder];
+            kd.encode_requant_affine8_to_affine4_indexed((__bridge void*)enc2, t_v1, (__bridge void*)bIds, 0, m1);
+            kd.encode_requant_affine8_to_affine4_indexed((__bridge void*)enc2, t_v2_full, (__bridge void*)bIds, 0, m2);
+            [enc2 endEncoding];
+            [cb2 commit];
+            [cb2 waitUntilCompleted];
+            if (std::memcmp([bQ4v1 contents], [bQ4v2 contents], size_t(U) * (K / 2u)) != 0 ||
+                std::memcmp([bSBv1 contents], [bSBv2 contents], size_t(U) * (K / 64u) * 4u) != 0) {
+                std::fprintf(stderr, "FAILED Prog8 indexed requant-to-A4 bit parity!\n");
+                std::exit(1);
+            }
+            std::printf("  %-44s 0 bit diffs (EXACT)\n", "Prog8 indexed requant->A4 vs v1");
+        }
+    }
+
+    // ---- 4B. Progressive AFFINE6_PROG_G64 MoE (Full 0-ULP vs v1 + Lite 4-bit Base-Only + top_k=8,6,4) ----
+    {
+        const uint32_t E = 32, H = 256, I = 128;
+        std::vector<hm::bf16_t> W_gate_bf(size_t(E) * H), W_sg_bf(H);
+        std::vector<hm::bf16_t> W_gu_bf(size_t(E) * 2u * I * H), W_dn_bf(size_t(E) * H * I);
+        for (auto& v : W_gate_bf) v = hm::float_to_bf16_rne(nd(rng));
+        for (auto& v : W_sg_bf) v = hm::float_to_bf16_rne(nd(rng));
+        for (auto& v : W_gu_bf) v = hm::float_to_bf16_rne(nd(rng));
+        for (auto& v : W_dn_bf) v = hm::float_to_bf16_rne(nd(rng));
+
+        const size_t gu_rows = size_t(E) * 2u * I;
+        const size_t dn_rows = size_t(E) * H;
+        const size_t gu_grp = gu_rows * (H / 64u);
+        const size_t dn_grp = dn_rows * (I / 64u);
+
+        std::vector<uint8_t> gu_v1_q(gu_grp * 48u), dn_v1_q(dn_grp * 48u);
+        std::vector<hm::AffineScaleBias> gu_sb(gu_grp), dn_sb(dn_grp);
+        hm::quantize_rows_affine6(W_gu_bf.data(), gu_rows, H, gu_v1_q.data(), gu_sb.data());
+        hm::quantize_rows_affine6(W_dn_bf.data(), dn_rows, I, dn_v1_q.data(), dn_sb.data());
+
+        std::vector<uint8_t> gu_base(gu_grp * 32u), gu_delta(gu_grp * 16u);
+        std::vector<uint8_t> dn_base(dn_grp * 32u), dn_delta(dn_grp * 16u);
+        for (size_t g = 0; g < gu_grp; ++g) {
+            hm::repack_affine6_v1_to_prog_group(gu_v1_q.data() + g * 48u, gu_base.data() + g * 32u, gu_delta.data() + g * 16u);
+        }
+        for (size_t g = 0; g < dn_grp; ++g) {
+            hm::repack_affine6_v1_to_prog_group(dn_v1_q.data() + g * 48u, dn_base.data() + g * 32u, dn_delta.data() + g * 16u);
+        }
+
+        // Exact CPU 4-bit Lite MoE weight tables for reference
+        std::vector<float> gu_lite_ref(gu_rows * H), dn_lite_ref(dn_rows * I);
+        for (size_t g = 0; g < gu_grp; ++g) {
+            hm::bf16_t tmp[64];
+            hm::dequantize_affine6_prog_lite(gu_base.data() + g * 32u, gu_sb[g], tmp);
+            for (int i = 0; i < 64; ++i) gu_lite_ref[g * 64u + i] = hm::bf16_to_float(tmp[i]);
+        }
+        for (size_t g = 0; g < dn_grp; ++g) {
+            hm::bf16_t tmp[64];
+            hm::dequantize_affine6_prog_lite(dn_base.data() + g * 32u, dn_sb[g], tmp);
+            for (int i = 0; i < 64; ++i) dn_lite_ref[g * 64u + i] = hm::bf16_to_float(tmp[i]);
+        }
+
+        id<MTLBuffer> bWgate = make_buf(dev, W_gate_bf.data(), W_gate_bf.size() * 2u);
+        id<MTLBuffer> bWsg   = make_buf(dev, W_sg_bf.data(), W_sg_bf.size() * 2u);
+
+        auto pack_buf = [&](const std::vector<uint8_t>& qd, const std::vector<hm::AffineScaleBias>& sb, uint64_t& sb_off) {
+            sb_off = hm::align_up(qd.size(), 128u);
+            id<MTLBuffer> b = make_buf(dev, nullptr, sb_off + sb.size() * 4u);
+            std::memcpy([b contents], qd.data(), qd.size());
+            std::memcpy(static_cast<uint8_t*>([b contents]) + sb_off, sb.data(), sb.size() * 4u);
+            return b;
+        };
+        uint64_t gu_v1_sbo = 0, dn_v1_sbo = 0, gu_v2_sbo = 0, dn_v2_sbo = 0;
+        id<MTLBuffer> bGuV1 = pack_buf(gu_v1_q, gu_sb, gu_v1_sbo);
+        id<MTLBuffer> bDnV1 = pack_buf(dn_v1_q, dn_sb, dn_v1_sbo);
+        id<MTLBuffer> bGuV2B = pack_buf(gu_base, gu_sb, gu_v2_sbo);
+        id<MTLBuffer> bDnV2B = pack_buf(dn_base, dn_sb, dn_v2_sbo);
+        id<MTLBuffer> bGuV2D = make_buf(dev, gu_delta.data(), gu_delta.size());
+        id<MTLBuffer> bDnV2D = make_buf(dev, dn_delta.data(), dn_delta.size());
+
+        hm::HmqTensorEntry eg{}, esg{}, e_gu_v1{}, e_dn_v1{}, e_gu_v2{}, e_dn_v2{};
+        eg.dtype = hm::DType::BF16; eg.shape = {E, H};
+        esg.dtype = hm::DType::BF16; esg.shape = {1, H};
+        e_gu_v1.dtype = hm::DType::AFFINE6_G64;      e_gu_v1.shape = {E, 2 * I, H};
+        e_dn_v1.dtype = hm::DType::AFFINE6_G64;      e_dn_v1.shape = {E, H, I};
+        e_gu_v2.dtype = hm::DType::AFFINE6_PROG_G64; e_gu_v2.shape = {E, 2 * I, H};
+        e_dn_v2.dtype = hm::DType::AFFINE6_PROG_G64; e_dn_v2.shape = {E, H, I};
+
+        auto make_lt = [](const hm::HmqTensorEntry* e, id<MTLBuffer> b, uint64_t sb_off, id<MTLBuffer> bd = nil) {
+            hm::LoadedTensor t{};
+            t.entry = e;
+            t.mtl_buffer_raw = (__bridge void*)b;
+            t.data_offset = 0;
+            t.sb_offset = sb_off;
+            t.delta_mtl_buffer_raw = bd ? (__bridge void*)bd : nullptr;
+            t.delta_offset = 0;
+            return t;
+        };
+        hm::LoadedTensor t_gate    = make_lt(&eg, bWgate, 0);
+        hm::LoadedTensor t_sg      = make_lt(&esg, bWsg, 0);
+        hm::LoadedTensor t_gu_v1   = make_lt(&e_gu_v1, bGuV1, gu_v1_sbo);
+        hm::LoadedTensor t_dn_v1   = make_lt(&e_dn_v1, bDnV1, dn_v1_sbo);
+        hm::LoadedTensor t_gu_v2_f = make_lt(&e_gu_v2, bGuV2B, gu_v2_sbo, bGuV2D);
+        hm::LoadedTensor t_dn_v2_f = make_lt(&e_dn_v2, bDnV2B, dn_v2_sbo, bDnV2D);
+        // NULL delta buffer for Lite proves ZERO W_delta reads!
+        hm::LoadedTensor t_gu_v2_l = make_lt(&e_gu_v2, bGuV2B, gu_v2_sbo, nil);
+        hm::LoadedTensor t_dn_v2_l = make_lt(&e_dn_v2, bDnV2B, dn_v2_sbo, nil);
+
+        auto run_moe = [&](uint32_t M, uint32_t topk,
+                           const std::vector<hm::bf16_t>& X,
+                           const std::vector<hm::bf16_t>& Sh,
+                           const hm::LoadedTensor& gu,
+                           const hm::LoadedTensor& dn,
+                           hm::ModelProfile prof) -> std::vector<float> {
+            id<MTLBuffer> bX = make_buf(dev, X.data(), X.size() * 2u);
+            id<MTLBuffer> bSh = make_buf(dev, Sh.data(), Sh.size() * 2u);
+            id<MTLBuffer> bLogits = make_buf(dev, nullptr, M * E * 4u);
+            id<MTLBuffer> bTopkIds = make_buf(dev, nullptr, M * 8u * 2u);
+            id<MTLBuffer> bTopkW = make_buf(dev, nullptr, M * 8u * 4u);
+            id<MTLBuffer> bSgOut = make_buf(dev, nullptr, M * 4u);
+            id<MTLBuffer> bOffsets = make_buf(dev, nullptr, 257u * 4u);
+            id<MTLBuffer> bSortedSlot = make_buf(dev, nullptr, M * 8u * 4u);
+            id<MTLBuffer> bSortedW = make_buf(dev, nullptr, M * 8u * 4u);
+            id<MTLBuffer> bActGemv = make_buf(dev, nullptr, 256u * 4u);
+            id<MTLBuffer> bActNax = make_buf(dev, nullptr, 256u * 4u);
+            id<MTLBuffer> bIndirect = make_buf(dev, nullptr, 12u * 4u);
+            id<MTLBuffer> bMid = make_buf(dev, nullptr, M * 8u * I * 2u);
+            id<MTLBuffer> bSlotOut = make_buf(dev, nullptr, M * 8u * H * 2u);
+            id<MTLBuffer> bY = make_buf(dev, nullptr, M * H * 2u);
+            hm::MoeScratchBuffers sc{
+                (__bridge void*)bLogits, (__bridge void*)bTopkIds, (__bridge void*)bTopkW,
+                (__bridge void*)bSgOut, (__bridge void*)bOffsets, (__bridge void*)bSortedSlot,
+                (__bridge void*)bSortedW, (__bridge void*)bActGemv, (__bridge void*)bActNax,
+                (__bridge void*)bIndirect, (__bridge void*)bMid, (__bridge void*)bSlotOut
+            };
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            kd.encode_moe_block((__bridge void*)enc, (__bridge void*)bX, 0,
+                                t_gate, t_sg, gu, dn,
+                                (__bridge void*)bSh, 0, (__bridge void*)bY, 0,
+                                sc, M, H, I, E, /*nax_thresh=*/8u, topk, prof);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                std::fprintf(stderr, "FAILED prog MoE CB (M=%u, topk=%u)!\n", M, topk);
+                std::exit(1);
+            }
+            const auto* yp = static_cast<const hm::bf16_t*>([bY contents]);
+            std::vector<float> out(size_t(M) * H);
+            for (size_t i = 0; i < out.size(); ++i) out[i] = hm::bf16_to_float(yp[i]);
+            return out;
+        };
+
+        auto cpu_moe_lite_ref = [&](uint32_t M, uint32_t topk,
+                                    const std::vector<hm::bf16_t>& X,
+                                    const std::vector<hm::bf16_t>& Sh) {
+            std::vector<float> ref(size_t(M) * H, 0.0f);
+            for (uint32_t m = 0; m < M; ++m) {
+                std::vector<float> logits(E);
+                float max_l = -1e30f;
+                for (uint32_t e = 0; e < E; ++e) {
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < H; ++k) {
+                        acc += hm::bf16_to_float(X[size_t(m) * H + k]) * hm::bf16_to_float(W_gate_bf[size_t(e) * H + k]);
+                    }
+                    logits[e] = acc;
+                    max_l = std::max(max_l, acc);
+                }
+                float sum_e = 0.0f;
+                std::vector<float> probs(E);
+                for (uint32_t e = 0; e < E; ++e) { probs[e] = std::exp(logits[e] - max_l); sum_e += probs[e]; }
+                for (uint32_t e = 0; e < E; ++e) probs[e] /= sum_e;
+                std::vector<uint32_t> order(E);
+                std::iota(order.begin(), order.end(), 0u);
+                std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return probs[a] > probs[b]; });
+                float wsum = 0.0f;
+                for (uint32_t r = 0; r < topk; ++r) wsum += probs[order[r]];
+                float sg_dot = 0.0f;
+                for (uint32_t k = 0; k < H; ++k) {
+                    sg_dot += hm::bf16_to_float(X[size_t(m) * H + k]) * hm::bf16_to_float(W_sg_bf[k]);
+                }
+                const float sg = cpu_sigmoid(sg_dot);
+                for (uint32_t r = 0; r < topk; ++r) {
+                    const uint32_t e = order[r];
+                    const float rw = probs[e] / wsum;
+                    std::vector<float> mid(I);
+                    for (uint32_t j = 0; j < I; ++j) {
+                        float gv = 0.0f, uv = 0.0f;
+                        const float* wg = gu_lite_ref.data() + (size_t(e) * 2u * I + j) * H;
+                        const float* wu = gu_lite_ref.data() + (size_t(e) * 2u * I + I + j) * H;
+                        for (uint32_t k = 0; k < H; ++k) {
+                            const float xv = hm::bf16_to_float(X[size_t(m) * H + k]);
+                            gv += xv * wg[k];
+                            uv += xv * wu[k];
+                        }
+                        mid[j] = cpu_silu(gv) * uv;
+                    }
+                    for (uint32_t d = 0; d < H; ++d) {
+                        float acc = 0.0f;
+                        const float* wd = dn_lite_ref.data() + (size_t(e) * H + d) * I;
+                        for (uint32_t j = 0; j < I; ++j) acc += mid[j] * wd[j];
+                        ref[size_t(m) * H + d] += acc * rw;
+                    }
+                }
+                for (uint32_t d = 0; d < H; ++d) {
+                    ref[size_t(m) * H + d] += sg * hm::bf16_to_float(Sh[size_t(m) * H + d]);
+                }
+            }
+            return ref;
+        };
+
+        for (uint32_t M : {1u, 4u, 48u}) {
+            std::vector<hm::bf16_t> X(size_t(M) * H), Sh(size_t(M) * H);
+            for (auto& v : X) v = hm::float_to_bf16_rne(nd(rng));
+            for (auto& v : Sh) v = hm::float_to_bf16_rne(nd(rng));
+
+            auto y_v1 = run_moe(M, 8u, X, Sh, t_gu_v1, t_dn_v1, hm::ModelProfile::Full);
+            auto y_v2f = run_moe(M, 8u, X, Sh, t_gu_v2_f, t_dn_v2_f, hm::ModelProfile::Full);
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "Prog6 MoE Full vs v1 (M=%u, top_k=8)", M);
+            CHECK_COS(lbl, y_v1, y_v2f, 0.99999);
+            if (M <= 4u) {
+                size_t bd = 0;
+                for (size_t i = 0; i < y_v1.size(); ++i) if (y_v1[i] != y_v2f[i]) ++bd;
+                if (bd != 0) {
+                    std::fprintf(stderr, "FAILED %s: expected 0 bit diffs at M=%u, got %zu!\n", lbl, M, bd);
+                    std::exit(1);
+                }
+            }
+
+            for (uint32_t tk : {8u, 6u, 4u}) {
+                auto y_v2l = run_moe(M, tk, X, Sh, t_gu_v2_l, t_dn_v2_l, hm::ModelProfile::Lite);
+                auto ref_l = cpu_moe_lite_ref(M, tk, X, Sh);
+                std::snprintf(lbl, sizeof(lbl), "Prog6 MoE Lite 4b (M=%u, top_k=%u)", M, tk);
+                CHECK_COS(lbl, ref_l, y_v2l, (M >= 8u) ? 0.9985 : 0.9995);
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     bool do_bench = false;
-    std::string model_dir = "/Users/kacper/dev/models/Qwen4-35B-A3B-HeavyMetal-6b8b";
+    std::string model_dir;
+    if (const char* env_dir = std::getenv("HM_TEST_QWEN4_DIR"); env_dir && env_dir[0] != '\0') {
+        model_dir = env_dir;
+    }
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--bench") do_bench = true;
@@ -2591,6 +3144,7 @@ int main(int argc, char** argv) {
         test_engine3_hc_and_gdn(ctx);
         test_engine3_hc_fused(ctx);
         test_engine3_gdn_wy_prefill(ctx);
+        test_progressive_v2_kernels(ctx);
         std::printf("[test_m1_kernels] ALL ACCURACY TESTS PASSED!\n");
 
         if (do_bench) {

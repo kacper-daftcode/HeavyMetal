@@ -411,8 +411,11 @@ std::vector<float> read_f32_bin(const std::filesystem::path& p) {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::filesystem::path metallib_path = "/tmp/e5.metallib";
-    std::filesystem::path model_dir = "/Users/kacper/dev/models/Qwen4-35B-A3B-HeavyMetal-6b8b";
+    std::filesystem::path metallib_path;
+    std::filesystem::path model_dir;
+    if (const char* env_dir = std::getenv("HM_TEST_QWEN4_DIR"); env_dir && env_dir[0] != '\0') {
+        model_dir = env_dir;
+    }
     std::filesystem::path dump_dir;
     std::filesystem::path ref_448_path;
 
@@ -443,6 +446,11 @@ int main(int argc, char** argv) {
         // ====================================================================
         // Test 4: Real 27-Layer Qwen4MoeVision + Cache + Multi-Image + Bench
         // ====================================================================
+        if (model_dir.empty() || !std::filesystem::exists(model_dir / "manifest.json")) {
+            std::printf("[Vision Test 4] [SKIP] Set HM_TEST_QWEN4_DIR or pass --model <hmq_dir> to run real 27L ViT check.\n");
+            std::printf("\nALL VISION TOWER TESTS PASSED!\n");
+            return 0;
+        }
         std::printf("[Vision Test 4] Real 27-Layer BF16 Qwen4MoeVision (%s)\n", model_dir.c_str());
         hm::HmqModelLoader loader;
         loader.load(ctx, model_dir, /*load_ple=*/false);

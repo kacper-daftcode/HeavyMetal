@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "hm/config.hpp"
 #include "hm/engine.hpp"
 
 #include <algorithm>
@@ -316,6 +317,7 @@ struct Qwen4Engine::Impl {
     id<MTLBuffer> b_pf_x_i8 = nil;
     id<MTLBuffer> b_pf_w_i8 = nil;
     id<MTLBuffer> b_pf_s_a = nil;
+    id<MTLBuffer> b_pf_sum_a = nil;
     id<MTLBuffer> b_pf_s_w = nil;
 
     void sync_page_table_to_gpu() {
@@ -442,10 +444,19 @@ struct Qwen4Engine::Impl {
             b_moe_slot_out = alloc_private(dev, size_t(cap) * 8 * 2048 * 2);
 
             b_pf_w_bf16 = alloc_private(dev, 12288ull * 2048 * 2);
-            b_pf_x_i8 = alloc_private(dev, size_t(cap) * 4096);
-            b_pf_w_i8 = alloc_private(dev, 12288ull * 2048);
-            b_pf_s_a = alloc_private(dev, size_t(cap) * 4);
-            b_pf_s_w = alloc_private(dev, 12288ull * 4);
+            if (opts.fast_i8_prefill) {
+                b_pf_x_i8 = alloc_private(dev, size_t(cap) * 4096);
+                b_pf_w_i8 = alloc_private(dev, 12288ull * 2048);
+                b_pf_s_a = alloc_private(dev, size_t(cap) * 64u * sizeof(float));
+                b_pf_sum_a = alloc_private(dev, size_t(cap) * 64u * sizeof(float));
+                b_pf_s_w = alloc_private(dev, 12288ull * 4);
+            } else {
+                b_pf_x_i8 = nil;
+                b_pf_w_i8 = nil;
+                b_pf_s_a = nil;
+                b_pf_sum_a = nil;
+                b_pf_s_w = nil;
+            }
         }
         if (need_logits_rows > logits_cap) {
             logits_cap = need_logits_rows;
@@ -482,14 +493,19 @@ struct Qwen4Engine::Impl {
                 const int64_t mixed2 = std::bit_cast<int64_t>(mixed2_u);
                 const int64_t mixed3 = std::bit_cast<int64_t>(mixed3_u);
 
+                uint64_t row_idx[16];
                 for (uint32_t h = 0; h < 16u; ++h) {
                     const int64_t mixed = (h < 8u) ? mixed2 : mixed3;
                     const int64_t vs = vsizes[h];
                     int64_t rem = mixed % vs;
                     if (rem < 0) rem += vs;
-                    const uint64_t row_idx = static_cast<uint64_t>(rem + offs[h]);
+                    row_idx[h] = static_cast<uint64_t>(rem + offs[h]);
+                    __builtin_prefetch(ple_tbl + row_idx[h] * 128ull, 0, 0);
+                    __builtin_prefetch(ple_tbl + row_idx[h] * 128ull + 64u, 0, 0);
+                }
+                for (uint32_t h = 0; h < 16u; ++h) {
                     std::memcpy(dst_row + size_t(h) * 128u,
-                                ple_tbl + row_idx * 128ull,
+                                ple_tbl + row_idx[h] * 128ull,
                                 128u * sizeof(bf16_t));
                 }
             }
@@ -739,6 +755,7 @@ struct Qwen4Engine::Impl {
             (__bridge void*)b_pf_w_i8,
             (__bridge void*)b_pf_s_a,
             (__bridge void*)b_pf_s_w,
+            (__bridge void*)b_pf_sum_a,
         };
         PleScratchBuffers ple_sc{
             (__bridge void*)b_ple_gval, 0,
@@ -1263,6 +1280,10 @@ void Qwen4Engine::init(const EngineOptions& opts) {
             PrefixCacheConfig pcfg = opts.prefix_cache_cfg;
             pcfg.max_l1_pages = pool_pages;
             pcfg.kv_page_bytes = impl_->kv_storage->page_bytes();
+            if (pcfg.namespace_fingerprint.empty()) {
+                pcfg.namespace_fingerprint = compute_model_cache_fingerprint(
+                    impl_->loader.manifest(), opts.fast_i8_prefill);
+            }
             impl_->prefix_cache = std::make_unique<PrefixCache>(pcfg, impl_->kv_storage.get());
         }
     }

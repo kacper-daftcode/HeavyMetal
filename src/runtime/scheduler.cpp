@@ -23,9 +23,11 @@ void ContinuousBatchScheduler::Slot::clear_for_reuse(uint32_t id) {
     slot_id = id;
     request_id = 0;
     priority = RequestPriority::Normal;
+    profile = ModelProfile::Full;
     phase = SlotPhase::Empty;
     cancel_requested = false;
     delta_finished_sent = false;
+    complete_sent = false;
     prompt_ids.clear();
     vision_spans.clear();
     generated_ids.clear();
@@ -37,6 +39,11 @@ void ContinuousBatchScheduler::Slot::clear_for_reuse(uint32_t id) {
     last_committed_page_hash = Hash256{};
     last_anchor_seq_len = 0;
     sampling_params = SamplingParams{};
+    max_thinking_tokens = 0;
+    think_close_token_id = -1;
+    in_thinking = false;
+    thinking_tokens_used = 0;
+    thinking_capped = false;
     mtp_enabled = true;
     mtp_draft_k = 3;
     is_turn_boundary = true;
@@ -45,6 +52,12 @@ void ContinuousBatchScheduler::Slot::clear_for_reuse(uint32_t id) {
     prefix_hit_l2 = false;
     on_delta = nullptr;
     on_admitted = nullptr;
+    on_complete = nullptr;
+    pin_prefix_on_commit = false;
+    decision_candidate_tokens.clear();
+    on_decision_logits = nullptr;
+    apply_logit_mask = nullptr;
+    on_token_accepted = nullptr;
     pending_committed_token = -1;
     pending_draft_tokens.clear();
     pending_draft_logits.clear();
@@ -185,6 +198,7 @@ void ContinuousBatchScheduler::update_snapshot_incremental(SlotSnapshot& dst, co
     dst.slot_id = s.slot_id;
     dst.request_id = s.request_id;
     dst.priority = s.priority;
+    dst.profile = s.profile;
     dst.phase = s.phase;
     dst.prompt_len = static_cast<uint32_t>(s.prompt_ids.size());
     dst.prefill_pos = s.prefill_pos;
@@ -314,6 +328,7 @@ uint64_t ContinuousBatchScheduler::submit(InferenceRequest request) {
 
 bool ContinuousBatchScheduler::cancel_request(uint64_t request_id) {
     std::vector<DeferredCallback> callbacks;
+    std::vector<DeferredCompleteCallback> complete_callbacks;
     bool found = false;
 
     // Non-blocking try_lock on step_mu_:
@@ -327,6 +342,9 @@ bool ContinuousBatchScheduler::cancel_request(uint64_t request_id) {
             std::lock_guard<std::mutex> ctrl_lk(ctrl_mu_);
             for (auto it = pending_queue_.begin(); it != pending_queue_.end(); ++it) {
                 if (it->req.request_id == request_id) {
+                    if (it->req.on_complete) {
+                        complete_callbacks.push_back({std::move(it->req.on_complete), RequestCompletionStats{}});
+                    }
                     if (it->req.on_delta) {
                         callbacks.push_back({std::move(it->req.on_delta), -1, true, FinishReason::Cancelled});
                     }
@@ -343,7 +361,8 @@ bool ContinuousBatchScheduler::cancel_request(uint64_t request_id) {
             for (auto& sl : slots_) {
                 if (sl.phase != SlotPhase::Empty && sl.request_id == request_id) {
                     found = true;
-                    finalize_slot_locked(sl, FinishReason::Cancelled, /*emit_terminal_callback=*/true, callbacks);
+                    finalize_slot_locked(sl, FinishReason::Cancelled, /*emit_terminal_callback=*/true,
+                                         callbacks, complete_callbacks);
                     break;
                 }
             }
@@ -358,6 +377,9 @@ bool ContinuousBatchScheduler::cancel_request(uint64_t request_id) {
         std::lock_guard<std::mutex> ctrl_lk(ctrl_mu_);
         for (auto it = pending_queue_.begin(); it != pending_queue_.end(); ++it) {
             if (it->req.request_id == request_id) {
+                if (it->req.on_complete) {
+                    complete_callbacks.push_back({std::move(it->req.on_complete), RequestCompletionStats{}});
+                }
                 if (it->req.on_delta) {
                     callbacks.push_back({std::move(it->req.on_delta), -1, true, FinishReason::Cancelled});
                 }
@@ -377,6 +399,10 @@ bool ContinuousBatchScheduler::cancel_request(uint64_t request_id) {
         }
     }
 
+    // Fire completion stats strictly BEFORE on_delta(finished=true) outside all mutexes!
+    for (auto& ccb : complete_callbacks) {
+        if (ccb.cb) ccb.cb(ccb.stats);
+    }
     for (auto& cb : callbacks) {
         if (cb.cb) cb.cb(cb.token_id, cb.finished, cb.reason);
     }
@@ -423,7 +449,8 @@ void ContinuousBatchScheduler::finalize_slot_locked(
     Slot& slot,
     FinishReason reason,
     bool emit_terminal_callback,
-    std::vector<DeferredCallback>& callbacks
+    std::vector<DeferredCallback>& callbacks,
+    std::vector<DeferredCompleteCallback>& complete_callbacks
 ) {
     slot.finish_reason = reason;
 
@@ -450,6 +477,17 @@ void ContinuousBatchScheduler::finalize_slot_locked(
     if (slot.decode_tok_s > 0.0) {
         sum_completed_decode_tok_s_ += slot.decode_tok_s;
         ++count_completed_decode_rates_;
+    }
+
+    if (slot.on_complete && !slot.complete_sent) {
+        RequestCompletionStats stats{};
+        stats.mtp_accepted = slot.mtp_accepted;
+        stats.mtp_drafted = slot.mtp_drafted;
+        stats.decode_tok_s = slot.decode_tok_s;
+        stats.thinking_tokens_used = slot.thinking_tokens_used;
+        stats.thinking_capped = slot.thinking_capped;
+        complete_callbacks.push_back({std::move(slot.on_complete), stats});
+        slot.complete_sent = true;
     }
 
     if (emit_terminal_callback && slot.on_delta && !slot.delta_finished_sent) {
@@ -541,7 +579,8 @@ void ContinuousBatchScheduler::commit_completed_pages_and_anchors(Slot& slot, bo
 
 void ContinuousBatchScheduler::admit_pending_locked(
     std::vector<DeferredCallback>& callbacks,
-    std::vector<DeferredAdmitCallback>& admit_callbacks
+    std::vector<DeferredAdmitCallback>& admit_callbacks,
+    std::vector<DeferredCompleteCallback>& complete_callbacks
 ) {
     // Count free & active slots and estimate L1 KV page headroom before touching ctrl_mu_
     uint32_t free_slots = 0;
@@ -610,6 +649,9 @@ void ContinuousBatchScheduler::admit_pending_locked(
         const auto now = std::chrono::steady_clock::now();
 
         if (req.prompt_ids.empty() || req.prompt_ids.size() > config_.max_seq_len) {
+            if (req.on_complete) {
+                complete_callbacks.push_back({std::move(req.on_complete), RequestCompletionStats{}});
+            }
             if (req.on_delta) {
                 callbacks.push_back({std::move(req.on_delta), -1, true, FinishReason::Error});
             }
@@ -634,15 +676,30 @@ void ContinuousBatchScheduler::admit_pending_locked(
         free_slot->clear_for_reuse(sid);
         free_slot->request_id = req.request_id;
         free_slot->priority = req.priority;
+        free_slot->profile = req.profile;
+        free_slot->last_committed_page_hash = compute_profile_root_hash(req.profile);
         free_slot->phase = SlotPhase::Prefilling;
         free_slot->prompt_ids = std::move(req.prompt_ids);
         free_slot->vision_spans = std::move(req.vision_spans);
         free_slot->sampling_params = std::move(req.sampling_params);
-        free_slot->mtp_enabled = req.mtp_enabled && (req.mtp_draft_k > 0);
+        free_slot->max_thinking_tokens = req.max_thinking_tokens;
+        free_slot->think_close_token_id = req.think_close_token_id;
+        free_slot->in_thinking = (req.max_thinking_tokens > 0u && req.think_close_token_id >= 0);
+        free_slot->thinking_tokens_used = 0;
+        free_slot->thinking_capped = false;
+        const bool is_decision = !req.decision_candidate_tokens.empty();
+        const bool has_mask = static_cast<bool>(req.apply_logit_mask);
+        free_slot->mtp_enabled = !is_decision && !has_mask && req.mtp_enabled && (req.mtp_draft_k > 0);
         free_slot->mtp_draft_k = free_slot->mtp_enabled ? std::min<uint32_t>(req.mtp_draft_k, 3u) : 0u;
         free_slot->is_turn_boundary = req.is_turn_boundary;
+        free_slot->pin_prefix_on_commit = req.pin_prefix_on_commit;
+        free_slot->decision_candidate_tokens = std::move(req.decision_candidate_tokens);
+        free_slot->on_decision_logits = std::move(req.on_decision_logits);
+        free_slot->apply_logit_mask = std::move(req.apply_logit_mask);
+        free_slot->on_token_accepted = std::move(req.on_token_accepted);
         free_slot->on_delta = std::move(req.on_delta);
         free_slot->on_admitted = std::move(req.on_admitted);
+        free_slot->on_complete = std::move(req.on_complete);
         free_slot->rng.seed(free_slot->sampling_params.seed);
         free_slot->submitted_at = now;
         free_slot->admitted_at = now;
@@ -655,7 +712,8 @@ void ContinuousBatchScheduler::admit_pending_locked(
         // final prefill step computes exact target logits for sampling generated token 0!
         if (prefix_cache_ != nullptr && free_slot->prompt_ids.size() > 1) {
             auto prefix_span = std::span<const int32_t>(free_slot->prompt_ids).first(free_slot->prompt_ids.size() - 1);
-            PrefixMatchResult match = prefix_cache_->match_prefix(prefix_span, free_slot->vision_spans);
+            const Hash256 profile_root = compute_profile_root_hash(free_slot->profile);
+            PrefixMatchResult match = prefix_cache_->match_prefix(prefix_span, free_slot->vision_spans, profile_root);
             if (match.matched_tokens > 0 && match.anchor_state != nullptr) {
                 const bool restored = backend_->restore_gdn_anchor(
                     sid, match.matched_tokens, match.kv_page_ids, *match.anchor_state
@@ -748,7 +806,9 @@ void ContinuousBatchScheduler::run_prefill_step(
     bool has_interactive_decoder,
     bool has_any_decoder,
     StepSummary& summary,
-    std::vector<DeferredCallback>& callbacks
+    std::vector<DeferredCallback>& callbacks,
+    std::vector<DeferredCompleteCallback>& complete_callbacks,
+    std::vector<DeferredDecisionCallback>& decision_callbacks
 ) {
     Slot& slot = slots_[slot_id];
     const uint32_t prompt_len = static_cast<uint32_t>(slot.prompt_ids.size());
@@ -764,14 +824,41 @@ void ContinuousBatchScheduler::run_prefill_step(
     const bool is_final_chunk = (target_seq == prompt_len);
     const std::vector<uint32_t> pages = slot.all_page_ids();
 
+    const bool is_decision_slot = !slot.decision_candidate_tokens.empty();
+    const bool has_mask_pf = static_cast<bool>(slot.apply_logit_mask);
+    const bool has_penalties_pf = (slot.sampling_params.presence_penalty != 0.0f ||
+                                   slot.sampling_params.repetition_penalty != 1.0f ||
+                                   is_decision_slot || has_mask_pf);
+    const bool can_gpu_topk_pf = (is_final_chunk &&
+                                  slot.sampling_params.temperature > 0.0f &&
+                                  !has_penalties_pf &&
+                                  slot.sampling_params.top_k > 0 &&
+                                  slot.sampling_params.top_k <= 64);
+
     PrefillChunkRequest req{};
     req.slot_id = slot.slot_id;
     req.request_id = slot.request_id;
+    req.profile = slot.profile;
     req.past_len = slot.prefill_pos;
     req.tokens = std::span<const int32_t>(slot.prompt_ids).subspan(slot.prefill_pos, chunk_len);
+    req.prompt_tokens = slot.prompt_ids;
     req.kv_page_ids = pages;
     req.need_last_logits = is_final_chunk;
-    req.need_last_hidden = is_final_chunk && slot.mtp_enabled;
+    req.need_last_hidden = is_final_chunk && slot.mtp_enabled && !is_decision_slot;
+    req.gpu_top_k = can_gpu_topk_pf ? slot.sampling_params.top_k : 0;
+    req.gpu_inv_temp = (is_final_chunk && slot.sampling_params.temperature > 0.0f && !has_penalties_pf)
+                           ? (1.0f / slot.sampling_params.temperature)
+                           : 0.0f;
+    bool compact_ok = true;
+    if (is_decision_slot) {
+        for (int32_t tid : slot.decision_candidate_tokens) {
+            if (tid < 0 || tid >= 48000) {
+                compact_ok = false;
+                break;
+            }
+        }
+    }
+    req.allow_compact_shortlist = compact_ok;
 
     PrefillChunkOutput out = backend_->prefill_slot(req);
 
@@ -790,9 +877,18 @@ void ContinuousBatchScheduler::run_prefill_step(
                                        (last_prompt_page > 0);
     commit_completed_pages_and_anchors(slot, at_turn_boundary_page);
 
+    if (is_final_chunk && slot.pin_prefix_on_commit && prefix_cache_ != nullptr && last_prompt_page > 0) {
+        const Hash256 profile_root = compute_profile_root_hash(slot.profile);
+        (void)prefix_cache_->pin_prefix(
+            std::span<const int32_t>(slot.prompt_ids).first(last_prompt_page),
+            slot.vision_spans,
+            profile_root);
+    }
+
     apply_pending_cancels_locked();
     if (slot.cancel_requested) {
-        finalize_slot_locked(slot, FinishReason::Cancelled, /*emit_terminal_callback=*/true, callbacks);
+        finalize_slot_locked(slot, FinishReason::Cancelled, /*emit_terminal_callback=*/true,
+                             callbacks, complete_callbacks);
         ++summary.requests_completed;
         return;
     }
@@ -801,42 +897,141 @@ void ContinuousBatchScheduler::run_prefill_step(
         return; // More prefill chunks remain
     }
 
+    // Jev single-pass decision mode: extract exact FP32 logits for candidate tokens and finish with 0 decode steps!
+    if (is_decision_slot) {
+        const size_t vocab = backend_->vocab_size();
+        const size_t row_vocab = (out.last_logits_vocab > 0) ? out.last_logits_vocab : vocab;
+        const float* logits_ptr = out.last_logits_view
+                                      ? out.last_logits_view
+                                      : (out.last_logits.size() >= row_vocab ? out.last_logits.data() : nullptr);
+        std::vector<float> cand_logits(slot.decision_candidate_tokens.size(), -1e9f);
+        if (logits_ptr) {
+            if (out.last_id_map != nullptr) {
+                for (size_t c = 0; c < slot.decision_candidate_tokens.size(); ++c) {
+                    const int32_t tid = slot.decision_candidate_tokens[c];
+                    // Fast path: identity index in Core shortlist
+                    if (tid >= 0 && static_cast<size_t>(tid) < row_vocab && out.last_id_map[tid] == tid) {
+                        cand_logits[c] = logits_ptr[tid];
+                    } else {
+                        for (size_t j = 0; j < row_vocab; ++j) {
+                            if (out.last_id_map[j] == tid) {
+                                cand_logits[c] = logits_ptr[j];
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (size_t c = 0; c < slot.decision_candidate_tokens.size(); ++c) {
+                    const int32_t tid = slot.decision_candidate_tokens[c];
+                    if (tid >= 0 && static_cast<size_t>(tid) < row_vocab) {
+                        cand_logits[c] = logits_ptr[tid];
+                    }
+                }
+            }
+        }
+        if (slot.on_decision_logits) {
+            decision_callbacks.push_back({slot.on_decision_logits, std::move(cand_logits), slot.prefix_matched_tokens});
+        }
+        finalize_slot_locked(slot, FinishReason::Stop, /*emit_terminal_callback=*/true,
+                             callbacks, complete_callbacks);
+        ++summary.requests_completed;
+        return;
+    }
+
     // Final prompt chunk done! Sample first generated token and transition to Decoding (or finish).
     if (slot.sampling_params.max_tokens == 0) {
-        finalize_slot_locked(slot, FinishReason::Length, /*emit_terminal_callback=*/true, callbacks);
+        finalize_slot_locked(slot, FinishReason::Length, /*emit_terminal_callback=*/true,
+                             callbacks, complete_callbacks);
         ++summary.requests_completed;
         return;
     }
 
     const size_t vocab = backend_->vocab_size();
     const bool has_penalties = (slot.sampling_params.presence_penalty != 0.0f ||
-                                slot.sampling_params.repetition_penalty != 1.0f);
+                                slot.sampling_params.repetition_penalty != 1.0f ||
+                                has_mask_pf);
     const bool use_gpu_argmax = (slot.sampling_params.temperature <= 0.0f && !has_penalties &&
                                  out.last_argmax >= 0 && static_cast<size_t>(out.last_argmax) < vocab);
+    const bool use_gpu_topk = (slot.sampling_params.temperature > 0.0f && !has_penalties &&
+                               slot.sampling_params.top_k > 0 && slot.sampling_params.top_k <= 64 &&
+                               !out.last_topk_ids.empty() &&
+                               out.last_topk_ids.size() == out.last_topk_vals.size());
+    const bool use_gpu_topk_z = (slot.sampling_params.temperature > 0.0f && !has_penalties &&
+                                 slot.sampling_params.top_k == 0 &&
+                                 out.last_exp_sum > 0.0f &&
+                                 !out.last_topk_ids.empty() &&
+                                 out.last_topk_ids.size() == out.last_topk_vals.size());
 
     int32_t tok0 = 0;
+    bool sampled_fast = false;
     if (use_gpu_argmax) {
         tok0 = out.last_argmax;
-    } else {
+        sampled_fast = true;
+    } else if (use_gpu_topk) {
+        const auto p0 = detail::build_filtered_distribution_from_topk(
+            out.last_topk_ids.data(), out.last_topk_vals.data(),
+            out.last_topk_ids.size(), slot.sampling_params);
+        tok0 = p0.sample(slot.rng);
+        sampled_fast = true;
+    } else if (use_gpu_topk_z) {
+        const bool use_topp = (slot.sampling_params.top_p > 0.0f && slot.sampling_params.top_p < 1.0f);
+        if (use_topp) {
+            const auto p0 = detail::build_filtered_distribution_from_topk_with_z(
+                out.last_topk_ids.data(), out.last_topk_vals.data(),
+                out.last_topk_ids.size(), out.last_exp_sum, slot.sampling_params);
+            if (!p0.ids.empty()) {
+                tok0 = p0.sample(slot.rng);
+                sampled_fast = true;
+            }
+        } else {
+            const size_t row_vocab = (out.last_logits_vocab > 0) ? out.last_logits_vocab : vocab;
+            const float* logits_ptr = out.last_logits_view
+                                          ? out.last_logits_view
+                                          : (out.last_logits.size() >= row_vocab ? out.last_logits.data() : nullptr);
+            tok0 = detail::sample_full_softmax_from_topk_with_z(
+                out.last_topk_ids.data(), out.last_topk_vals.data(),
+                out.last_topk_ids.size(), out.last_exp_sum,
+                logits_ptr, row_vocab, slot.sampling_params, slot.rng);
+            sampled_fast = true;
+        }
+    }
+    if (!sampled_fast) {
+        const size_t row_vocab = (out.last_logits_vocab > 0) ? out.last_logits_vocab : vocab;
         const float* logits_ptr = out.last_logits_view
                                       ? out.last_logits_view
-                                      : (out.last_logits.size() >= vocab ? out.last_logits.data() : nullptr);
+                                      : (out.last_logits.size() >= row_vocab ? out.last_logits.data() : nullptr);
         if (!logits_ptr) {
-            finalize_slot_locked(slot, FinishReason::Error, /*emit_terminal_callback=*/true, callbacks);
+            finalize_slot_locked(slot, FinishReason::Error, /*emit_terminal_callback=*/true,
+                                 callbacks, complete_callbacks);
             ++summary.requests_completed;
             return;
+        }
+        std::vector<float> masked_pf_logits;
+        const float* sample_ptr = logits_ptr;
+        if (slot.apply_logit_mask) {
+            masked_pf_logits.assign(logits_ptr, logits_ptr + row_vocab);
+            slot.apply_logit_mask(masked_pf_logits.data(), row_vocab, out.last_id_map);
+            sample_ptr = masked_pf_logits.data();
         }
         // Reuse exact verify_speculative with K=0 so sampling matches speculative verification 100%!
         const SpeculativeVerifyResult first_res = verify_speculative(
             std::span<const int32_t>{},
-            logits_ptr,
+            sample_ptr,
             nullptr,
-            vocab,
+            row_vocab,
             slot.sampling_params,
             slot.rng,
-            &slot.seen_counts
+            &slot.seen_counts,
+            {},
+            {},
+            {},
+            out.last_id_map
         );
         tok0 = first_res.emitted_tokens[0];
+    }
+    if (slot.on_token_accepted) {
+        slot.on_token_accepted(tok0);
     }
 
     const auto now = std::chrono::steady_clock::now();
@@ -851,9 +1046,18 @@ void ContinuousBatchScheduler::run_prefill_step(
             callbacks.push_back({slot.on_delta, tok0, true, FinishReason::Stop});
             slot.delta_finished_sent = true;
         }
-        finalize_slot_locked(slot, FinishReason::Stop, /*emit_terminal_callback=*/false, callbacks);
+        finalize_slot_locked(slot, FinishReason::Stop, /*emit_terminal_callback=*/false,
+                             callbacks, complete_callbacks);
         ++summary.requests_completed;
         return;
+    }
+
+    if (slot.in_thinking) {
+        if (tok0 == slot.think_close_token_id) {
+            slot.in_thinking = false;
+        } else {
+            ++slot.thinking_tokens_used;
+        }
     }
 
     slot.generated_ids.push_back(tok0);
@@ -867,7 +1071,8 @@ void ContinuousBatchScheduler::run_prefill_step(
             callbacks.push_back({slot.on_delta, tok0, true, FinishReason::Length});
             slot.delta_finished_sent = true;
         }
-        finalize_slot_locked(slot, FinishReason::Length, /*emit_terminal_callback=*/false, callbacks);
+        finalize_slot_locked(slot, FinishReason::Length, /*emit_terminal_callback=*/false,
+                             callbacks, complete_callbacks);
         ++summary.requests_completed;
         return;
     }
@@ -893,10 +1098,17 @@ void ContinuousBatchScheduler::run_prefill_step(
         const uint32_t rem_ctx = (config_.max_seq_len > slot.seq_len + 1u)
                                      ? (config_.max_seq_len - slot.seq_len - 1u)
                                      : 0u;
-        const uint32_t k = std::min<uint32_t>({eff_k, rem_gen, rem_ctx});
+        uint32_t k = std::min<uint32_t>({eff_k, rem_gen, rem_ctx});
+        if (slot.in_thinking && slot.max_thinking_tokens > 0u) {
+            const uint32_t rem_think = (slot.max_thinking_tokens > slot.thinking_tokens_used)
+                                           ? (slot.max_thinking_tokens - slot.thinking_tokens_used)
+                                           : 0u;
+            k = std::min(k, rem_think);
+        }
         if (k > 0) {
             DraftMtp3Request dreq{};
             dreq.slot_id = slot.slot_id;
+            dreq.profile = slot.profile;
             dreq.pos = slot.seq_len - 1u;
             dreq.committed_token = tok0;
             dreq.k = k;
@@ -905,6 +1117,8 @@ void ContinuousBatchScheduler::run_prefill_step(
             dreq.sampling = &slot.sampling_params;
             dreq.rng = &slot.rng;
             dreq.seen_counts = &slot.seen_counts;
+            dreq.prompt_tokens = slot.prompt_ids;
+            dreq.generated_tokens = slot.generated_ids;
 
             MtpDraftResult dres = backend_->draft_mtp3(dreq);
             slot.pending_draft_tokens = std::move(dres.draft_tokens);
@@ -925,10 +1139,189 @@ void ContinuousBatchScheduler::run_prefill_step(
 
 void ContinuousBatchScheduler::run_decode_batch_step(
     const std::vector<uint32_t>& batch_slot_ids,
+    bool allow_burst,
     StepSummary& summary,
-    std::vector<DeferredCallback>& callbacks
+    std::vector<DeferredCallback>& callbacks,
+    std::vector<DeferredCompleteCallback>& complete_callbacks
 ) {
     if (batch_slot_ids.empty()) return;
+
+    // Wave 5 Track 5D: C=1 GPU-side multi-token burst decode (eliminates per-token CB submit/wait bubble!)
+    if (allow_burst && batch_slot_ids.size() == 1u && backend_->max_single_slot_burst_k() >= 2u) {
+        Slot& sl = slots_[batch_slot_ids[0]];
+        const bool has_pen = (sl.sampling_params.presence_penalty != 0.0f ||
+                              sl.sampling_params.repetition_penalty != 1.0f);
+        const bool ok_sampling = !has_pen &&
+                                 (sl.sampling_params.temperature <= 0.0f ||
+                                  (sl.sampling_params.top_k >= 0 && sl.sampling_params.top_k <= 64));
+        if (sl.pending_draft_tokens.empty() && ok_sampling && !sl.cancel_requested && !sl.apply_logit_mask) {
+            const uint32_t max_k = backend_->max_single_slot_burst_k();
+            const uint32_t rem_gen = (sl.sampling_params.max_tokens > sl.generated_ids.size())
+                                         ? static_cast<uint32_t>(sl.sampling_params.max_tokens - sl.generated_ids.size())
+                                         : 0u;
+            const uint32_t rem_ctx = (config_.max_seq_len > sl.seq_len + 1u)
+                                         ? (config_.max_seq_len - sl.seq_len - 1u)
+                                         : 0u;
+            // Never cross a 64-tok page boundary inside a burst so KDA anchors stay exact!
+            const uint32_t to_page_end = kKvPageTokens - (sl.seq_len % kKvPageTokens);
+            uint32_t burst_k = std::min<uint32_t>({max_k, rem_gen, rem_ctx, to_page_end});
+            if (sl.in_thinking && sl.max_thinking_tokens > 0u) {
+                const uint32_t rem_think = (sl.max_thinking_tokens > sl.thinking_tokens_used)
+                                               ? (sl.max_thinking_tokens - sl.thinking_tokens_used)
+                                               : 0u;
+                burst_k = std::min(burst_k, rem_think);
+            }
+            if (burst_k >= 2u && ensure_slot_pages(sl, sl.seq_len + burst_k)) {
+                const std::vector<uint32_t> pages = sl.all_page_ids();
+                DecodeBurstInput bin{};
+                bin.slot_id = sl.slot_id;
+                bin.profile = sl.profile;
+                bin.past_len = sl.seq_len;
+                bin.committed_token = sl.pending_committed_token;
+                bin.burst_k = burst_k;
+                bin.kv_page_ids = pages;
+                bin.sampling_params = sl.sampling_params;
+                bin.rng_seed = sl.rng();
+
+                DecodeBurstResult bres = backend_->decode_burst_single(bin);
+                if (!bres.emitted_tokens.empty()) {
+                    summary.did_work = true;
+                    summary.ran_decode_batch = true;
+                    summary.decode_batch_slots = 1u;
+                    summary.decode_batch_input_tokens = static_cast<uint32_t>(bres.emitted_tokens.size());
+
+                    const auto now = std::chrono::steady_clock::now();
+                    apply_pending_cancels_locked();
+                    if (sl.cancel_requested) {
+                        finalize_slot_locked(sl, FinishReason::Cancelled, /*emit_terminal_callback=*/true,
+                                             callbacks, complete_callbacks);
+                        ++summary.requests_completed;
+                        return;
+                    }
+
+                    const uint32_t old_seq_len = sl.seq_len;
+                    bool finished = false;
+                    FinishReason finish_reason = FinishReason::None;
+                    int32_t last_emitted = -1;
+                    uint32_t steps_consumed = 0u;
+
+                    for (size_t j = 0; j < bres.emitted_tokens.size(); ++j) {
+                        const int32_t tok = bres.emitted_tokens[j];
+                        steps_consumed = static_cast<uint32_t>(j + 1u);
+
+                        if (is_stop_token(sl.sampling_params, tok)) {
+                            finished = true;
+                            finish_reason = FinishReason::Stop;
+                            if (sl.on_delta) {
+                                callbacks.push_back({sl.on_delta, tok, true, FinishReason::Stop});
+                                sl.delta_finished_sent = true;
+                            }
+                            break;
+                        }
+
+                        if (sl.in_thinking) {
+                            if (tok == sl.think_close_token_id) {
+                                sl.in_thinking = false;
+                            } else {
+                                ++sl.thinking_tokens_used;
+                            }
+                        }
+
+                        if (sl.on_token_accepted) {
+                sl.on_token_accepted(tok);
+            }
+            sl.generated_ids.push_back(tok);
+                        ++sl.seen_counts[tok];
+                        ++total_gen_tokens_;
+                        ++summary.tokens_emitted;
+                        last_emitted = tok;
+
+                        const uint32_t next_seq = old_seq_len + steps_consumed;
+                        const bool hit_max_tok = (sl.generated_ids.size() >= sl.sampling_params.max_tokens);
+                        const bool hit_max_ctx = (next_seq + 1u >= config_.max_seq_len);
+                        if (hit_max_tok || hit_max_ctx) {
+                            finished = true;
+                            finish_reason = FinishReason::Length;
+                            if (sl.on_delta) {
+                                callbacks.push_back({sl.on_delta, tok, true, FinishReason::Length});
+                                sl.delta_finished_sent = true;
+                            }
+                            break;
+                        }
+
+                        if (sl.on_delta) {
+                            callbacks.push_back({sl.on_delta, tok, false, FinishReason::None});
+                        }
+                    }
+
+                    const double dec_ms = elapsed_ms(sl.first_token_at, now);
+                    if (dec_ms > 0.0 && sl.generated_ids.size() > 1) {
+                        sl.decode_tok_s = 1000.0 * static_cast<double>(sl.generated_ids.size() - 1) / dec_ms;
+                    }
+
+                    sl.seq_len = old_seq_len + steps_consumed;
+                    if (config_.commit_generated_pages) {
+                        // Only commit pages/anchors when GPU state matches sl.seq_len cleanly
+                        if (steps_consumed == static_cast<uint32_t>(bres.emitted_tokens.size()) || !finished) {
+                            commit_completed_pages_and_anchors(sl, finished && sl.is_turn_boundary);
+                        }
+                    }
+
+                    if (finished) {
+                        finalize_slot_locked(sl, finish_reason, /*emit_terminal_callback=*/false,
+                                             callbacks, complete_callbacks);
+                        ++summary.requests_completed;
+                        return;
+                    }
+
+                    // Prepare next step and immediately probe N-gram drafter so code edits seamlessly
+                    // switch back into 900-1100 tok/s speculative verify on the very next tick!
+                    sl.pending_committed_token = last_emitted;
+                    sl.pending_draft_tokens.clear();
+                    sl.pending_draft_logits.clear();
+                    sl.pending_draft_dists.clear();
+
+                    const uint32_t eff_k = sl.mtp_enabled ? effective_mtp_draft_k(sl.mtp_draft_k, 1u) : 0u;
+                    if (eff_k > 0u) {
+                        const uint32_t rem_g2 = sl.sampling_params.max_tokens - static_cast<uint32_t>(sl.generated_ids.size());
+                        const uint32_t rem_c2 = (config_.max_seq_len > sl.seq_len + 1u)
+                                                    ? (config_.max_seq_len - sl.seq_len - 1u)
+                                                    : 0u;
+                        uint32_t k = std::min<uint32_t>({eff_k, rem_g2, rem_c2});
+                        if (sl.in_thinking && sl.max_thinking_tokens > 0u) {
+                            const uint32_t rem_t2 = (sl.max_thinking_tokens > sl.thinking_tokens_used)
+                                                        ? (sl.max_thinking_tokens - sl.thinking_tokens_used)
+                                                        : 0u;
+                            k = std::min(k, rem_t2);
+                        }
+                        if (k > 0u) {
+                            DraftMtp3Request dreq{};
+                            dreq.slot_id = sl.slot_id;
+                            dreq.profile = sl.profile;
+                            dreq.pos = sl.seq_len - 1u;
+                            dreq.committed_token = sl.pending_committed_token;
+                            dreq.k = k;
+                            dreq.need_logits = false;
+                            dreq.return_dists = (sl.sampling_params.temperature > 0.0f);
+                            dreq.sampling = &sl.sampling_params;
+                            dreq.rng = &sl.rng;
+                            dreq.seen_counts = &sl.seen_counts;
+                            dreq.prompt_tokens = sl.prompt_ids;
+                            dreq.generated_tokens = sl.generated_ids;
+                            auto dres = backend_->draft_mtp3(dreq);
+                            sl.pending_draft_tokens = std::move(dres.draft_tokens);
+                            if (!dres.draft_dists.empty()) {
+                                sl.pending_draft_dists = std::move(dres.draft_dists);
+                            } else {
+                                sl.pending_draft_logits = std::move(dres.draft_logits);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
 
     const size_t vocab = backend_->vocab_size();
 
@@ -964,12 +1357,24 @@ void ContinuousBatchScheduler::run_decode_batch_step(
 
     for (size_t i = 0; i < active_ids.size(); ++i) {
         const Slot& sl = slots_[active_ids[i]];
+        const bool has_pen = (sl.sampling_params.presence_penalty != 0.0f ||
+                              sl.sampling_params.repetition_penalty != 1.0f);
+        const bool can_gpu_topk = (sl.sampling_params.temperature > 0.0f &&
+                                   !has_pen &&
+                                   sl.sampling_params.top_k > 0 &&
+                                   sl.sampling_params.top_k <= 64);
         DecodeVerifySlotInput in{};
         in.slot_id = sl.slot_id;
+        in.profile = sl.profile;
         in.past_len = sl.seq_len;
         in.committed_token = sl.pending_committed_token;
         in.draft_tokens = sl.pending_draft_tokens;
         in.kv_page_ids = page_lists[i];
+        in.gpu_top_k = can_gpu_topk ? sl.sampling_params.top_k : 0;
+        in.gpu_inv_temp = (sl.sampling_params.temperature > 0.0f && !has_pen)
+                              ? (1.0f / sl.sampling_params.temperature)
+                              : 0.0f;
+        in.allow_compact_shortlist = true;
         inputs.push_back(in);
     }
 
@@ -1025,43 +1430,151 @@ void ContinuousBatchScheduler::run_decode_batch_step(
         }
 
         const uint32_t K = static_cast<uint32_t>(sl.pending_draft_tokens.size());
+        const bool has_mask = static_cast<bool>(sl.apply_logit_mask);
         const bool has_penalties = (sl.sampling_params.presence_penalty != 0.0f ||
-                                    sl.sampling_params.repetition_penalty != 1.0f);
+                                    sl.sampling_params.repetition_penalty != 1.0f ||
+                                    has_mask);
         const bool use_argmax = (out != nullptr && sl.sampling_params.temperature <= 0.0f && !has_penalties &&
                                  out->target_argmax.size() >= size_t(K + 1u));
+        const size_t row_vocab = (out != nullptr && out->target_row_vocab > 0) ? out->target_row_vocab : vocab;
+        const int32_t* target_id_map = (out != nullptr) ? out->target_id_map : nullptr;
+
+        // Fast Path B0: Build exact double-precision p_dist from GPU-extracted sorted top-K (ZERO 157K/248K CPU scans!)
+        //   - B0a: top_k in [1, 64] -> exact Top-K (+ optional top_p)
+        //   - B0b: top_k == 0, top_p < 1.0, target_exp_sums present -> exact nucleus if covered by top-64
+        //   - B0c: top_k == 0, top_p >= 1.0, target_exp_sums present & (K==0 or 1-hot drafts) -> exact O(64) softmax!
+        std::vector<detail::FilteredDistribution> pre_p_storage;
+        bool all_pre_p = false;
+        const bool has_gpu_topk_bufs = (out != nullptr && sl.sampling_params.temperature > 0.0f && !has_penalties &&
+                                        out->target_topk_stride > 0u &&
+                                        out->target_topk_counts.size() >= size_t(K + 1u) &&
+                                        out->target_topk_ids.size() >= size_t(K + 1u) * size_t(out->target_topk_stride) &&
+                                        out->target_topk_vals.size() >= size_t(K + 1u) * size_t(out->target_topk_stride));
+        if (has_gpu_topk_bufs && sl.sampling_params.top_k > 0 && sl.sampling_params.top_k <= 64) {
+            pre_p_storage.resize(size_t(K + 1u));
+            all_pre_p = true;
+            for (uint32_t r = 0; r <= K; ++r) {
+                const uint32_t cnt = out->target_topk_counts[r];
+                if (cnt == 0u || cnt > out->target_topk_stride) {
+                    all_pre_p = false;
+                } else {
+                    const size_t off_r = size_t(r) * size_t(out->target_topk_stride);
+                    pre_p_storage[r] = detail::build_filtered_distribution_from_topk(
+                        out->target_topk_ids.data() + off_r,
+                        out->target_topk_vals.data() + off_r,
+                        cnt,
+                        sl.sampling_params
+                    );
+                    if (pre_p_storage[r].ids.empty()) all_pre_p = false;
+                }
+            }
+        } else if (has_gpu_topk_bufs && sl.sampling_params.top_k == 0 &&
+                   sl.sampling_params.top_p > 0.0f && sl.sampling_params.top_p < 1.0f &&
+                   out->target_exp_sums.size() >= size_t(K + 1u)) {
+            pre_p_storage.resize(size_t(K + 1u));
+            all_pre_p = true;
+            for (uint32_t r = 0; r <= K; ++r) {
+                const uint32_t cnt = out->target_topk_counts[r];
+                if (cnt == 0u || cnt > out->target_topk_stride) {
+                    all_pre_p = false;
+                } else {
+                    const size_t off_r = size_t(r) * size_t(out->target_topk_stride);
+                    pre_p_storage[r] = detail::build_filtered_distribution_from_topk_with_z(
+                        out->target_topk_ids.data() + off_r,
+                        out->target_topk_vals.data() + off_r,
+                        cnt,
+                        out->target_exp_sums[r],
+                        sl.sampling_params
+                    );
+                    if (pre_p_storage[r].ids.empty()) all_pre_p = false;
+                }
+            }
+        }
+
         const float* target_logits_ptr = nullptr;
         if (out != nullptr) {
             const bool has_view = (out->target_logits_view != nullptr) &&
                                   (out->target_logits_count == 0 ||
-                                   out->target_logits_count >= size_t(K + 1u) * vocab);
+                                   out->target_logits_count >= size_t(K + 1u) * row_vocab);
             if (has_view) {
                 target_logits_ptr = out->target_logits_view;
-            } else if (out->target_logits.size() >= size_t(K + 1u) * vocab) {
+            } else if (out->target_logits.size() >= size_t(K + 1u) * row_vocab) {
                 target_logits_ptr = out->target_logits.data();
             }
         }
 
-        if (!out || (!use_argmax && !target_logits_ptr)) {
+        // Check if B0c (exact O(64) full-softmax with GPU Z) applies: K == 0 or deterministic 1-hot N-gram drafts!
+        bool can_b0c = (has_gpu_topk_bufs && target_id_map == nullptr &&
+                        sl.sampling_params.top_k == 0 &&
+                        !(sl.sampling_params.top_p > 0.0f && sl.sampling_params.top_p < 1.0f) &&
+                        out->target_exp_sums.size() >= size_t(K + 1u));
+        if (can_b0c && K > 0u) {
+            if (sl.pending_draft_dists.size() < size_t(K)) {
+                can_b0c = false;
+            } else {
+                for (uint32_t r = 0; r < K; ++r) {
+                    const auto& qd = sl.pending_draft_dists[r];
+                    if (qd.dense || qd.ids.size() != 1u || qd.ids[0] != sl.pending_draft_tokens[r] ||
+                        qd.probs.size() != 1u || qd.probs[0] < 0.999999) {
+                        can_b0c = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!out || (!use_argmax && !all_pre_p && !can_b0c && !target_logits_ptr)) {
             outcomes.push_back({sid, VerifyOutcomeKind::Error, FinishReason::Error, -1});
             continue;
         }
 
-        const float* draft_logits_ptr = sl.pending_draft_logits.empty() ? nullptr : sl.pending_draft_logits.data();
-        const std::span<const detail::FilteredDistribution> pre_q = sl.pending_draft_dists;
-        const std::span<const int32_t> pre_argmax =
-            use_argmax ? std::span<const int32_t>(out->target_argmax) : std::span<const int32_t>{};
+        SpeculativeVerifyResult vres{};
+        bool did_b0c = false;
+        if (can_b0c) {
+            did_b0c = try_verify_speculative_onehot_topk_z(
+                sl.pending_draft_tokens,
+                target_logits_ptr,
+                row_vocab,
+                out->target_topk_ids.data(),
+                out->target_topk_vals.data(),
+                out->target_topk_counts.data(),
+                out->target_topk_stride,
+                out->target_exp_sums.data(),
+                sl.sampling_params,
+                sl.rng,
+                vres);
+        }
+        if (!did_b0c) {
+            const float* draft_logits_ptr = sl.pending_draft_logits.empty() ? nullptr : sl.pending_draft_logits.data();
+            const std::span<const detail::FilteredDistribution> pre_q = sl.pending_draft_dists;
+            const std::span<const int32_t> pre_argmax =
+                use_argmax ? std::span<const int32_t>(out->target_argmax) : std::span<const int32_t>{};
+            const std::span<const detail::FilteredDistribution> pre_p =
+                pre_p_storage.empty() ? std::span<const detail::FilteredDistribution>{}
+                                      : std::span<const detail::FilteredDistribution>(pre_p_storage);
 
-        SpeculativeVerifyResult vres = verify_speculative(
-            sl.pending_draft_tokens,
-            target_logits_ptr,
-            draft_logits_ptr,
-            vocab,
-            sl.sampling_params,
-            sl.rng,
-            &sl.seen_counts,
-            pre_q,
-            pre_argmax
-        );
+            std::vector<float> masked_dec_logits;
+            const float* sample_target_ptr = target_logits_ptr;
+            if (sl.apply_logit_mask && target_logits_ptr != nullptr && K == 0u) {
+                masked_dec_logits.assign(target_logits_ptr, target_logits_ptr + row_vocab);
+                sl.apply_logit_mask(masked_dec_logits.data(), row_vocab, target_id_map);
+                sample_target_ptr = masked_dec_logits.data();
+            }
+
+            vres = verify_speculative(
+                sl.pending_draft_tokens,
+                sample_target_ptr,
+                draft_logits_ptr,
+                row_vocab,
+                sl.sampling_params,
+                sl.rng,
+                &sl.seen_counts,
+                pre_q,
+                pre_argmax,
+                pre_p,
+                target_id_map
+            );
+        }
 
         sl.mtp_drafted += vres.num_drafted;
         sl.mtp_accepted += vres.num_accepted;
@@ -1070,12 +1583,25 @@ void ContinuousBatchScheduler::run_decode_batch_step(
 
         const uint32_t old_seq_len = sl.seq_len;
         bool finished = false;
+        bool forced_think_close = false;
         FinishReason finish_reason = FinishReason::None;
         uint32_t effective_accepted = 0;
         int32_t last_emitted = -1;
 
         for (size_t j = 0; j < vres.emitted_tokens.size(); ++j) {
-            const int32_t tok = vres.emitted_tokens[j];
+            int32_t tok = vres.emitted_tokens[j];
+            bool forced_close_this_tok = false;
+            if (sl.in_thinking && sl.max_thinking_tokens > 0u &&
+                sl.thinking_tokens_used >= sl.max_thinking_tokens) {
+                if (tok != sl.think_close_token_id) {
+                    tok = sl.think_close_token_id;
+                    forced_close_this_tok = true;
+                    forced_think_close = true;
+                    sl.thinking_capped = true;
+                }
+                sl.in_thinking = false;
+            }
+
             if (is_stop_token(sl.sampling_params, tok)) {
                 finished = true;
                 finish_reason = FinishReason::Stop;
@@ -1086,17 +1612,30 @@ void ContinuousBatchScheduler::run_decode_batch_step(
                 break;
             }
 
+            if (sl.in_thinking) {
+                if (tok == sl.think_close_token_id) {
+                    sl.in_thinking = false;
+                } else {
+                    ++sl.thinking_tokens_used;
+                }
+            }
+
+            if (sl.on_token_accepted) {
+                sl.on_token_accepted(tok);
+            }
             sl.generated_ids.push_back(tok);
             ++sl.seen_counts[tok];
             ++total_gen_tokens_;
             ++summary.tokens_emitted;
             last_emitted = tok;
 
-            if (j < vres.num_accepted) {
+            if (!forced_close_this_tok && j < vres.num_accepted) {
                 effective_accepted = static_cast<uint32_t>(j + 1u);
             }
 
-            const uint32_t next_committed_seq = old_seq_len + 1u + static_cast<uint32_t>(j);
+            const uint32_t next_committed_seq = forced_close_this_tok
+                ? (old_seq_len + 1u + effective_accepted)
+                : (old_seq_len + 1u + static_cast<uint32_t>(j));
             const bool hit_max_tok = (sl.generated_ids.size() >= sl.sampling_params.max_tokens);
             const bool hit_max_ctx = (next_committed_seq + 1u >= config_.max_seq_len);
             if (hit_max_tok || hit_max_ctx) {
@@ -1112,6 +1651,9 @@ void ContinuousBatchScheduler::run_decode_batch_step(
             if (sl.on_delta) {
                 callbacks.push_back({sl.on_delta, tok, false, FinishReason::None});
             }
+            if (forced_close_this_tok) {
+                break;
+            }
         }
 
         // Update live per-slot decode throughput
@@ -1120,7 +1662,7 @@ void ContinuousBatchScheduler::run_decode_batch_step(
             sl.decode_tok_s = 1000.0 * static_cast<double>(sl.generated_ids.size() - 1) / dec_ms;
         }
 
-        const uint32_t eff_accepted = finished ? effective_accepted : vres.num_accepted;
+        const uint32_t eff_accepted = (finished || forced_think_close) ? effective_accepted : vres.num_accepted;
         const uint32_t committed_seq = old_seq_len + 1u + eff_accepted;
         sl.seq_len = committed_seq;
 
@@ -1159,7 +1701,8 @@ void ContinuousBatchScheduler::run_decode_batch_step(
         Slot& sl = slots_[oc.slot_id];
 
         if (oc.kind == VerifyOutcomeKind::Cancelled || oc.kind == VerifyOutcomeKind::Error) {
-            finalize_slot_locked(sl, oc.finish_reason, /*emit_terminal_callback=*/true, callbacks);
+            finalize_slot_locked(sl, oc.finish_reason, /*emit_terminal_callback=*/true,
+                                 callbacks, complete_callbacks);
             ++summary.requests_completed;
             continue;
         }
@@ -1170,7 +1713,8 @@ void ContinuousBatchScheduler::run_decode_batch_step(
         }
 
         if (finished) {
-            finalize_slot_locked(sl, oc.finish_reason, /*emit_terminal_callback=*/false, callbacks);
+            finalize_slot_locked(sl, oc.finish_reason, /*emit_terminal_callback=*/false,
+                                 callbacks, complete_callbacks);
             ++summary.requests_completed;
             continue;
         }
@@ -1187,10 +1731,17 @@ void ContinuousBatchScheduler::run_decode_batch_step(
             const uint32_t rem_ctx = (config_.max_seq_len > sl.seq_len + 1u)
                                          ? (config_.max_seq_len - sl.seq_len - 1u)
                                          : 0u;
-            const uint32_t k = std::min<uint32_t>({eff_k, rem_gen, rem_ctx});
+            uint32_t k = std::min<uint32_t>({eff_k, rem_gen, rem_ctx});
+            if (sl.in_thinking && sl.max_thinking_tokens > 0u) {
+                const uint32_t rem_think = (sl.max_thinking_tokens > sl.thinking_tokens_used)
+                                               ? (sl.max_thinking_tokens - sl.thinking_tokens_used)
+                                               : 0u;
+                k = std::min(k, rem_think);
+            }
             if (k > 0) {
                 DraftMtp3Request dreq{};
                 dreq.slot_id = oc.slot_id;
+                dreq.profile = sl.profile;
                 dreq.pos = sl.seq_len - 1u;
                 dreq.committed_token = sl.pending_committed_token;
                 dreq.k = k;
@@ -1199,6 +1750,8 @@ void ContinuousBatchScheduler::run_decode_batch_step(
                 dreq.sampling = &sl.sampling_params;
                 dreq.rng = &sl.rng;
                 dreq.seen_counts = &sl.seen_counts;
+                dreq.prompt_tokens = sl.prompt_ids;
+                dreq.generated_tokens = sl.generated_ids;
                 draft_reqs.push_back(dreq);
             }
         }
@@ -1230,6 +1783,8 @@ StepSummary ContinuousBatchScheduler::step() {
     StepSummary summary{};
     std::vector<DeferredCallback> callbacks;
     std::vector<DeferredAdmitCallback> admit_callbacks;
+    std::vector<DeferredCompleteCallback> complete_callbacks;
+    std::vector<DeferredDecisionCallback> decision_callbacks;
 
     {
         std::lock_guard<std::mutex> step_lk(step_mu_);
@@ -1238,19 +1793,21 @@ StepSummary ContinuousBatchScheduler::step() {
         apply_pending_cancels_locked();
         for (auto& sl : slots_) {
             if (sl.phase != SlotPhase::Empty && sl.cancel_requested) {
-                finalize_slot_locked(sl, FinishReason::Cancelled, /*emit_terminal_callback=*/true, callbacks);
+                finalize_slot_locked(sl, FinishReason::Cancelled, /*emit_terminal_callback=*/true,
+                                     callbacks, complete_callbacks);
                 ++summary.requests_completed;
             }
         }
 
         // 2. Admit waiting requests into free slots (priority-ordered, PrefixCache match + GDN restore)
-        admit_pending_locked(callbacks, admit_callbacks);
+        admit_pending_locked(callbacks, admit_callbacks, complete_callbacks);
 
         // Honor any cancellation that arrived concurrently during admission before running GPU work
         apply_pending_cancels_locked();
         for (auto& sl : slots_) {
             if (sl.phase != SlotPhase::Empty && sl.cancel_requested) {
-                finalize_slot_locked(sl, FinishReason::Cancelled, /*emit_terminal_callback=*/true, callbacks);
+                finalize_slot_locked(sl, FinishReason::Cancelled, /*emit_terminal_callback=*/true,
+                                     callbacks, complete_callbacks);
                 ++summary.requests_completed;
             }
         }
@@ -1316,7 +1873,8 @@ StepSummary ContinuousBatchScheduler::step() {
                 }
                 prefill_rr_cursor_ = (chosen + 1u) % config_.max_slots;
 
-                run_prefill_step(chosen, has_interactive_decoder, !decoding.empty(), summary, callbacks);
+                run_prefill_step(chosen, has_interactive_decoder, !decoding.empty(),
+                                 summary, callbacks, complete_callbacks, decision_callbacks);
                 if (summary.did_work) {
                     consecutive_decode_steps_ = 0;
                 } else if (!decoding.empty()) {
@@ -1327,7 +1885,9 @@ StepSummary ContinuousBatchScheduler::step() {
             }
 
             if (want_decode && !decoding.empty()) {
-                // Pack up to C=8 decoding slots into ONE unified batch with M = sum(1 + K_i) <= max_batch_tokens (32)
+                // Pack up to C=8 profile-homogeneous decoding slots into ONE unified batch
+                // with M = sum(1 + K_i) <= max_batch_tokens (32).
+                // Keeping Full and Lite micro-batches homogeneous avoids reading W_delta for Lite slots!
                 std::sort(decoding.begin(), decoding.end(), [&](uint32_t a, uint32_t b) {
                     const uint8_t pa = static_cast<uint8_t>(slots_[a].priority);
                     const uint8_t pb = static_cast<uint8_t>(slots_[b].priority);
@@ -1337,10 +1897,18 @@ StepSummary ContinuousBatchScheduler::step() {
                     return da < db;
                 });
 
+                const ModelProfile batch_profile = slots_[decoding[0]].profile;
                 std::vector<uint32_t> packed;
                 packed.reserve(decoding.size());
                 uint32_t budget_used = 0;
+                uint32_t first_other_profile_sid = UINT32_MAX;
                 for (uint32_t sid : decoding) {
+                    if (slots_[sid].profile != batch_profile) {
+                        if (first_other_profile_sid == UINT32_MAX) {
+                            first_other_profile_sid = sid;
+                        }
+                        continue;
+                    }
                     const uint32_t need = 1u + static_cast<uint32_t>(slots_[sid].pending_draft_tokens.size());
                     if (!packed.empty() && budget_used + need > config_.max_batch_tokens) {
                         continue;
@@ -1348,17 +1916,21 @@ StepSummary ContinuousBatchScheduler::step() {
                     packed.push_back(sid);
                     budget_used += need;
                 }
-                if (!packed.empty()) {
+                if (first_other_profile_sid != UINT32_MAX) {
+                    // Alternate fairly between Full and Lite profiles on the next decode tick!
+                    decode_rr_cursor_ = first_other_profile_sid;
+                } else if (!packed.empty()) {
                     decode_rr_cursor_ = (packed.back() + 1u) % config_.max_slots;
                 }
                 ++consecutive_decode_steps_;
 
-                run_decode_batch_step(packed, summary, callbacks);
+                const bool allow_burst = prefilling.empty() && decoding.size() == 1u && !slots_[packed[0]].apply_logit_mask;
+                run_decode_batch_step(packed, allow_burst, summary, callbacks, complete_callbacks);
             }
 
             // Try admitting newly queued requests immediately if any slot finished on this step
             if (summary.requests_completed > 0) {
-                admit_pending_locked(callbacks, admit_callbacks);
+                admit_pending_locked(callbacks, admit_callbacks, complete_callbacks);
             }
         }
 
@@ -1367,8 +1939,16 @@ StepSummary ContinuousBatchScheduler::step() {
     }
 
     // Fire callbacks outside ALL mutexes so user callbacks may inspect/cancel/submit safely!
+    // Fire complete_callbacks strictly BEFORE callbacks (on_delta(..., finished=true)) so any
+    // consumer waking up on finished=true is guaranteed to observe released completion stats.
     for (auto& acb : admit_callbacks) {
         if (acb.cb) acb.cb(acb.prefix_matched_tokens, acb.hit_l1, acb.hit_l2);
+    }
+    for (auto& dcb : decision_callbacks) {
+        if (dcb.cb) dcb.cb(std::move(dcb.logits), dcb.cached_tokens);
+    }
+    for (auto& ccb : complete_callbacks) {
+        if (ccb.cb) ccb.cb(ccb.stats);
     }
     for (auto& cb : callbacks) {
         if (cb.cb) cb.cb(cb.token_id, cb.finished, cb.reason);

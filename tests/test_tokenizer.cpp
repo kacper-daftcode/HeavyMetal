@@ -9,7 +9,10 @@
 #include <vector>
 
 int main(int argc, char** argv) {
-    std::string model_dir = "/Users/kacper/dev/models/Qwen4-35B-A3B-HeavyMetal-6b8b";
+    std::string model_dir;
+    if (const char* env_dir = std::getenv("HM_TEST_QWEN4_DIR"); env_dir && env_dir[0] != '\0') {
+        model_dir = env_dir;
+    }
     bool encode_stdin_lines = false;
     bool allow_special = true;
     for (int i = 1; i < argc; ++i) {
