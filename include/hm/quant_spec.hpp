@@ -418,4 +418,345 @@ inline float fp16_to_float(uint16_t h) noexcept {
     return std::bit_cast<float>(bits);
 }
 
+// ---------------------------------------------------------------------------
+// Low-RAM 1D Hadamard-64 + Gaussian Lloyd-Max (3-bit & 2-bit) & 4-bit PLE
+// ---------------------------------------------------------------------------
+
+inline constexpr float kLm2Codebook[4] = {
+    -1.510538f, -0.452865f, 0.452773f, 1.510458f
+};
+inline constexpr float kLm2Midpoints[3] = {
+    -0.9817015f, -0.000046f, 0.9816155f
+};
+
+inline constexpr float kLm3Codebook[8] = {
+    -2.152226f, -1.344201f, -0.756239f, -0.245214f,
+     0.245163f,  0.756239f,  1.344201f,  2.152226f
+};
+inline constexpr float kLm3Midpoints[7] = {
+    -1.7482135f, -1.050220f, -0.5007265f, -0.0000255f,
+     0.500701f,   1.050220f,  1.7482135f
+};
+
+// Deterministic per-column +-1 sign matching Metal GPU kernel `hm_rht_sign` bit-for-bit.
+inline float rht_sign(uint32_t seed, uint32_t k) noexcept {
+    uint32_t h = (seed ^ (k * 0x9E3779B9u)) * 0x85EBCA6Bu;
+    h = (h ^ (h >> 13u)) * 0xC2B2AE35u;
+    return ((h ^ (h >> 16u)) & 1u) ? 1.0f : -1.0f;
+}
+
+// Deterministic per-layer RHT seed for Qwen4 routed MoE experts.
+inline uint32_t rht_seed_for_layer(uint32_t layer_idx) noexcept {
+    return 10007u + layer_idx * 97u;
+}
+
+// Exact normalized 64-point Fast Walsh-Hadamard Transform (orthogonal & symmetric: H_64^2 = I).
+inline void fwht64_inplace(float v[64]) noexcept {
+    for (int len = 1; len < 64; len <<= 1) {
+        for (int i = 0; i < 64; i += (len << 1)) {
+            for (int j = 0; j < len; ++j) {
+                const float a = v[i + j];
+                const float b = v[i + j + len];
+                v[i + j] = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+    }
+    for (int i = 0; i < 64; ++i) {
+        v[i] *= 0.125f; // 1 / sqrt(64)
+    }
+}
+
+// Pack 64 x 2-bit indices into 16 B (4 x uint32; word p holds 16 weights for lane_in_grp p).
+inline void pack_rht_lm2_group(const uint8_t idx[64], uint8_t dst16[16]) noexcept {
+    uint32_t words[4] = {0u, 0u, 0u, 0u};
+    for (int p = 0; p < 4; ++p) {
+        uint32_t w = 0u;
+        for (int i = 0; i < 16; ++i) {
+            w |= (static_cast<uint32_t>(idx[p * 16 + i] & 0x3u) << (2 * i));
+        }
+        words[p] = w;
+    }
+    std::memcpy(dst16, words, 16);
+}
+
+inline void unpack_rht_lm2_group(const uint8_t src16[16], uint8_t idx_out[64]) noexcept {
+    uint32_t words[4];
+    std::memcpy(words, src16, 16);
+    for (int p = 0; p < 4; ++p) {
+        const uint32_t w = words[p];
+        for (int i = 0; i < 16; ++i) {
+            idx_out[p * 16 + i] = static_cast<uint8_t>((w >> (2 * i)) & 0x3u);
+        }
+    }
+}
+
+// Pack 64 x 3-bit indices into 24 B (lo2 in first 16 B = 4 x uint32; hi1 in last 8 B = 4 x uint16).
+// Zero word-boundary straddling: lane_in_grp p loads 1 uint32 (lo2) + 1 uint16 (hi1) for 16 weights!
+inline void pack_rht_lm3_group(const uint8_t idx[64], uint8_t dst24[24]) noexcept {
+    uint32_t lo_words[4] = {0u, 0u, 0u, 0u};
+    uint16_t hi_words[4] = {0u, 0u, 0u, 0u};
+    for (int p = 0; p < 4; ++p) {
+        uint32_t lo = 0u;
+        uint16_t hi = 0u;
+        for (int i = 0; i < 16; ++i) {
+            const uint32_t q = idx[p * 16 + i] & 0x7u;
+            lo |= ((q & 0x3u) << (2 * i));
+            hi |= static_cast<uint16_t>(((q >> 2u) & 0x1u) << i);
+        }
+        lo_words[p] = lo;
+        hi_words[p] = hi;
+    }
+    std::memcpy(dst24, lo_words, 16);
+    std::memcpy(dst24 + 16, hi_words, 8);
+}
+
+inline void unpack_rht_lm3_group(const uint8_t src24[24], uint8_t idx_out[64]) noexcept {
+    uint32_t lo_words[4];
+    uint16_t hi_words[4];
+    std::memcpy(lo_words, src24, 16);
+    std::memcpy(hi_words, src24 + 16, 8);
+    for (int p = 0; p < 4; ++p) {
+        const uint32_t lo = lo_words[p];
+        const uint32_t hi = hi_words[p];
+        for (int i = 0; i < 16; ++i) {
+            const uint8_t q = static_cast<uint8_t>(((lo >> (2 * i)) & 0x3u) | (((hi >> i) & 0x1u) << 2u));
+            idx_out[p * 16 + i] = q;
+        }
+    }
+}
+
+inline uint8_t bucketize_lm2(float x) noexcept {
+    if (x < kLm2Midpoints[1]) return (x < kLm2Midpoints[0]) ? 0u : 1u;
+    return (x < kLm2Midpoints[2]) ? 2u : 3u;
+}
+
+inline uint8_t bucketize_lm3(float x) noexcept {
+    if (x < kLm3Midpoints[3]) {
+        if (x < kLm3Midpoints[1]) return (x < kLm3Midpoints[0]) ? 0u : 1u;
+        return (x < kLm3Midpoints[2]) ? 2u : 3u;
+    }
+    if (x < kLm3Midpoints[5]) return (x < kLm3Midpoints[4]) ? 4u : 5u;
+    return (x < kLm3Midpoints[6]) ? 6u : 7u;
+}
+
+// Quantize 64 contiguous BF16 weights at input column `k_offset` with 1D RHT-64 + 3-bit Lloyd-Max.
+inline void quantize_rht_lm3_group(
+    const bf16_t* src64,
+    uint32_t k_offset,
+    uint32_t seed,
+    uint8_t dst24[24],
+    bf16_t* scale_out
+) noexcept {
+    float v[64];
+    for (int i = 0; i < 64; ++i) {
+        v[i] = bf16_to_float(src64[i]) * rht_sign(seed, k_offset + static_cast<uint32_t>(i));
+    }
+    fwht64_inplace(v);
+
+    float sum_sq = 0.0f;
+    for (int i = 0; i < 64; ++i) sum_sq += v[i] * v[i];
+    float scale = std::sqrt(sum_sq / 64.0f);
+    uint8_t idx[64];
+
+    if (scale <= 1e-8f) {
+        *scale_out = bf16_t(0);
+        std::memset(dst24, 0, 24);
+        return;
+    }
+
+    for (int iter = 0; iter < 2; ++iter) {
+        const float inv_s = 1.0f / std::max(scale, 1e-8f);
+        float num = 0.0f, den = 0.0f;
+        for (int i = 0; i < 64; ++i) {
+            const uint8_t q = bucketize_lm3(v[i] * inv_s);
+            const float c = kLm3Codebook[q];
+            num += v[i] * c;
+            den += c * c;
+        }
+        scale = (den > 1e-8f) ? std::max(0.0f, num / den) : 0.0f;
+    }
+
+    const bf16_t scale_bf = float_to_bf16_rne(scale);
+    const float sf = bf16_to_float(scale_bf);
+    *scale_out = scale_bf;
+
+    if (sf > 0.0f) {
+        const float inv_s = 1.0f / sf;
+        for (int i = 0; i < 64; ++i) idx[i] = bucketize_lm3(v[i] * inv_s);
+        pack_rht_lm3_group(idx, dst24);
+    } else {
+        std::memset(dst24, 0, 24);
+    }
+}
+
+// Quantize 64 contiguous BF16 weights at input column `k_offset` with 1D RHT-64 + 2-bit Lloyd-Max.
+inline void quantize_rht_lm2_group(
+    const bf16_t* src64,
+    uint32_t k_offset,
+    uint32_t seed,
+    uint8_t dst16[16],
+    bf16_t* scale_out
+) noexcept {
+    float v[64];
+    for (int i = 0; i < 64; ++i) {
+        v[i] = bf16_to_float(src64[i]) * rht_sign(seed, k_offset + static_cast<uint32_t>(i));
+    }
+    fwht64_inplace(v);
+
+    float sum_sq = 0.0f;
+    for (int i = 0; i < 64; ++i) sum_sq += v[i] * v[i];
+    float scale = std::sqrt(sum_sq / 64.0f);
+    uint8_t idx[64];
+
+    if (scale <= 1e-8f) {
+        *scale_out = bf16_t(0);
+        std::memset(dst16, 0, 16);
+        return;
+    }
+
+    for (int iter = 0; iter < 2; ++iter) {
+        const float inv_s = 1.0f / std::max(scale, 1e-8f);
+        float num = 0.0f, den = 0.0f;
+        for (int i = 0; i < 64; ++i) {
+            const uint8_t q = bucketize_lm2(v[i] * inv_s);
+            const float c = kLm2Codebook[q];
+            num += v[i] * c;
+            den += c * c;
+        }
+        scale = (den > 1e-8f) ? std::max(0.0f, num / den) : 0.0f;
+    }
+
+    const bf16_t scale_bf = float_to_bf16_rne(scale);
+    const float sf = bf16_to_float(scale_bf);
+    *scale_out = scale_bf;
+
+    if (sf > 0.0f) {
+        const float inv_s = 1.0f / sf;
+        for (int i = 0; i < 64; ++i) idx[i] = bucketize_lm2(v[i] * inv_s);
+        pack_rht_lm2_group(idx, dst16);
+    } else {
+        std::memset(dst16, 0, 16);
+    }
+}
+
+inline void dequantize_rht_lm3_group_rot(
+    const uint8_t src24[24],
+    bf16_t scale_bf,
+    float dst64[64]
+) noexcept {
+    uint8_t idx[64];
+    unpack_rht_lm3_group(src24, idx);
+    const float sc = bf16_to_float(scale_bf);
+    for (int i = 0; i < 64; ++i) dst64[i] = kLm3Codebook[idx[i]] * sc;
+}
+
+inline void dequantize_rht_lm2_group_rot(
+    const uint8_t src16[16],
+    bf16_t scale_bf,
+    float dst64[64]
+) noexcept {
+    uint8_t idx[64];
+    unpack_rht_lm2_group(src16, idx);
+    const float sc = bf16_to_float(scale_bf);
+    for (int i = 0; i < 64; ++i) dst64[i] = kLm2Codebook[idx[i]] * sc;
+}
+
+inline void quantize_rows_rht_lm3(
+    const bf16_t* src,
+    size_t rows,
+    size_t cols,
+    uint32_t seed,
+    uint8_t* dst_q,
+    bf16_t* dst_scales
+) noexcept {
+    const size_t groups_per_row = cols / kGroupSize;
+    for (size_t r = 0; r < rows; ++r) {
+        const bf16_t* row_src = src + r * cols;
+        uint8_t* row_q = dst_q + r * groups_per_row * kRhtLm3GroupBytes;
+        bf16_t* row_sc = dst_scales + r * groups_per_row;
+        for (size_t g = 0; g < groups_per_row; ++g) {
+            quantize_rht_lm3_group(
+                row_src + g * kGroupSize,
+                static_cast<uint32_t>(g * kGroupSize),
+                seed,
+                row_q + g * kRhtLm3GroupBytes,
+                row_sc + g
+            );
+        }
+    }
+}
+
+inline void quantize_rows_rht_lm2(
+    const bf16_t* src,
+    size_t rows,
+    size_t cols,
+    uint32_t seed,
+    uint8_t* dst_q,
+    bf16_t* dst_scales
+) noexcept {
+    const size_t groups_per_row = cols / kGroupSize;
+    for (size_t r = 0; r < rows; ++r) {
+        const bf16_t* row_src = src + r * cols;
+        uint8_t* row_q = dst_q + r * groups_per_row * kAffine2GroupBytes;
+        bf16_t* row_sc = dst_scales + r * groups_per_row;
+        for (size_t g = 0; g < groups_per_row; ++g) {
+            quantize_rht_lm2_group(
+                row_src + g * kGroupSize,
+                static_cast<uint32_t>(g * kGroupSize),
+                seed,
+                row_q + g * kAffine2GroupBytes,
+                row_sc + g
+            );
+        }
+    }
+}
+
+// Interleaved 4-bit affine g=128 quantization for PLE n-gram rows (64 B nibbles + 4 B BF16 scale/bias = 68 B/row).
+inline void quantize_affine4_row128(const bf16_t src128[128], uint8_t dst68[68]) noexcept {
+    float vals[128];
+    float w_min = bf16_to_float(src128[0]);
+    float w_max = w_min;
+    vals[0] = w_min;
+    for (int i = 1; i < 128; ++i) {
+        const float v = bf16_to_float(src128[i]);
+        vals[i] = v;
+        if (v < w_min) w_min = v;
+        if (v > w_max) w_max = v;
+    }
+    const bf16_t bias_bf = float_to_bf16_rne(w_min);
+    const float bias = bf16_to_float(bias_bf);
+    const float range = std::max(0.0f, w_max - w_min);
+    const bf16_t scale_bf = float_to_bf16_rne(range / 15.0f);
+    const float scale = bf16_to_float(scale_bf);
+
+    if (scale > 0.0f) {
+        const float inv_s = 1.0f / scale;
+        for (int j = 0; j < 64; ++j) {
+            float q0 = std::nearbyintf((vals[2 * j] - bias) * inv_s);
+            float q1 = std::nearbyintf((vals[2 * j + 1] - bias) * inv_s);
+            if (q0 < 0.0f) q0 = 0.0f; else if (q0 > 15.0f) q0 = 15.0f;
+            if (q1 < 0.0f) q1 = 0.0f; else if (q1 > 15.0f) q1 = 15.0f;
+            dst68[j] = static_cast<uint8_t>((static_cast<uint32_t>(q0) & 0xFu) |
+                                            ((static_cast<uint32_t>(q1) & 0xFu) << 4u));
+        }
+    } else {
+        std::memset(dst68, 0, 64);
+    }
+    AffineScaleBias sb{scale_bf, bias_bf};
+    std::memcpy(dst68 + 64, &sb, sizeof(sb));
+}
+
+inline void dequantize_affine4_row128(const uint8_t src68[68], bf16_t dst128[128]) noexcept {
+    AffineScaleBias sb;
+    std::memcpy(&sb, src68 + 64, sizeof(sb));
+    const float scale = bf16_to_float(sb.scale);
+    const float bias = bf16_to_float(sb.bias);
+    for (int j = 0; j < 64; ++j) {
+        const uint8_t b = src68[j];
+        dst128[2 * j] = float_to_bf16_rne(static_cast<float>(b & 0x0Fu) * scale + bias);
+        dst128[2 * j + 1] = float_to_bf16_rne(static_cast<float>((b >> 4u) & 0x0Fu) * scale + bias);
+    }
+}
+
 } // namespace hm

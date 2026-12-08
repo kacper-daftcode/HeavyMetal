@@ -210,12 +210,177 @@ static void test_progressive_v2_roundtrip() {
     HM_ASSERT(f->delta_bytes == 1024);
 }
 
+void test_rht_lloydmax_and_ple4b() {
+    std::mt19937 rng(20260405);
+    std::normal_distribution<float> nd(0.0f, 0.08f);
+
+    // 1. FWHT-64 orthogonality & involution: H(H(v)) == v and ||H(v)||_2 == ||v||_2
+    {
+        float v[64], orig[64];
+        double norm0 = 0.0;
+        for (int i = 0; i < 64; ++i) {
+            orig[i] = nd(rng);
+            v[i] = orig[i];
+            norm0 += double(orig[i]) * double(orig[i]);
+        }
+        hm::fwht64_inplace(v);
+        double norm1 = 0.0;
+        for (int i = 0; i < 64; ++i) norm1 += double(v[i]) * double(v[i]);
+        HM_ASSERT(std::fabs(norm0 - norm1) < 1e-6);
+
+        hm::fwht64_inplace(v);
+        for (int i = 0; i < 64; ++i) {
+            HM_ASSERT(std::fabs(v[i] - orig[i]) < 1e-5f);
+        }
+    }
+
+    // 2. Pack / unpack exact bit roundtrip for LM3 (24 B) & LM2 (16 B)
+    {
+        uint8_t idx3[64], out3[64], pkt3[24];
+        uint8_t idx2[64], out2[64], pkt2[16];
+        for (int i = 0; i < 64; ++i) {
+            idx3[i] = static_cast<uint8_t>((i * 5 + 3) & 7);
+            idx2[i] = static_cast<uint8_t>((i * 3 + 1) & 3);
+        }
+        hm::pack_rht_lm3_group(idx3, pkt3);
+        hm::unpack_rht_lm3_group(pkt3, out3);
+        for (int i = 0; i < 64; ++i) HM_ASSERT(out3[i] == idx3[i]);
+
+        hm::pack_rht_lm2_group(idx2, pkt2);
+        hm::unpack_rht_lm2_group(pkt2, out2);
+        for (int i = 0; i < 64; ++i) HM_ASSERT(out2[i] == idx2[i]);
+    }
+
+    // 3. RHT-64 + Lloyd-Max 3b & 2b SQNR and rotated dot-product preservation
+    {
+        const uint32_t seed = hm::rht_seed_for_layer(7);
+        double sig_sq = 0.0, err3_sq = 0.0, err2_sq = 0.0;
+        double w_sig_sq = 0.0, w_err3_sq = 0.0, w_err2_sq = 0.0;
+        for (int g = 0; g < 256; ++g) {
+            hm::bf16_t w_bf[64];
+            float x[64], x_rot[64], w_rot_exact[64];
+            for (int i = 0; i < 64; ++i) {
+                w_bf[i] = hm::float_to_bf16_rne(nd(rng));
+                x[i] = nd(rng);
+                const float s = hm::rht_sign(seed, static_cast<uint32_t>(g * 64 + i));
+                x_rot[i] = x[i] * s;
+                w_rot_exact[i] = hm::bf16_to_float(w_bf[i]) * s;
+            }
+            hm::fwht64_inplace(x_rot);
+            hm::fwht64_inplace(w_rot_exact);
+
+            uint8_t q3[24], q2[16];
+            hm::bf16_t s3, s2;
+            hm::quantize_rht_lm3_group(w_bf, static_cast<uint32_t>(g * 64), seed, q3, &s3);
+            hm::quantize_rht_lm2_group(w_bf, static_cast<uint32_t>(g * 64), seed, q2, &s2);
+
+            float w3_rot[64], w2_rot[64];
+            hm::dequantize_rht_lm3_group_rot(q3, s3, w3_rot);
+            hm::dequantize_rht_lm2_group_rot(q2, s2, w2_rot);
+
+            double dot_ref = 0.0, dot3 = 0.0, dot2 = 0.0;
+            for (int i = 0; i < 64; ++i) {
+                dot_ref += double(hm::bf16_to_float(w_bf[i])) * double(x[i]);
+                dot3 += double(w3_rot[i]) * double(x_rot[i]);
+                dot2 += double(w2_rot[i]) * double(x_rot[i]);
+                w_sig_sq += double(w_rot_exact[i]) * double(w_rot_exact[i]);
+                w_err3_sq += double(w3_rot[i] - w_rot_exact[i]) * double(w3_rot[i] - w_rot_exact[i]);
+                w_err2_sq += double(w2_rot[i] - w_rot_exact[i]) * double(w2_rot[i] - w_rot_exact[i]);
+            }
+            sig_sq += dot_ref * dot_ref;
+            err3_sq += (dot3 - dot_ref) * (dot3 - dot_ref);
+            err2_sq += (dot2 - dot_ref) * (dot2 - dot_ref);
+        }
+        const double sqnr3_w = 10.0 * std::log10(w_sig_sq / std::max(w_err3_sq, 1e-18));
+        const double sqnr2_w = 10.0 * std::log10(w_sig_sq / std::max(w_err2_sq, 1e-18));
+        const double sqnr3_dot = 10.0 * std::log10(sig_sq / std::max(err3_sq, 1e-18));
+        const double sqnr2_dot = 10.0 * std::log10(sig_sq / std::max(err2_sq, 1e-18));
+        std::printf("  [RHT-LM] weight SQNR: 3b=%.2f dB, 2b=%.2f dB | dot SQNR: 3b=%.2f dB, 2b=%.2f dB\n",
+                    sqnr3_w, sqnr2_w, sqnr3_dot, sqnr2_dot);
+        HM_ASSERT(sqnr3_w > 14.0);
+        HM_ASSERT(sqnr2_w > 9.0);
+        HM_ASSERT(sqnr3_dot > 13.0);
+        HM_ASSERT(sqnr2_dot > 8.5);
+
+        // Zero group edge case
+        hm::bf16_t zeros[64]{};
+        uint8_t q3z[24], q2z[16];
+        hm::bf16_t s3z, s2z;
+        hm::quantize_rht_lm3_group(zeros, 0, seed, q3z, &s3z);
+        hm::quantize_rht_lm2_group(zeros, 0, seed, q2z, &s2z);
+        HM_ASSERT(s3z.bits == 0 && s2z.bits == 0);
+    }
+
+    // 4. 4-bit PLE row quantization (AFFINE4_G128, 68 B/row)
+    {
+        double sig_sq = 0.0, err_sq = 0.0;
+        for (int r = 0; r < 64; ++r) {
+            hm::bf16_t row[128], out_bf[128];
+            for (int i = 0; i < 128; ++i) row[i] = hm::float_to_bf16_rne(nd(rng));
+            uint8_t packed[hm::kPleQ4RowBytes];
+            hm::quantize_affine4_row128(row, packed);
+            hm::dequantize_affine4_row128(packed, out_bf);
+            for (int i = 0; i < 128; ++i) {
+                double a = hm::bf16_to_float(row[i]);
+                double b = hm::bf16_to_float(out_bf[i]);
+                sig_sq += a * a;
+                err_sq += (a - b) * (a - b);
+            }
+        }
+        const double sqnr_ple = 10.0 * std::log10(sig_sq / std::max(err_sq, 1e-18));
+        HM_ASSERT(sqnr_ple > 17.5);
+
+        // Constant row edge case
+        hm::bf16_t cnst[128], cnst_out[128];
+        for (int i = 0; i < 128; ++i) cnst[i] = hm::float_to_bf16_rne(-0.25f);
+        uint8_t pk[hm::kPleQ4RowBytes];
+        hm::quantize_affine4_row128(cnst, pk);
+        hm::dequantize_affine4_row128(pk, cnst_out);
+        for (int i = 0; i < 128; ++i) HM_ASSERT(cnst_out[i].bits == cnst[i].bits);
+    }
+
+    // 5. HmqManifest JSON roundtrip for 3b/2b3b + rht_seed + embed_file_bytes
+    {
+        hm::HmqManifest m;
+        m.quant_mode = hm::QuantMode::Rht2b3b;
+        m.weights_file_bytes = 123456;
+        m.ple_file_bytes = 68 * 1024;
+        m.embed_file_bytes = 99999;
+        hm::HmqTensorEntry e;
+        e.name = "model.language_model.layers.3.mlp.experts.gate_up_proj";
+        e.role = "routed";
+        e.file = "weights.hmq";
+        e.dtype = hm::DType::RHT_LM2_G64;
+        e.shape = {256, 1024, 2048};
+        e.data_offset = 128;
+        e.data_bytes = 1024;
+        e.sb_offset = 1152;
+        e.sb_bytes = 128;
+        e.group_size = 64;
+        e.rht_seed = hm::rht_seed_for_layer(3);
+        m.tensors.push_back(e);
+
+        const std::filesystem::path tmp = "/tmp/hm_test_rht_manifest.json";
+        m.save_to_file(tmp);
+        hm::HmqManifest m2 = hm::HmqManifest::load_from_file(tmp);
+        std::filesystem::remove(tmp);
+        HM_ASSERT(m2.quant_mode == hm::QuantMode::Rht2b3b);
+        HM_ASSERT(m2.embed_file_bytes == 99999);
+        const auto* f = m2.find(e.name);
+        HM_ASSERT(f != nullptr);
+        HM_ASSERT(f->dtype == hm::DType::RHT_LM2_G64);
+        HM_ASSERT(f->is_rht_lloydmax());
+        HM_ASSERT(f->rht_seed == hm::rht_seed_for_layer(3));
+    }
+}
+
 int main() {
     test_bf16_rne();
     test_pack_unpack_affine6();
     test_quant_edge_cases();
     test_json_roundtrip();
     test_progressive_v2_roundtrip();
+    test_rht_lloydmax_and_ple4b();
     std::printf("[test_quant] ALL PASSED\n");
     return 0;
 }

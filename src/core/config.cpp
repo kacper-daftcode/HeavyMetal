@@ -38,7 +38,11 @@ std::string sanitize_id_for_path(std::string_view id) {
 
 std::string default_model_id_for(const DiscoveredModel& dm) {
     if (dm.model_type == "bailing_moe_v3") return "edge0-8b-a1b";
-    if (dm.model_type == "qwen4_moe") return "qwen4-35b-a3b";
+    if (dm.model_type == "qwen4_moe") {
+        if (dm.quant_mode == "3b") return "qwen4-35b-a3b-3b";
+        if (dm.quant_mode == "2b3b") return "qwen4-35b-a3b-2b3b";
+        return "qwen4-35b-a3b";
+    }
     std::string fn = dm.path.filename().string();
     std::string lo;
     lo.reserve(fn.size());
@@ -648,7 +652,7 @@ DiscoveredModel inspect_hmq_dir(const std::filesystem::path& dir) {
         dm.weights_bytes = m.weights_file_bytes;
         dm.delta_bytes = m.delta_file_bytes;
         dm.ple_bytes = m.ple_file_bytes;
-        dm.total_bytes = dm.weights_bytes + dm.delta_bytes + dm.ple_bytes;
+        dm.total_bytes = dm.weights_bytes + dm.delta_bytes + dm.ple_bytes + m.embed_file_bytes;
         dm.id = default_model_id_for(dm);
 
         auto verify_file = [&](const std::string& fname, uint64_t expected) -> bool {
@@ -674,6 +678,7 @@ DiscoveredModel inspect_hmq_dir(const std::filesystem::path& dir) {
             if (!verify_file("weights.hmq", m.weights_file_bytes)) return dm;
         }
         if (!verify_file("ple.bin", m.ple_file_bytes)) return dm;
+        if (!verify_file("embed.bin", m.embed_file_bytes)) return dm;
 
         dm.valid = true;
     } catch (const std::exception& e) {
@@ -763,15 +768,13 @@ AppConfig generate_recommended_config(
     const bool high_mem = (ws_gb >= 96.0);
     bool have_default = false;
 
-    // Emit in preferred order: qwen4 first, then edge0, then any others
+    // Emit in preferred order: qwen4 (full -> 3b -> 2b3b) first, then edge0, then any others
     std::vector<DiscoveredModel> ordered;
-    if (auto it = best_by_id.find("qwen4-35b-a3b"); it != best_by_id.end()) {
-        ordered.push_back(it->second);
-        best_by_id.erase(it);
-    }
-    if (auto it = best_by_id.find("edge0-8b-a1b"); it != best_by_id.end()) {
-        ordered.push_back(it->second);
-        best_by_id.erase(it);
+    for (const char* pref : {"qwen4-35b-a3b", "qwen4-35b-a3b-3b", "qwen4-35b-a3b-2b3b", "edge0-8b-a1b"}) {
+        if (auto it = best_by_id.find(pref); it != best_by_id.end()) {
+            ordered.push_back(it->second);
+            best_by_id.erase(it);
+        }
     }
     for (const auto& [_, dm] : best_by_id) ordered.push_back(dm);
 
@@ -792,6 +795,16 @@ AppConfig generate_recommended_config(
             m.gdn_anchors = high_mem ? 32 : 16;
             m.max_l2_bytes = 16ULL * 1024 * 1024 * 1024;
             m.cache_dir = cfg.cache_dir.parent_path() / "kv_l2_edge0_8b_q8";
+        } else if (dm.quant_mode == "3b" || dm.quant_mode == "2b3b") {
+            const bool ultra_low = (ws_gb > 0.0 && ws_gb <= 18.0) || dm.quant_mode == "2b3b";
+            m.enable_lite = false;
+            m.mtp3_enabled = false;
+            m.max_slots = ultra_low ? 1 : (high_mem ? 4 : 2);
+            m.max_seq_len = ultra_low ? 32768 : (high_mem ? 262144 : 65536);
+            m.kv_pool_pages = ultra_low ? 512 : (high_mem ? 4096 : 1024);
+            m.gdn_anchors = ultra_low ? 2 : (high_mem ? 8 : 4);
+            m.max_l2_bytes = 16ULL * 1024 * 1024 * 1024;
+            m.cache_dir = cfg.cache_dir.parent_path() / ("kv_l2_" + sanitize_id_for_path(dm.id));
         } else {
             m.enable_lite = true;
             m.mtp3_enabled = true;
@@ -823,14 +836,22 @@ ServerEngineConfig resolve_model_engine_config(
     sc.lite_moe_topk = entry.lite_topk;
 
     bool is_bailing = false;
+    bool is_low_ram_qwen = false;
+    bool has_mtp = true;
+    bool is_v2 = false;
     std::error_code ec;
     const auto mpath = sc.model_dir / "manifest.json";
     if (std::filesystem::exists(mpath, ec)) {
-        is_bailing = HmqManifest::load_from_file(mpath).is_bailing();
+        const HmqManifest mf = HmqManifest::load_from_file(mpath);
+        is_bailing = mf.is_bailing();
+        is_low_ram_qwen = !is_bailing && (mf.quant_mode == QuantMode::Rht3b || mf.quant_mode == QuantMode::Rht2b3b);
+        has_mtp = mf.config.mtp_num_hidden_layers > 0;
+        is_v2 = mf.is_progressive_v2();
     }
 
     const double ws_gb = static_cast<double>(recommended_working_set_bytes) / (1024.0 * 1024.0 * 1024.0);
     const bool high_mem = (ws_gb == 0.0 || ws_gb >= 96.0);
+    const bool tight_mem = (ws_gb > 0.0 && ws_gb <= 24.0);
 
     if (is_bailing) {
         sc.enable_lite_endpoint = false;
@@ -839,8 +860,17 @@ ServerEngineConfig resolve_model_engine_config(
         sc.max_seq_len = entry.max_seq_len > 0 ? entry.max_seq_len : 131072u;
         sc.kv_pool_pages = entry.kv_pool_pages > 0 ? entry.kv_pool_pages : (high_mem ? 8192u : 4096u);
         sc.gdn_snapshot_budget = entry.gdn_anchors > 0 ? entry.gdn_anchors : (high_mem ? 32u : 16u);
+    } else if (is_low_ram_qwen || tight_mem) {
+        sc.enable_lite_endpoint = is_v2 ? entry.enable_lite : false;
+        sc.mtp3_enabled = has_mtp && !is_low_ram_qwen && entry.mtp3_enabled;
+        sc.mtp3_draft_vocab_shortlist = entry.mtp3_draft_vocab_shortlist;
+        const bool ultra_tight = (ws_gb > 0.0 && ws_gb <= 18.0);
+        sc.max_slots = entry.max_slots > 0 ? entry.max_slots : (ultra_tight ? 1u : (high_mem ? 4u : 2u));
+        sc.max_seq_len = entry.max_seq_len > 0 ? entry.max_seq_len : (ultra_tight ? 32768u : 65536u);
+        sc.kv_pool_pages = entry.kv_pool_pages > 0 ? entry.kv_pool_pages : (ultra_tight ? 512u : 1024u);
+        sc.gdn_snapshot_budget = entry.gdn_anchors > 0 ? entry.gdn_anchors : (ultra_tight ? 2u : 4u);
     } else {
-        sc.mtp3_enabled = entry.mtp3_enabled;
+        sc.mtp3_enabled = has_mtp && entry.mtp3_enabled;
         sc.mtp3_draft_vocab_shortlist = entry.mtp3_draft_vocab_shortlist;
         sc.max_slots = entry.max_slots > 0 ? entry.max_slots : (high_mem ? 4u : 2u);
         sc.max_seq_len = entry.max_seq_len > 0 ? entry.max_seq_len : (high_mem ? 1048576u : 65536u);
@@ -878,7 +908,13 @@ uint64_t estimate_model_memory_bytes(const ServerEngineConfig& cfg) {
         uint64_t kv_bytes = static_cast<uint64_t>(cfg.kv_pool_pages) * page_bytes;
         uint64_t anchor_bytes = static_cast<uint64_t>(cfg.gdn_snapshot_budget) *
                                 (m.is_bailing() ? (19ULL * 1024 * 1024) : (61ULL * 1024 * 1024));
-        uint64_t runtime_overhead = m.is_bailing() ? (1024ULL * 1024 * 1024) : (2ULL * 1024 * 1024 * 1024);
+        uint64_t runtime_overhead = m.is_bailing()
+                                        ? (1024ULL * 1024 * 1024)
+                                        : ((!cfg.mtp3_enabled && cfg.max_slots <= 1u)
+                                               ? (768ULL * 1024 * 1024)
+                                               : (!cfg.mtp3_enabled && cfg.max_slots <= 2u)
+                                                     ? (1280ULL * 1024 * 1024)
+                                                     : (2ULL * 1024 * 1024 * 1024));
         return gpu_weights + kv_bytes + anchor_bytes + runtime_overhead;
     } catch (...) {
         return 0;
@@ -898,7 +934,8 @@ std::string compute_model_cache_fingerprint(
         << "|i8=" << (fast_i8_prefill ? 1 : 0)
         << "|wb=" << m.weights_file_bytes
         << "|db=" << m.delta_file_bytes
-        << "|pb=" << m.ple_file_bytes;
+        << "|pb=" << m.ple_file_bytes
+        << "|eb=" << m.embed_file_bytes;
     return oss.str();
 }
 

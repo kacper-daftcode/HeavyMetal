@@ -12,10 +12,12 @@ namespace hm {
 inline constexpr size_t kPageSize = 16384;     // 16 KiB VM page (required for MTLBuffer NoCopy)
 inline constexpr size_t kTensorAlign = 128;    // 128 B cache-line / uint4 coalesced alignment
 inline constexpr uint32_t kGroupSize = 64;     // Affine quantization group size (proven optimal)
-inline constexpr uint32_t kAffine2GroupBytes = 16; // 64 weights * 2b = 128b = 16 B = 1 x uint4 (delta lo2)
+inline constexpr uint32_t kAffine2GroupBytes = 16; // 64 weights * 2b = 128b = 16 B = 1 x uint4 (delta lo2 / RHT_LM2)
+inline constexpr uint32_t kRhtLm3GroupBytes = 24;  // 64 weights * 3b = 192b = 24 B = lo2 (16 B) + hi1 (8 B)
 inline constexpr uint32_t kAffine4GroupBytes = 32; // 64 weights * 4b = 256b = 32 B = 2 x uint4 (base hi4 / delta lo4)
 inline constexpr uint32_t kAffine6GroupBytes = 48; // 64 weights * 6b = 384b = 48 B = 3 x uint4
 inline constexpr uint32_t kAffine8GroupBytes = 64; // 64 weights * 8b = 512b = 64 B = 4 x uint4
+inline constexpr uint32_t kPleQ4RowBytes = 68;     // 128 PLE weights @ 4-bit (64 B nibbles) + 4 B BF16 (scale, bias)
 
 // Raw IEEE-754 bfloat16 representation (upper 16 bits of float32)
 struct bf16_t {
@@ -64,6 +66,9 @@ enum class DType : uint8_t {
     AFFINE8_PROG_G64 = 7, // HMQ v2: W_base hi4 (32 B) + W_sb (4 B) in weights_base.hmq; W_delta lo4 (32 B) in weights_delta.hmq
     UINT32 = 8,           // Raw uint32 (e.g. MLX packed 4-bit safetensors words)
     AFFINE4_G64 = 9,      // Native 4-bit MLX-compatible affine g=64: 32 B packed nibbles (2 x uint4) + BF16 (scale, bias)
+    RHT_LM3_G64 = 10,     // 1D Hadamard-64 + 3-bit Gaussian Lloyd-Max: 24 B (lo2 16B + hi1 8B) + 2 B BF16 scale / 64 weights
+    RHT_LM2_G64 = 11,     // 1D Hadamard-64 + 2-bit Gaussian Lloyd-Max: 16 B (lo2 16B) + 2 B BF16 scale / 64 weights
+    AFFINE4_G128 = 12,    // Interleaved 4-bit affine g=128 per row: 64 B nibbles + 4 B BF16 (scale, bias) = 68 B/row (PLE)
 };
 
 inline std::string_view dtype_name(DType dt) noexcept {
@@ -78,6 +83,9 @@ inline std::string_view dtype_name(DType dt) noexcept {
         case DType::AFFINE8_PROG_G64: return "affine8_prog_g64";
         case DType::UINT32: return "u32";
         case DType::AFFINE4_G64: return "affine4_g64";
+        case DType::RHT_LM3_G64: return "rht_lm3_g64";
+        case DType::RHT_LM2_G64: return "rht_lm2_g64";
+        case DType::AFFINE4_G128: return "affine4_g128";
     }
     return "unknown";
 }
@@ -93,6 +101,9 @@ inline bool parse_dtype(std::string_view s, DType& out) noexcept {
     if (s == "affine8_g64") { out = DType::AFFINE8_G64; return true; }
     if (s == "affine6_prog_g64") { out = DType::AFFINE6_PROG_G64; return true; }
     if (s == "affine8_prog_g64") { out = DType::AFFINE8_PROG_G64; return true; }
+    if (s == "rht_lm3_g64") { out = DType::RHT_LM3_G64; return true; }
+    if (s == "rht_lm2_g64") { out = DType::RHT_LM2_G64; return true; }
+    if (s == "affine4_g128") { out = DType::AFFINE4_G128; return true; }
     return false;
 }
 
@@ -112,7 +123,9 @@ inline size_t align_up(size_t value, size_t alignment) noexcept {
 enum class QuantMode : uint8_t {
     Affine6b8b = 0, // Pareto winner: routed MoE 6b, dense + head 8b, tiny + ViT + PLE BF16
     Affine8bAll = 1, // Ultra-precision mode: routed MoE 8b, dense + head 8b, tiny + ViT + PLE BF16
-    Affine4b = 2     // Native 4-bit MLX affine g=64 (+ Recover-LoRA for Edge0 / BailingMoeV3)
+    Affine4b = 2,    // Native 4-bit MLX affine g=64 (+ Recover-LoRA for Edge0 / BailingMoeV3)
+    Rht3b = 3,       // Low-RAM 24 GB Mac winner: routed MoE RHT-64 Lloyd-Max 3-bit, dense/head 8b, 4-bit PLE, CPU-mmap embed
+    Rht2b3b = 4      // Ultra-Low-RAM: gate_up RHT-64 Lloyd-Max 2-bit + down RHT-64 Lloyd-Max 3-bit, 4-bit PLE, CPU-mmap embed
 };
 
 inline std::string_view quant_mode_name(QuantMode m) noexcept {
@@ -120,6 +133,8 @@ inline std::string_view quant_mode_name(QuantMode m) noexcept {
         case QuantMode::Affine6b8b: return "6b8b";
         case QuantMode::Affine8bAll: return "8b";
         case QuantMode::Affine4b: return "4b";
+        case QuantMode::Rht3b: return "3b";
+        case QuantMode::Rht2b3b: return "2b3b";
     }
     return "unknown";
 }

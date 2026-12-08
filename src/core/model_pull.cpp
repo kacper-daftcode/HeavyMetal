@@ -39,6 +39,7 @@ constexpr const char* kChecksumCandidateFiles[] = {
     "weights_base.hmq",
     "weights_delta.hmq",
     "ple.bin",
+    "embed.bin",
 };
 
 constexpr const char* kAuxCheckpointFiles[] = {
@@ -1270,6 +1271,20 @@ const std::vector<BuiltinModelAlias>& builtin_model_aliases() {
             "qwen4-35b-a3b-lite",
             true,
             "Qwen4-35B-A3B Lite (Pre-packed HMQ v2 --lite-only, skips 8.6 GiB delta)"
+        },
+        {
+            "qwen4-3b",
+            "thepiratelab/Qwen4-35B-A3B-HMQ-3b",
+            "qwen4-35b-a3b-3b",
+            false,
+            "Qwen4-35B-A3B 3b Low-RAM (RHT-64 Lloyd-Max 3-bit + 4b PLE + CPU embed, 15.6 GiB GPU / 26.7 GiB disk)"
+        },
+        {
+            "qwen4-35b-a3b-3b",
+            "thepiratelab/Qwen4-35B-A3B-HMQ-3b",
+            "qwen4-35b-a3b-3b",
+            false,
+            "Qwen4-35B-A3B 3b Low-RAM (RHT-64 Lloyd-Max 3-bit + 4b PLE + CPU embed, 15.6 GiB GPU / 26.7 GiB disk)"
         },
     };
     return kAliases;

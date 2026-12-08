@@ -44,7 +44,8 @@ struct HmqTensorEntry {
     uint64_t data_bytes = 0;   // Byte size of raw/quantized/base data
     uint64_t sb_offset = 0;    // Byte offset of AffineScaleBias array in `file` (0 if non-quantized)
     uint64_t sb_bytes = 0;     // Byte size of AffineScaleBias array (0 if non-quantized)
-    uint32_t group_size = 0;   // 64 for affine6/8/prog, 0 otherwise
+    uint32_t group_size = 0;   // 64 for affine6/8/prog/rht_lm*, 128 for affine4_g128, 0 otherwise
+    uint32_t rht_seed = 0;     // Deterministic 1D RHT-64 input sign seed (non-zero for RHT_LM3_G64 / RHT_LM2_G64)
 
     // HMQ v2 progressive delta plane ("weights_delta.hmq"), unused (0/empty) in v1 or non-progressive tensors
     std::string delta_file;
@@ -58,9 +59,13 @@ struct HmqTensorEntry {
         return dtype == DType::AFFINE6_PROG_G64 || dtype == DType::AFFINE8_PROG_G64;
     }
 
+    bool is_rht_lloydmax() const noexcept {
+        return dtype == DType::RHT_LM3_G64 || dtype == DType::RHT_LM2_G64;
+    }
+
     bool is_quantized() const noexcept {
         return dtype == DType::AFFINE4_G64 || dtype == DType::AFFINE6_G64 ||
-               dtype == DType::AFFINE8_G64 || is_progressive();
+               dtype == DType::AFFINE8_G64 || is_progressive() || is_rht_lloydmax();
     }
 
     int64_t numel() const noexcept {
@@ -191,6 +196,7 @@ struct HmqManifest {
     uint64_t weights_file_bytes = 0; // weights.hmq (v1) or weights_base.hmq (v2)
     uint64_t delta_file_bytes = 0;   // weights_delta.hmq (v2 only; 0 in v1)
     uint64_t ple_file_bytes = 0;
+    uint64_t embed_file_bytes = 0;   // Optional CPU-mmap embed.bin (0 = embed_tokens lives inside weights.hmq)
     Qwen4Config config;
     BailingConfig bailing_config;
     std::vector<HmqTensorEntry> tensors;

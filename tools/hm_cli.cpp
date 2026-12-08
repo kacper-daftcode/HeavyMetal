@@ -540,16 +540,18 @@ int cmd_wake_or_unload(bool is_wake, int argc, char** argv) {
 
 int cmd_inspect(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: hm inspect <hmq_model_dir> [--verify-gpu] [--verify-checksums]\n");
+        std::fprintf(stderr, "Usage: hm inspect <hmq_model_dir> [--verify-gpu] [--verify-checksums] [--write-checksums]\n");
         return 2;
     }
     const std::string model_dir = hm::expand_user_path(argv[1]).string();
     bool verify_gpu = false;
     bool verify_checksums = false;
+    bool write_checksums = false;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--verify-gpu") verify_gpu = true;
         else if (a == "--verify-checksums") verify_checksums = true;
+        else if (a == "--write-checksums") write_checksums = true;
     }
 
     hm::MetalContext ctx;
@@ -581,6 +583,11 @@ int cmd_inspect(int argc, char** argv) {
     }
     std::printf("  %-14s %6zu %10.3f GiB\n", "TOTAL", m.tensors.size(),
                 static_cast<double>(total_payload) / (1024.0 * 1024.0 * 1024.0));
+
+    if (write_checksums) {
+        hm::add_checksums_to_manifest(model_dir);
+        std::printf("[HeavyMetal] Recorded BLAKE3 checksums in %s/manifest.json\n", model_dir.c_str());
+    }
 
     if (verify_checksums) {
         auto rep = hm::verify_hmq_checksums(model_dir);
@@ -616,6 +623,9 @@ int cmd_convert(int argc, char** argv) {
     hm::ConvertOptions opts;
     bool repack_v2 = false;
     bool symlink_ple = true;
+    int ple_4b_override = -1;
+    int cpu_embed_override = -1;
+    int no_mtp_override = -1;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--src" && i + 1 < argc) opts.src_dir = hm::expand_user_path(argv[++i]);
@@ -625,8 +635,17 @@ int cmd_convert(int argc, char** argv) {
             if (m == "6b8b") opts.mode = hm::QuantMode::Affine6b8b;
             else if (m == "8b") opts.mode = hm::QuantMode::Affine8bAll;
             else if (m == "4b") opts.mode = hm::QuantMode::Affine4b;
-            else { std::fprintf(stderr, "Invalid --mode: %s\n", m.c_str()); return 2; }
+            else if (m == "3b") opts.mode = hm::QuantMode::Rht3b;
+            else if (m == "2b3b") opts.mode = hm::QuantMode::Rht2b3b;
+            else { std::fprintf(stderr, "Invalid --mode: %s (expected 6b8b|8b|4b|3b|2b3b)\n", m.c_str()); return 2; }
         } else if (a == "--head-bf16") opts.head_bf16 = true;
+        else if (a == "--ple-4b") ple_4b_override = 1;
+        else if (a == "--ple-bf16") ple_4b_override = 0;
+        else if (a == "--cpu-embed") cpu_embed_override = 1;
+        else if (a == "--gpu-embed") cpu_embed_override = 0;
+        else if (a == "--no-mtp") no_mtp_override = 1;
+        else if (a == "--with-mtp") no_mtp_override = 0;
+        else if (a == "--no-vision") opts.no_vision = true;
         else if (a == "--no-lora") opts.include_lora = false;
         else if (a == "--skip-ple") opts.skip_ple = true;
         else if (a == "--repack-v2") repack_v2 = true;
@@ -634,13 +653,19 @@ int cmd_convert(int argc, char** argv) {
         else if (a == "--threads" && i + 1 < argc) opts.num_threads = std::atoi(argv[++i]);
         else if (a == "-h" || a == "--help") {
             std::fprintf(stderr,
-                         "Usage: hm convert --src <dir> --dst <dir> [--mode 6b8b|8b|4b] [--head-bf16] [--repack-v2] [--copy-ple] [--threads N]\n");
+                         "Usage: hm convert --src <dir> --dst <dir> [--mode 6b8b|8b|4b|3b|2b3b] "
+                         "[--ple-4b|--ple-bf16] [--cpu-embed|--gpu-embed] [--no-mtp|--with-mtp] "
+                         "[--no-vision] [--head-bf16] [--repack-v2] [--copy-ple] [--threads N]\n");
             return 0;
         } else {
             std::fprintf(stderr, "Unknown argument to 'hm convert': %s\n", a.c_str());
             return 2;
         }
     }
+    const bool is_low_ram = (opts.mode == hm::QuantMode::Rht3b || opts.mode == hm::QuantMode::Rht2b3b);
+    opts.ple_4b = (ple_4b_override >= 0) ? (ple_4b_override == 1) : is_low_ram;
+    opts.cpu_embed = (cpu_embed_override >= 0) ? (cpu_embed_override == 1) : is_low_ram;
+    opts.no_mtp = (no_mtp_override >= 0) ? (no_mtp_override == 1) : is_low_ram;
     if (opts.src_dir.empty() || opts.dst_dir.empty()) {
         std::fprintf(stderr, "Usage: hm convert --src <dir> --dst <dir> [options]\n");
         return 2;

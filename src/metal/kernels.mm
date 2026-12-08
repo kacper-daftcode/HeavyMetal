@@ -16,6 +16,7 @@ struct ProgLiteDequantArgs { uint32_t num_groups; float s_mult, b_shift; };
 struct MoeRouterArgs { uint32_t M, hidden, num_experts, has_shared_gate; };
 struct MoeSortArgs { uint32_t M, num_experts, top_k, nax_thresh, hidden, inter, nax_bm, _p1; };
 struct MoeExpertArgs { uint32_t hidden, inter, num_experts, nax_thresh; };
+struct Rht64Args { uint32_t num_rows, K, seed, _pad; };
 struct MoeGatherArgs { uint32_t M, hidden, top_k, add_shared; };
 struct RmsNormArgs { uint32_t M, total_dim, group_size; float eps; uint32_t add_one; };
 struct Bf16GemmArgs { uint32_t M, N, K, out_is_f32; };
@@ -107,6 +108,20 @@ KernelDispatcher::KernelDispatcher(const MetalContext& ctx) : ctx_(ctx) {
     pso_.moe_dn_a4_prog_gemv        = ctx_.mtl_pipeline_raw("hm_moe_down_affine4_prog_gemv");
     pso_.moe_dn_a4_prog_nax         = ctx_.mtl_pipeline_raw("hm_moe_down_affine4_prog_nax_i8");
     pso_.moe_dn_a4_prog_nax_m16     = ctx_.mtl_pipeline_raw("hm_moe_down_affine4_prog_nax_i8_m16");
+    // Low-RAM 1D RHT-64 + 3-bit / 2-bit Lloyd-Max MoE PSOs
+    pso_.rht64_bf16                 = ctx_.mtl_pipeline_raw("hm_rht64_bf16");
+    pso_.moe_gu_lm3_gemv            = ctx_.mtl_pipeline_raw("hm_moe_gate_up_silu_lm3_gemv");
+    pso_.moe_gu_lm3_nax_preq        = ctx_.mtl_pipeline_raw("hm_moe_gate_up_silu_lm3_nax_i8_preq");
+    pso_.moe_gu_lm3_nax_preq_m16    = ctx_.mtl_pipeline_raw("hm_moe_gate_up_silu_lm3_nax_i8_preq_m16");
+    pso_.moe_gu_lm2_gemv            = ctx_.mtl_pipeline_raw("hm_moe_gate_up_silu_lm2_gemv");
+    pso_.moe_gu_lm2_nax_preq        = ctx_.mtl_pipeline_raw("hm_moe_gate_up_silu_lm2_nax_i8_preq");
+    pso_.moe_gu_lm2_nax_preq_m16    = ctx_.mtl_pipeline_raw("hm_moe_gate_up_silu_lm2_nax_i8_preq_m16");
+    pso_.moe_dn_lm3_gemv            = ctx_.mtl_pipeline_raw("hm_moe_down_lm3_gemv");
+    pso_.moe_dn_lm3_nax             = ctx_.mtl_pipeline_raw("hm_moe_down_lm3_nax_i8");
+    pso_.moe_dn_lm3_nax_m16         = ctx_.mtl_pipeline_raw("hm_moe_down_lm3_nax_i8_m16");
+    pso_.moe_dn_lm2_gemv            = ctx_.mtl_pipeline_raw("hm_moe_down_lm2_gemv");
+    pso_.moe_dn_lm2_nax             = ctx_.mtl_pipeline_raw("hm_moe_down_lm2_nax_i8");
+    pso_.moe_dn_lm2_nax_m16         = ctx_.mtl_pipeline_raw("hm_moe_down_lm2_nax_i8_m16");
     pso_.moe_gather_add_shared      = ctx_.mtl_pipeline_raw("hm_moe_gather_add_shared");
 
     pso_.bf16_gemv_m1               = ctx_.mtl_pipeline_raw("hm_bf16_gemv_m1");
@@ -756,10 +771,18 @@ void KernelDispatcher::encode_moe_block(
 ) const {
     if (M == 0u) return;
     const uint32_t eff_topk = std::clamp<uint32_t>(top_k, 1u, 8u);
-    const bool is_prog6 = (w_gate_up.entry->dtype == DType::AFFINE6_PROG_G64);
+    const DType gu_dt = w_gate_up.entry->dtype;
+    const DType dn_dt = w_down.entry->dtype;
+    const bool gu_is_lm3 = (gu_dt == DType::RHT_LM3_G64);
+    const bool gu_is_lm2 = (gu_dt == DType::RHT_LM2_G64);
+    const bool gu_is_rht = gu_is_lm3 || gu_is_lm2;
+    const bool dn_is_lm3 = (dn_dt == DType::RHT_LM3_G64);
+    const bool dn_is_lm2 = (dn_dt == DType::RHT_LM2_G64);
+    const bool dn_is_rht = dn_is_lm3 || dn_is_lm2;
+    const bool is_prog6 = (gu_dt == DType::AFFINE6_PROG_G64);
     const bool is_lite_moe = is_prog6 && (profile == ModelProfile::Lite);
     const bool is_full_prog6 = is_prog6 && !is_lite_moe;
-    const bool is_6b = (w_gate_up.entry->dtype == DType::AFFINE6_G64);
+    const bool is_6b = (gu_dt == DType::AFFINE6_G64);
     const bool has_shared = (shared_out_buf != nullptr);
     const bool use_nax = (M >= nax_thresh);
     const bool use_nax_m16 = use_nax && (M <= 16u);
@@ -839,15 +862,29 @@ void KernelDispatcher::encode_moe_block(
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    uint64_t x_sa_off = 0, x_suma_off = 0;
+    uint64_t x_sa_off = 0, x_suma_off = 0, x_rot_off = 0;
     if (use_nax) {
         const uint64_t x_i8_bytes = uint64_t(M) * uint64_t(hidden);
         const uint64_t sa_bytes = uint64_t(M) * uint64_t(hidden >> 6u) * 4ull;
         x_sa_off = (x_i8_bytes + 15ull) & ~15ull;
         x_suma_off = x_sa_off + ((sa_bytes + 15ull) & ~15ull);
+        x_rot_off = x_suma_off + ((sa_bytes + 15ull) & ~15ull);
+    }
+    if (gu_is_rht) {
+        Rht64Args rht_a{M, hidden, w_gate_up.entry->rht_seed, 0u};
+        [enc setComputePipelineState:as_pso(pso_.rht64_bf16)];
+        [enc setBuffer:bX offset:x_off atIndex:0];
+        [enc setBuffer:bSlotOut offset:x_rot_off atIndex:1];
+        [enc setBytes:&rht_a length:sizeof(rht_a) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(hidden >> 6u, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        if (use_nax) {
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+    }
+    if (use_nax) {
         DenseArgs qa{M, 0u, hidden, 0u};
         [enc setComputePipelineState:as_pso(pso_.quantize_act_i8_g64)];
-        [enc setBuffer:bX offset:x_off atIndex:0];
+        [enc setBuffer:(gu_is_rht ? bSlotOut : bX) offset:(gu_is_rht ? x_rot_off : x_off) atIndex:0];
         [enc setBuffer:bSlotOut offset:0 atIndex:1];
         [enc setBuffer:bSlotOut offset:x_sa_off atIndex:2];
         [enc setBuffer:bSlotOut offset:x_suma_off atIndex:3];
@@ -859,11 +896,13 @@ void KernelDispatcher::encode_moe_block(
 
     // 3. Fused gate+up+SiLU (GEMV || pre-quantized NAX via zero-idle indirect dispatch; disjoint experts)
     MoeExpertArgs ea{hidden, inter, num_experts, nax_thresh};
-    void* p_gu_gemv = is_lite_moe   ? pso_.moe_gu_a4_prog_gemv
+    void* p_gu_gemv = gu_is_lm3     ? pso_.moe_gu_lm3_gemv
+                    : gu_is_lm2     ? pso_.moe_gu_lm2_gemv
+                    : is_lite_moe   ? pso_.moe_gu_a4_prog_gemv
                     : is_full_prog6 ? pso_.moe_gu_a6_prog_gemv
                     : (is_6b ? pso_.moe_gu_a6_gemv : pso_.moe_gu_a8_gemv);
     [enc setComputePipelineState:as_pso(p_gu_gemv)];
-    [enc setBuffer:bX offset:x_off atIndex:0];
+    [enc setBuffer:(gu_is_rht ? bSlotOut : bX) offset:(gu_is_rht ? x_rot_off : x_off) atIndex:0];
     [enc setBuffer:bW offset:w_gate_up.data_offset atIndex:1];
     [enc setBuffer:bW offset:w_gate_up.sb_offset atIndex:2];
     [enc setBuffer:bOffsets offset:0 atIndex:3];
@@ -879,10 +918,14 @@ void KernelDispatcher::encode_moe_block(
 
     if (use_nax) {
         void* p_gu_nax = use_nax_m16
-            ? (is_lite_moe   ? pso_.moe_gu_a4_prog_nax_preq_m16
+            ? (gu_is_lm3     ? pso_.moe_gu_lm3_nax_preq_m16
+             : gu_is_lm2     ? pso_.moe_gu_lm2_nax_preq_m16
+             : is_lite_moe   ? pso_.moe_gu_a4_prog_nax_preq_m16
              : is_full_prog6 ? pso_.moe_gu_a6_prog_nax_preq_m16
              : (is_6b ? pso_.moe_gu_a6_nax_preq_m16 : pso_.moe_gu_a8_nax_preq_m16))
-            : (is_lite_moe   ? pso_.moe_gu_a4_prog_nax_preq
+            : (gu_is_lm3     ? pso_.moe_gu_lm3_nax_preq
+             : gu_is_lm2     ? pso_.moe_gu_lm2_nax_preq
+             : is_lite_moe   ? pso_.moe_gu_a4_prog_nax_preq
              : is_full_prog6 ? pso_.moe_gu_a6_prog_nax_preq
              : (is_6b ? pso_.moe_gu_a6_nax_preq     : pso_.moe_gu_a8_nax_preq));
         [enc setComputePipelineState:as_pso(p_gu_nax)];
@@ -900,8 +943,21 @@ void KernelDispatcher::encode_moe_block(
 
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
+    if (dn_is_rht) {
+        const uint32_t mid_rows = M * eff_topk;
+        Rht64Args rht_dn{mid_rows, inter, w_down.entry->rht_seed, 0u};
+        [enc setComputePipelineState:as_pso(pso_.rht64_bf16)];
+        [enc setBuffer:bMid offset:0 atIndex:0];
+        [enc setBuffer:bMid offset:0 atIndex:1];
+        [enc setBytes:&rht_dn length:sizeof(rht_dn) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(inter >> 6u, mid_rows, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+
     // 4. Expert down_proj * routing_weight (GEMV || NAX; disjoint active experts & slots)
-    void* p_dn_gemv = is_lite_moe   ? pso_.moe_dn_a4_prog_gemv
+    void* p_dn_gemv = dn_is_lm3     ? pso_.moe_dn_lm3_gemv
+                    : dn_is_lm2     ? pso_.moe_dn_lm2_gemv
+                    : is_lite_moe   ? pso_.moe_dn_a4_prog_gemv
                     : is_full_prog6 ? pso_.moe_dn_a6_prog_gemv
                     : (is_6b ? pso_.moe_dn_a6_gemv : pso_.moe_dn_a8_gemv);
     [enc setComputePipelineState:as_pso(p_dn_gemv)];
@@ -922,10 +978,14 @@ void KernelDispatcher::encode_moe_block(
 
     if (use_nax) {
         void* p_dn_nax = use_nax_m16
-            ? (is_lite_moe   ? pso_.moe_dn_a4_prog_nax_m16
+            ? (dn_is_lm3     ? pso_.moe_dn_lm3_nax_m16
+             : dn_is_lm2     ? pso_.moe_dn_lm2_nax_m16
+             : is_lite_moe   ? pso_.moe_dn_a4_prog_nax_m16
              : is_full_prog6 ? pso_.moe_dn_a6_prog_nax_m16
              : (is_6b ? pso_.moe_dn_a6_nax_m16 : pso_.moe_dn_a8_nax_m16))
-            : (is_lite_moe   ? pso_.moe_dn_a4_prog_nax
+            : (dn_is_lm3     ? pso_.moe_dn_lm3_nax
+             : dn_is_lm2     ? pso_.moe_dn_lm2_nax
+             : is_lite_moe   ? pso_.moe_dn_a4_prog_nax
              : is_full_prog6 ? pso_.moe_dn_a6_prog_nax
              : (is_6b ? pso_.moe_dn_a6_nax     : pso_.moe_dn_a8_nax));
         [enc setComputePipelineState:as_pso(p_dn_nax)];
@@ -979,10 +1039,18 @@ void KernelDispatcher::encode_moe_with_shared_concurrent(
 ) const {
     if (M == 0u) return;
     const uint32_t eff_topk = std::clamp<uint32_t>(top_k, 1u, 8u);
-    const bool is_prog6 = (w_experts_gu.entry->dtype == DType::AFFINE6_PROG_G64);
+    const DType gu_dt = w_experts_gu.entry->dtype;
+    const DType dn_dt = w_experts_dn.entry->dtype;
+    const bool gu_is_lm3 = (gu_dt == DType::RHT_LM3_G64);
+    const bool gu_is_lm2 = (gu_dt == DType::RHT_LM2_G64);
+    const bool gu_is_rht = gu_is_lm3 || gu_is_lm2;
+    const bool dn_is_lm3 = (dn_dt == DType::RHT_LM3_G64);
+    const bool dn_is_lm2 = (dn_dt == DType::RHT_LM2_G64);
+    const bool dn_is_rht = dn_is_lm3 || dn_is_lm2;
+    const bool is_prog6 = (gu_dt == DType::AFFINE6_PROG_G64);
     const bool is_lite_moe = is_prog6 && (profile == ModelProfile::Lite);
     const bool is_full_prog6 = is_prog6 && !is_lite_moe;
-    const bool is_6b = (w_experts_gu.entry->dtype == DType::AFFINE6_G64);
+    const bool is_6b = (gu_dt == DType::AFFINE6_G64);
     const bool has_shared = (sh_out_buf != nullptr && shared_gate_up.entry != nullptr && shared_down.entry != nullptr);
     const bool use_nax = (M >= nax_thresh);
     const bool use_nax_m16 = use_nax && (M <= 16u);
@@ -1083,15 +1151,29 @@ void KernelDispatcher::encode_moe_with_shared_concurrent(
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
 
-    uint64_t x_sa_off = 0, x_suma_off = 0;
+    uint64_t x_sa_off = 0, x_suma_off = 0, x_rot_off = 0;
     if (use_nax) {
         const uint64_t x_i8_bytes = uint64_t(M) * uint64_t(hidden);
         const uint64_t sa_bytes = uint64_t(M) * uint64_t(hidden >> 6u) * 4ull;
         x_sa_off = (x_i8_bytes + 15ull) & ~15ull;
         x_suma_off = x_sa_off + ((sa_bytes + 15ull) & ~15ull);
+        x_rot_off = x_suma_off + ((sa_bytes + 15ull) & ~15ull);
+    }
+    if (gu_is_rht) {
+        Rht64Args rht_a{M, hidden, w_experts_gu.entry->rht_seed, 0u};
+        [enc setComputePipelineState:as_pso(pso_.rht64_bf16)];
+        [enc setBuffer:bX offset:x_off atIndex:0];
+        [enc setBuffer:bSlotOut offset:x_rot_off atIndex:1];
+        [enc setBytes:&rht_a length:sizeof(rht_a) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(hidden >> 6u, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        if (use_nax) {
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        }
+    }
+    if (use_nax) {
         DenseArgs qa{M, 0u, hidden, 0u};
         [enc setComputePipelineState:as_pso(pso_.quantize_act_i8_g64)];
-        [enc setBuffer:bX offset:x_off atIndex:0];
+        [enc setBuffer:(gu_is_rht ? bSlotOut : bX) offset:(gu_is_rht ? x_rot_off : x_off) atIndex:0];
         [enc setBuffer:bSlotOut offset:0 atIndex:1];
         [enc setBuffer:bSlotOut offset:x_sa_off atIndex:2];
         [enc setBuffer:bSlotOut offset:x_suma_off atIndex:3];
@@ -1107,11 +1189,13 @@ void KernelDispatcher::encode_moe_with_shared_concurrent(
     }
 
     MoeExpertArgs ea{hidden, inter, num_experts, nax_thresh};
-    void* p_gu_gemv = is_lite_moe   ? pso_.moe_gu_a4_prog_gemv
+    void* p_gu_gemv = gu_is_lm3     ? pso_.moe_gu_lm3_gemv
+                    : gu_is_lm2     ? pso_.moe_gu_lm2_gemv
+                    : is_lite_moe   ? pso_.moe_gu_a4_prog_gemv
                     : is_full_prog6 ? pso_.moe_gu_a6_prog_gemv
                     : (is_6b ? pso_.moe_gu_a6_gemv : pso_.moe_gu_a8_gemv);
     [enc setComputePipelineState:as_pso(p_gu_gemv)];
-    [enc setBuffer:bX offset:x_off atIndex:0];
+    [enc setBuffer:(gu_is_rht ? bSlotOut : bX) offset:(gu_is_rht ? x_rot_off : x_off) atIndex:0];
     [enc setBuffer:bW offset:w_experts_gu.data_offset atIndex:1];
     [enc setBuffer:bW offset:w_experts_gu.sb_offset atIndex:2];
     [enc setBuffer:bOffsets offset:0 atIndex:3];
@@ -1127,10 +1211,14 @@ void KernelDispatcher::encode_moe_with_shared_concurrent(
 
     if (use_nax) {
         void* p_gu_nax = use_nax_m16
-            ? (is_lite_moe   ? pso_.moe_gu_a4_prog_nax_preq_m16
+            ? (gu_is_lm3     ? pso_.moe_gu_lm3_nax_preq_m16
+             : gu_is_lm2     ? pso_.moe_gu_lm2_nax_preq_m16
+             : is_lite_moe   ? pso_.moe_gu_a4_prog_nax_preq_m16
              : is_full_prog6 ? pso_.moe_gu_a6_prog_nax_preq_m16
              : (is_6b ? pso_.moe_gu_a6_nax_preq_m16 : pso_.moe_gu_a8_nax_preq_m16))
-            : (is_lite_moe   ? pso_.moe_gu_a4_prog_nax_preq
+            : (gu_is_lm3     ? pso_.moe_gu_lm3_nax_preq
+             : gu_is_lm2     ? pso_.moe_gu_lm2_nax_preq
+             : is_lite_moe   ? pso_.moe_gu_a4_prog_nax_preq
              : is_full_prog6 ? pso_.moe_gu_a6_prog_nax_preq
              : (is_6b ? pso_.moe_gu_a6_nax_preq     : pso_.moe_gu_a8_nax_preq));
         [enc setComputePipelineState:as_pso(p_gu_nax)];
@@ -1148,8 +1236,21 @@ void KernelDispatcher::encode_moe_with_shared_concurrent(
 
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
+    if (dn_is_rht) {
+        const uint32_t mid_rows = M * eff_topk;
+        Rht64Args rht_dn{mid_rows, inter, w_experts_dn.entry->rht_seed, 0u};
+        [enc setComputePipelineState:as_pso(pso_.rht64_bf16)];
+        [enc setBuffer:bMid offset:0 atIndex:0];
+        [enc setBuffer:bMid offset:0 atIndex:1];
+        [enc setBytes:&rht_dn length:sizeof(rht_dn) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(inter >> 6u, mid_rows, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    }
+
     // Wave 4 (concurrent): moe_down_gemv (|| moe_down_nax) — disjoint active experts & output slots
-    void* p_dn_gemv = is_lite_moe   ? pso_.moe_dn_a4_prog_gemv
+    void* p_dn_gemv = dn_is_lm3     ? pso_.moe_dn_lm3_gemv
+                    : dn_is_lm2     ? pso_.moe_dn_lm2_gemv
+                    : is_lite_moe   ? pso_.moe_dn_a4_prog_gemv
                     : is_full_prog6 ? pso_.moe_dn_a6_prog_gemv
                     : (is_6b ? pso_.moe_dn_a6_gemv : pso_.moe_dn_a8_gemv);
     [enc setComputePipelineState:as_pso(p_dn_gemv)];
@@ -1170,10 +1271,14 @@ void KernelDispatcher::encode_moe_with_shared_concurrent(
 
     if (use_nax) {
         void* p_dn_nax = use_nax_m16
-            ? (is_lite_moe   ? pso_.moe_dn_a4_prog_nax_m16
+            ? (dn_is_lm3     ? pso_.moe_dn_lm3_nax_m16
+             : dn_is_lm2     ? pso_.moe_dn_lm2_nax_m16
+             : is_lite_moe   ? pso_.moe_dn_a4_prog_nax_m16
              : is_full_prog6 ? pso_.moe_dn_a6_prog_nax_m16
              : (is_6b ? pso_.moe_dn_a6_nax_m16 : pso_.moe_dn_a8_nax_m16))
-            : (is_lite_moe   ? pso_.moe_dn_a4_prog_nax
+            : (dn_is_lm3     ? pso_.moe_dn_lm3_nax
+             : dn_is_lm2     ? pso_.moe_dn_lm2_nax
+             : is_lite_moe   ? pso_.moe_dn_a4_prog_nax
              : is_full_prog6 ? pso_.moe_dn_a6_prog_nax
              : (is_6b ? pso_.moe_dn_a6_nax     : pso_.moe_dn_a8_nax));
         [enc setComputePipelineState:as_pso(p_dn_nax)];

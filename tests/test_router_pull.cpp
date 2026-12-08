@@ -838,6 +838,16 @@ void test_local_pull_and_aliases() {
         CHECK(ql.has_value());
         CHECK(ql->default_lite_only);
 
+        auto q3 = hm::resolve_builtin_alias("qwen4-3b");
+        CHECK(q3.has_value());
+        CHECK_EQ(q3->hf_repo, std::string("thepiratelab/Qwen4-35B-A3B-HMQ-3b"));
+        CHECK_EQ(q3->default_model_id, std::string("qwen4-35b-a3b-3b"));
+        CHECK(!q3->default_lite_only);
+
+        auto q3_full = hm::resolve_builtin_alias("qwen4-35b-a3b-3b");
+        CHECK(q3_full.has_value());
+        CHECK_EQ(q3_full->hf_repo, std::string("thepiratelab/Qwen4-35B-A3B-HMQ-3b"));
+
         CHECK(!hm::resolve_builtin_alias("nonexistent-alias").has_value());
     }
 

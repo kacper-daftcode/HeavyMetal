@@ -409,6 +409,20 @@ private:
         void* moe_dn_a4_prog_gemv = nullptr;
         void* moe_dn_a4_prog_nax = nullptr;
         void* moe_dn_a4_prog_nax_m16 = nullptr;
+        // Low-RAM 1D RHT-64 + 3-bit / 2-bit Lloyd-Max MoE PSOs
+        void* rht64_bf16 = nullptr;
+        void* moe_gu_lm3_gemv = nullptr;
+        void* moe_gu_lm3_nax_preq = nullptr;
+        void* moe_gu_lm3_nax_preq_m16 = nullptr;
+        void* moe_gu_lm2_gemv = nullptr;
+        void* moe_gu_lm2_nax_preq = nullptr;
+        void* moe_gu_lm2_nax_preq_m16 = nullptr;
+        void* moe_dn_lm3_gemv = nullptr;
+        void* moe_dn_lm3_nax = nullptr;
+        void* moe_dn_lm3_nax_m16 = nullptr;
+        void* moe_dn_lm2_gemv = nullptr;
+        void* moe_dn_lm2_nax = nullptr;
+        void* moe_dn_lm2_nax_m16 = nullptr;
         void* moe_gather_add_shared = nullptr;
 
         void* bf16_gemv_m1 = nullptr;

@@ -27,6 +27,7 @@ struct ModelManagerBackend::Impl {
         std::vector<std::string> aliases;
         std::string arch;
         bool is_bailing = false;
+        bool supports_vision = true;
         ServerEngineConfig engine_cfg;
         uint32_t base_idle_timeout_sec = 300;
         uint64_t estimated_memory_bytes = 0;
@@ -72,7 +73,7 @@ struct ModelManagerBackend::Impl {
             primary.id = m->id;
             primary.arch = m->arch;
             primary.is_lite = false;
-            primary.supports_vision = !m->is_bailing;
+            primary.supports_vision = m->supports_vision;
             primary.max_seq_len = m->engine_cfg.max_seq_len;
             primary.loaded = loaded;
             primary.active_slots = active_slots;
@@ -84,7 +85,7 @@ struct ModelManagerBackend::Impl {
                 lite.id = alias;
                 lite.arch = m->arch;
                 lite.is_lite = true;
-                lite.supports_vision = !m->is_bailing;
+                lite.supports_vision = m->supports_vision;
                 lite.max_seq_len = m->engine_cfg.max_seq_len;
                 lite.loaded = loaded;
                 lite.active_slots = active_slots;
@@ -247,6 +248,7 @@ ModelManagerBackend::ModelManagerBackend(const AppConfig& app_cfg)
         managed->id = sc.model_id;
         managed->arch = manifest.model_type;
         managed->is_bailing = manifest.is_bailing();
+        managed->supports_vision = !managed->is_bailing && (manifest.config.vision_depth > 0);
         managed->engine_cfg = sc;
         managed->base_idle_timeout_sec = sc.idle_timeout_sec;
         managed->estimated_memory_bytes = estimate_model_memory_bytes(sc);

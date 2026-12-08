@@ -4,6 +4,7 @@
 #include <malloc/malloc.h>
 
 #include "hm/config.hpp"
+#include "hm/quant_spec.hpp"
 #include "hm/server_backend.hpp"
 #include "hm/structured_output.hpp"
 
@@ -430,6 +431,10 @@ struct HeavyMetalBatchEngine::Impl {
     VisionEncoder& ensure_vision() {
         std::lock_guard<std::mutex> lk(vision_mu);
         if (!vision_encoder) {
+            if (loader.manifest().config.vision_depth == 0) {
+                throw std::runtime_error(
+                    "Vision encoder weights are not present in this checkpoint (converted with --no-vision)");
+            }
             VisionEncoderConfig vcfg;
             if (!cfg.vision_cache_dir.empty()) vcfg.cache.disk_cache_dir = cfg.vision_cache_dir;
             vision_encoder = std::make_unique<VisionEncoder>(*ctx, loader, vcfg);
@@ -727,7 +732,9 @@ struct HeavyMetalBatchEngine::Impl {
         const auto* mult = reinterpret_cast<const int64_t*>(ple.multipliers.data_cpu);
         const auto* vsizes = reinterpret_cast<const int64_t*>(ple.vocab_sizes.data_cpu);
         const auto* offs = reinterpret_cast<const int64_t*>(ple.offsets.data_cpu);
+        const bool ple_is_q4 = (ple.table.entry && ple.table.entry->dtype == DType::AFFINE4_G128);
         const auto* ple_tbl = reinterpret_cast<const bf16_t*>(ple.table.data_cpu);
+        const auto* ple_q4_tbl = reinterpret_cast<const uint8_t*>(ple.table.data_cpu);
 
         int32_t small_hist[66];
         std::vector<int32_t> large_hist;
@@ -751,7 +758,7 @@ struct HeavyMetalBatchEngine::Impl {
         const uint64_t m1 = static_cast<uint64_t>(mult[1]);
         const uint64_t m2 = static_cast<uint64_t>(mult[2]);
 
-        auto process_row = [hist, vsizes, offs, ple_tbl, dst_ple_embed, m0, m1, m2](uint32_t m) noexcept {
+        auto process_row = [hist, vsizes, offs, ple_is_q4, ple_tbl, ple_q4_tbl, dst_ple_embed, m0, m1, m2](uint32_t m) noexcept {
             const uint32_t p = 2u + m;
             bf16_t* dst_row = dst_ple_embed + size_t(m) * 2048u;
 
@@ -778,19 +785,35 @@ struct HeavyMetalBatchEngine::Impl {
                 int64_t rem = mixed2 % vs;
                 if (rem < 0) rem += vs;
                 row_idx[h] = static_cast<uint64_t>(rem + offs[h]);
-                __builtin_prefetch(ple_tbl + row_idx[h] * 128ull, 0, 0);
-                __builtin_prefetch(ple_tbl + row_idx[h] * 128ull + 64u, 0, 0);
+                if (ple_is_q4) {
+                    __builtin_prefetch(ple_q4_tbl + row_idx[h] * uint64_t(kPleQ4RowBytes), 0, 0);
+                } else {
+                    __builtin_prefetch(ple_tbl + row_idx[h] * 128ull, 0, 0);
+                    __builtin_prefetch(ple_tbl + row_idx[h] * 128ull + 64u, 0, 0);
+                }
             }
             for (uint32_t h = 8u; h < 16u; ++h) {
                 const int64_t vs = vsizes[h];
                 int64_t rem = mixed3 % vs;
                 if (rem < 0) rem += vs;
                 row_idx[h] = static_cast<uint64_t>(rem + offs[h]);
-                __builtin_prefetch(ple_tbl + row_idx[h] * 128ull, 0, 0);
-                __builtin_prefetch(ple_tbl + row_idx[h] * 128ull + 64u, 0, 0);
+                if (ple_is_q4) {
+                    __builtin_prefetch(ple_q4_tbl + row_idx[h] * uint64_t(kPleQ4RowBytes), 0, 0);
+                } else {
+                    __builtin_prefetch(ple_tbl + row_idx[h] * 128ull, 0, 0);
+                    __builtin_prefetch(ple_tbl + row_idx[h] * 128ull + 64u, 0, 0);
+                }
             }
-            for (uint32_t h = 0u; h < 16u; ++h) {
-                std::memcpy(dst_row + size_t(h) * 128u, ple_tbl + row_idx[h] * 128ull, 128u * sizeof(bf16_t));
+            if (ple_is_q4) {
+                for (uint32_t h = 0u; h < 16u; ++h) {
+                    dequantize_affine4_row128(
+                        ple_q4_tbl + row_idx[h] * uint64_t(kPleQ4RowBytes),
+                        dst_row + size_t(h) * 128u);
+                }
+            } else {
+                for (uint32_t h = 0u; h < 16u; ++h) {
+                    std::memcpy(dst_row + size_t(h) * 128u, ple_tbl + row_idx[h] * 128ull, 128u * sizeof(bf16_t));
+                }
             }
         };
 
@@ -1687,6 +1710,12 @@ void HeavyMetalBatchEngine::init(const ServerEngineConfig& cfg) {
 
     // Allocate contiguous multi-slot GDN 4-ring state pools (0 GPU rollback copies!)
     // When mtp3_enabled == true: 4 buffers/slot (indexed by slot_id * 4 + gdn_ring_idx).
+    // Disable MTP3 if checkpoint omits MTP weights or embed_tokens is CPU-only mmap (saves 3x GDN RAM!).
+    if (impl_->cfg.mtp3_enabled &&
+        (!Mtp3Drafter::has_mtp_weights(m) || impl_->embed_tokens.mtl_buffer_raw == nullptr)) {
+        impl_->cfg.mtp3_enabled = false;
+    }
+
     // When mtp3_enabled == false: 1 buffer/slot (saves 3x RAM!).
     id<MTLDevice> dev = (__bridge id<MTLDevice>)impl_->ctx->mtl_device_raw();
     const uint32_t S_max = impl_->cfg.max_slots;
@@ -1821,7 +1850,7 @@ void HeavyMetalBatchEngine::init(const ServerEngineConfig& cfg) {
         impl_->ensure_lite_logits_scratch(32u);
     }
 
-    if (impl_->cfg.load_vision_on_start) {
+    if (impl_->cfg.load_vision_on_start && m.config.vision_depth > 0) {
         impl_->ensure_vision();
     }
 
@@ -2061,37 +2090,40 @@ PrefillChunkOutput HeavyMetalBatchEngine::prefill_slot(const PrefillChunkRequest
             }
         }
 
-        // Multimodal Vision embedding scatter into 4-stream HC if chunk contains <|image_pad|>
-        bool cpu_embed_filled = false;
-        if (sl.has_multimodal && !sl.mm.vision_embeds.empty()) {
+        // Multimodal Vision or CPU-mmap embed.bin embedding scatter into 4-stream HC
+        const bool embed_is_cpu_only = (impl_->embed_tokens.mtl_buffer_raw == nullptr);
+        bool cpu_embed_filled = embed_is_cpu_only;
+        if (!cpu_embed_filled && sl.has_multimodal && !sl.mm.vision_embeds.empty()) {
             for (uint32_t m = 0; m < c; ++m) {
                 if (req.tokens[off + m] == kImageTokenId) {
                     cpu_embed_filled = true;
                     break;
                 }
             }
-            if (cpu_embed_filled) {
-                size_t vis_idx = 0;
+        }
+        if (cpu_embed_filled) {
+            size_t vis_idx = 0;
+            if (sl.has_multimodal && !sl.mm.vision_embeds.empty()) {
                 for (uint32_t p = 0; p < past && p < sl.mm.expanded_token_ids.size(); ++p) {
                     if (sl.mm.expanded_token_ids[p] == kImageTokenId) ++vis_idx;
                 }
-                const auto* emb_tbl = reinterpret_cast<const bf16_t*>(impl_->embed_tokens.data_cpu);
-                auto* h_dst = static_cast<bf16_t*>([impl_->b_h_streams contents]);
-                for (uint32_t m = 0; m < c; ++m) {
-                    const bf16_t* src = nullptr;
-                    if (req.tokens[off + m] == kImageTokenId) {
-                        src = sl.mm.vision_embeds.data() + vis_idx * 2048u;
-                        ++vis_idx;
-                    } else {
-                        const uint32_t tid = (req.tokens[off + m] >= 0 && size_t(req.tokens[off + m]) < vocab)
-                                                 ? static_cast<uint32_t>(req.tokens[off + m])
-                                                 : 0u;
-                        src = emb_tbl + size_t(tid) * 2048u;
-                    }
-                    bf16_t* row = h_dst + size_t(m) * 8192u;
-                    for (uint32_t s = 0; s < 4u; ++s) {
-                        std::memcpy(row + size_t(s) * 2048u, src, 2048u * sizeof(bf16_t));
-                    }
+            }
+            const auto* emb_tbl = reinterpret_cast<const bf16_t*>(impl_->embed_tokens.data_cpu);
+            auto* h_dst = static_cast<bf16_t*>([impl_->b_h_streams contents]);
+            for (uint32_t m = 0; m < c; ++m) {
+                const bf16_t* src = nullptr;
+                if (sl.has_multimodal && !sl.mm.vision_embeds.empty() && req.tokens[off + m] == kImageTokenId) {
+                    src = sl.mm.vision_embeds.data() + vis_idx * 2048u;
+                    ++vis_idx;
+                } else {
+                    const uint32_t tid = (req.tokens[off + m] >= 0 && size_t(req.tokens[off + m]) < vocab)
+                                             ? static_cast<uint32_t>(req.tokens[off + m])
+                                             : 0u;
+                    src = emb_tbl + size_t(tid) * 2048u;
+                }
+                bf16_t* row = h_dst + size_t(m) * 8192u;
+                for (uint32_t s = 0; s < 4u; ++s) {
+                    std::memcpy(row + size_t(s) * 2048u, src, 2048u * sizeof(bf16_t));
                 }
             }
         }
@@ -2319,8 +2351,25 @@ std::vector<DecodeVerifySlotOutput> HeavyMetalBatchEngine::decode_verify_batch(
     const uint32_t uniform_gpu_topk = (any_gpu_topk && uniform_topk) ? first_topk : 0u;
     const bool scatter_lite_full = !all_allow_compact;
 
+    // Fill 4-stream HC embeddings on CPU when embed_tokens is backed by CPU-only mmap embed.bin
+    const bool decode_cpu_embed = (impl_->embed_tokens.mtl_buffer_raw == nullptr);
+    if (decode_cpu_embed) {
+        const auto* emb_tbl = reinterpret_cast<const bf16_t*>(impl_->embed_tokens.data_cpu);
+        auto* h_dst = static_cast<bf16_t*>([impl_->b_h_streams contents]);
+        for (uint32_t m = 0; m < total_M; ++m) {
+            const uint32_t tid = (tok_dst[m] >= 0 && size_t(tok_dst[m]) < vocab)
+                                     ? static_cast<uint32_t>(tok_dst[m])
+                                     : 0u;
+            const bf16_t* src = emb_tbl + size_t(tid) * 2048u;
+            bf16_t* row = h_dst + size_t(m) * 8192u;
+            for (uint32_t s = 0; s < 4u; ++s) {
+                std::memcpy(row + size_t(s) * 2048u, src, 2048u * sizeof(bf16_t));
+            }
+        }
+    }
+
     // Run ONE unified 40-layer Metal 4.1 forward pass across ALL C slots simultaneously!
-    impl_->run_unified_forward(slices, total_M, /*cpu_embed_filled=*/false,
+    impl_->run_unified_forward(slices, total_M, /*cpu_embed_filled=*/decode_cpu_embed,
                                /*save_spec_hist=*/any_speculative,
                                /*compute_logits_all=*/true, /*compute_logits_last=*/false,
                                batch_profile, uniform_gpu_topk, use_per_row_topk, scatter_lite_full);

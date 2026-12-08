@@ -333,3 +333,61 @@ kernel void hm_dequant_affine4_g64(
         }
     }
 }
+
+constant float kDeqLm3[8] = {
+    -2.152226f, -1.344201f, -0.756239f, -0.245214f,
+     0.245163f,  0.756239f,  1.344201f,  2.152226f
+};
+constant float kDeqLm2[4] = {
+    -1.510538f, -0.452865f, 0.452773f, 1.510458f
+};
+
+// Verification kernel: RHT_LM3_G64 (24 B = 4 x uint32 lo2 + 4 x uint16 hi1, 2 B BF16 scale) -> BF16 (rotated domain)
+kernel void hm_dequant_rht_lm3_g64(
+    const device uint* q_u32 [[buffer(0)]],
+    const device ushort* sc_bf16 [[buffer(1)]],
+    device ushort* out_bf16 [[buffer(2)]],
+    constant uint& num_groups [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= num_groups) return;
+    const device uint* grp = q_u32 + size_t(gid) * 6u;
+    const device ushort* hi_arr = (const device ushort*)(grp + 4u);
+    const float sc = as_type<float>(uint(sc_bf16[gid]) << 16u);
+    device ushort* dst = out_bf16 + size_t(gid) * HM_GROUP_SIZE;
+
+    #pragma unroll
+    for (uint p = 0u; p < 4u; ++p) {
+        const uint lo = grp[p];
+        const uint hi = uint(hi_arr[p]);
+        #pragma unroll
+        for (uint i = 0u; i < 16u; ++i) {
+            const uint q = ((lo >> (2u * i)) & 3u) | (((hi >> i) & 1u) << 2u);
+            dst[p * 16u + i] = hm_f32_to_bf16_rne(kDeqLm3[q] * sc);
+        }
+    }
+}
+
+// Verification kernel: RHT_LM2_G64 (16 B = 4 x uint32 lo2, 2 B BF16 scale) -> BF16 (rotated domain)
+kernel void hm_dequant_rht_lm2_g64(
+    const device uint* q_u32 [[buffer(0)]],
+    const device ushort* sc_bf16 [[buffer(1)]],
+    device ushort* out_bf16 [[buffer(2)]],
+    constant uint& num_groups [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= num_groups) return;
+    const device uint* grp = q_u32 + size_t(gid) * 4u;
+    const float sc = as_type<float>(uint(sc_bf16[gid]) << 16u);
+    device ushort* dst = out_bf16 + size_t(gid) * HM_GROUP_SIZE;
+
+    #pragma unroll
+    for (uint p = 0u; p < 4u; ++p) {
+        const uint lo = grp[p];
+        #pragma unroll
+        for (uint i = 0u; i < 16u; ++i) {
+            const uint q = (lo >> (2u * i)) & 3u;
+            dst[p * 16u + i] = hm_f32_to_bf16_rne(kDeqLm2[q] * sc);
+        }
+    }
+}

@@ -1,6 +1,8 @@
 #include "hm/model_spec.hpp"
+#include "hm/quant_spec.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_set>
@@ -16,9 +18,18 @@ bool ends_with(std::string_view s, std::string_view p) {
     return s.size() >= p.size() && s.substr(s.size() - p.size()) == p;
 }
 
+uint32_t extract_layer_idx_from_name(const std::string& name) {
+    const std::string tag = ".layers.";
+    const size_t p = name.find(tag);
+    if (p == std::string::npos) return 0u;
+    const size_t start = p + tag.size();
+    return static_cast<uint32_t>(std::strtoul(name.c_str() + start, nullptr, 10));
+}
+
 struct RoleRule {
     std::string role;
     DType dst_dtype;
+    uint32_t rht_seed = 0;
 };
 
 RoleRule classify_single_tensor(
@@ -27,27 +38,39 @@ RoleRule classify_single_tensor(
     QuantMode mode,
     bool head_bf16
 ) {
-    const DType routed_dt = (mode == QuantMode::Affine6b8b) ? DType::AFFINE6_G64 : DType::AFFINE8_G64;
     const DType dense_dt = DType::AFFINE8_G64;
 
     if (src_dtype == DType::INT64) {
-        return {"const", DType::INT64};
+        return {"const", DType::INT64, 0u};
     }
     if (name == "lm_head.weight") {
-        return {"head", head_bf16 ? DType::BF16 : DType::AFFINE8_G64};
+        return {"head", head_bf16 ? DType::BF16 : DType::AFFINE8_G64, 0u};
     }
     if (name == "model.language_model.embed_tokens.weight") {
-        return {"embed", DType::BF16};
+        return {"embed", DType::BF16, 0u};
     }
     if (starts_with(name, "model.visual.")) {
-        return {"vision", DType::BF16};
+        return {"vision", DType::BF16, 0u};
     }
 
     const bool is_mtp = starts_with(name, "mtp.");
 
     // Routed experts (trunk + MTP)
-    if (ends_with(name, ".mlp.experts.gate_up_proj") || ends_with(name, ".mlp.experts.down_proj")) {
-        return {is_mtp ? "mtp_routed" : "routed", routed_dt};
+    const bool is_gu = ends_with(name, ".mlp.experts.gate_up_proj");
+    const bool is_dn = ends_with(name, ".mlp.experts.down_proj");
+    if (is_gu || is_dn) {
+        DType routed_dt = DType::AFFINE8_G64;
+        uint32_t seed = 0u;
+        if (mode == QuantMode::Affine6b8b) {
+            routed_dt = DType::AFFINE6_G64;
+        } else if (mode == QuantMode::Rht3b) {
+            routed_dt = DType::RHT_LM3_G64;
+            seed = rht_seed_for_layer(is_mtp ? 40u : extract_layer_idx_from_name(name));
+        } else if (mode == QuantMode::Rht2b3b) {
+            routed_dt = is_gu ? DType::RHT_LM2_G64 : DType::RHT_LM3_G64;
+            seed = rht_seed_for_layer(is_mtp ? 40u : extract_layer_idx_from_name(name));
+        }
+        return {is_mtp ? "mtp_routed" : "routed", routed_dt, seed};
     }
 
     // Remaining non-fused dense linears -> Affine 8b g=64
@@ -105,6 +128,30 @@ void compute_tensor_storage_bytes(
         numel *= static_cast<uint64_t>(d);
     }
 
+    if (dtype == DType::RHT_LM3_G64 || dtype == DType::RHT_LM2_G64) {
+        const uint64_t K = static_cast<uint64_t>(shape.back());
+        if (K % kGroupSize != 0) {
+            throw std::runtime_error("RHT Lloyd-Max tensor last dim " + std::to_string(K) + " not divisible by 64");
+        }
+        const uint64_t rows = numel / K;
+        const uint64_t groups = rows * (K / kGroupSize);
+        const uint64_t grp_bytes = (dtype == DType::RHT_LM3_G64) ? kRhtLm3GroupBytes : kAffine2GroupBytes;
+        out_data_bytes = groups * grp_bytes;
+        out_sb_bytes = groups * sizeof(bf16_t); // 1 BF16 scale (2 B) per 64-weight group!
+        return;
+    }
+
+    if (dtype == DType::AFFINE4_G128) {
+        const uint64_t K = static_cast<uint64_t>(shape.back());
+        if (K != 128u) {
+            throw std::runtime_error("AFFINE4_G128 tensor last dim must be 128, got " + std::to_string(K));
+        }
+        const uint64_t rows = numel / 128u;
+        out_data_bytes = rows * kPleQ4RowBytes; // Interleaved 64 B nibbles + 4 B (scale, bias) = 68 B/row
+        out_sb_bytes = 0;
+        return;
+    }
+
     if (dtype == DType::AFFINE4_G64 || dtype == DType::AFFINE6_G64 || dtype == DType::AFFINE8_G64 ||
         dtype == DType::AFFINE6_PROG_G64 || dtype == DType::AFFINE8_PROG_G64) {
         const uint64_t K = static_cast<uint64_t>(shape.back());
@@ -145,7 +192,11 @@ std::vector<ConversionItem> build_qwen4_conversion_plan(
     const Qwen4Config& cfg,
     const std::unordered_map<std::string, SourceTensorMeta>& src_tensors,
     QuantMode mode,
-    bool head_bf16
+    bool head_bf16,
+    bool ple_4b,
+    bool cpu_embed,
+    bool no_mtp,
+    bool no_vision
 ) {
     std::vector<ConversionItem> plan;
     std::unordered_set<std::string> consumed;
@@ -194,13 +245,15 @@ std::vector<ConversionItem> build_qwen4_conversion_plan(
         plan.push_back(std::move(item));
     };
 
-    // 1. Register Shared-X groups for all 40 trunk layers + MTP layer 0
+    // 1. Register Shared-X groups for all 40 trunk layers (+ optional MTP layer 0)
     std::vector<std::pair<std::string, bool>> layer_prefixes; // (prefix, is_mtp)
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         layer_prefixes.emplace_back("model.language_model.layers." + std::to_string(l) + ".", false);
     }
-    for (int m = 0; m < cfg.mtp_num_hidden_layers; ++m) {
-        layer_prefixes.emplace_back("mtp.layers." + std::to_string(m) + ".", true);
+    if (!no_mtp) {
+        for (int m = 0; m < cfg.mtp_num_hidden_layers; ++m) {
+            layer_prefixes.emplace_back("mtp.layers." + std::to_string(m) + ".", true);
+        }
     }
 
     for (const auto& [pfx, is_mtp] : layer_prefixes) {
@@ -302,7 +355,7 @@ std::vector<ConversionItem> build_qwen4_conversion_plan(
         ple_item.dst_name = ple_pfx + "weight";
         ple_item.role = "ple";
         ple_item.dst_file = "ple.bin";
-        ple_item.dst_dtype = DType::BF16;
+        ple_item.dst_dtype = ple_4b ? DType::AFFINE4_G128 : DType::BF16;
         ple_item.dst_shape = {total_rows, embed_dim};
         ple_item.src_names = std::move(shards);
         plan.push_back(std::move(ple_item));
@@ -319,16 +372,25 @@ std::vector<ConversionItem> build_qwen4_conversion_plan(
     std::sort(remaining.begin(), remaining.end());
 
     for (const auto& name : remaining) {
+        if (no_mtp && starts_with(name, "mtp.")) {
+            consumed.insert(name);
+            continue;
+        }
+        if (no_vision && starts_with(name, "model.visual.")) {
+            consumed.insert(name);
+            continue;
+        }
         const auto& meta = src_tensors.at(name);
         RoleRule rule = classify_single_tensor(name, meta.dtype, mode, head_bf16);
 
         ConversionItem item;
         item.dst_name = name;
         item.role = rule.role;
-        item.dst_file = "weights.hmq";
+        item.dst_file = (cpu_embed && rule.role == "embed") ? "embed.bin" : "weights.hmq";
         item.dst_dtype = rule.dst_dtype;
         item.dst_shape = meta.shape;
         item.src_names = {name};
+        item.rht_seed = rule.rht_seed;
         consumed.insert(name);
         plan.push_back(std::move(item));
     }

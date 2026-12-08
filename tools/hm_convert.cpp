@@ -1,4 +1,5 @@
 #include "hm/converter.hpp"
+#include "hm/model_pull.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -10,13 +11,17 @@ static void print_usage(const char* argv0) {
                  "HeavyMetal Model Converter (Qwen4-35B-A3B BF16 & Edge0/BailingMoeV3 MLX-4b -> HMQ v1/v2)\n"
                  "Usage: %s --src <model_dir> --dst <output_dir> [options]\n"
                  "Options:\n"
-                 "  --mode 6b8b|8b|4b  Quantization mode (Qwen4 default: 6b8b; Edge0 auto: 4b)\n"
-                 "  --head-bf16        Keep lm_head in exact BF16 instead of Affine 8b (Qwen4)\n"
-                 "  --no-lora          Skip Recover-LoRA adapter during Edge0/BailingMoeV3 conversion\n"
-                 "  --skip-ple         Reuse existing dst/ple.bin if byte size matches\n"
-                 "  --repack-v2        Losslessly repack HMQ v1 -> progressive HMQ v2 (weights_base + weights_delta)\n"
-                 "  --copy-ple         Copy ple.bin instead of symlinking during --repack-v2\n"
-                 "  --threads <N>      CPU worker threads (default: auto)\n",
+                 "  --mode 6b8b|8b|4b|3b|2b3b  Quantization mode (Qwen4 default: 6b8b; Low-RAM: 3b / 2b3b)\n"
+                 "  --head-bf16                Keep lm_head in exact BF16 instead of Affine 8b (Qwen4)\n"
+                 "  --ple-4b / --ple-bf16      Compress ple.bin to 4-bit (10.1 GiB, default for 3b/2b3b)\n"
+                 "  --cpu-embed / --gpu-embed  Store embed_tokens in CPU-mmap embed.bin (default for 3b/2b3b)\n"
+                 "  --no-mtp / --with-mtp      Omit MTP3 draft weights (-0.65 GiB, default for 3b/2b3b)\n"
+                 "  --no-vision                Omit Vision Tower (-0.83 GiB, text-only)\n"
+                 "  --no-lora                  Skip Recover-LoRA adapter during Edge0/BailingMoeV3 conversion\n"
+                 "  --skip-ple                 Reuse existing dst/ple.bin if byte size matches\n"
+                 "  --repack-v2                Losslessly repack HMQ v1 -> progressive HMQ v2 (weights_base + weights_delta)\n"
+                 "  --copy-ple                 Copy ple.bin instead of symlinking during --repack-v2\n"
+                 "  --threads <N>              CPU worker threads (default: auto)\n",
                  argv0);
 }
 
@@ -24,6 +29,9 @@ int main(int argc, char** argv) {
     hm::ConvertOptions opts;
     bool repack_v2 = false;
     bool symlink_ple = true;
+    int ple_4b_override = -1;
+    int cpu_embed_override = -1;
+    int no_mtp_override = -1;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--src" && i + 1 < argc) {
@@ -36,12 +44,28 @@ int main(int argc, char** argv) {
             if (m == "6b8b") opts.mode = hm::QuantMode::Affine6b8b;
             else if (m == "8b") opts.mode = hm::QuantMode::Affine8bAll;
             else if (m == "4b") opts.mode = hm::QuantMode::Affine4b;
+            else if (m == "3b") opts.mode = hm::QuantMode::Rht3b;
+            else if (m == "2b3b") opts.mode = hm::QuantMode::Rht2b3b;
             else {
-                std::fprintf(stderr, "Invalid --mode: %s (expected 6b8b, 8b, or 4b)\n", m.c_str());
+                std::fprintf(stderr, "Invalid --mode: %s (expected 6b8b, 8b, 4b, 3b, or 2b3b)\n", m.c_str());
                 return 2;
             }
         } else if (a == "--head-bf16") {
             opts.head_bf16 = true;
+        } else if (a == "--ple-4b") {
+            ple_4b_override = 1;
+        } else if (a == "--ple-bf16") {
+            ple_4b_override = 0;
+        } else if (a == "--cpu-embed") {
+            cpu_embed_override = 1;
+        } else if (a == "--gpu-embed") {
+            cpu_embed_override = 0;
+        } else if (a == "--no-mtp") {
+            no_mtp_override = 1;
+        } else if (a == "--with-mtp") {
+            no_mtp_override = 0;
+        } else if (a == "--no-vision") {
+            opts.no_vision = true;
         } else if (a == "--no-lora") {
             opts.include_lora = false;
         } else if (a == "--skip-ple") {
@@ -62,6 +86,11 @@ int main(int argc, char** argv) {
         }
     }
 
+    const bool is_low_ram = (opts.mode == hm::QuantMode::Rht3b || opts.mode == hm::QuantMode::Rht2b3b);
+    opts.ple_4b = (ple_4b_override >= 0) ? (ple_4b_override == 1) : is_low_ram;
+    opts.cpu_embed = (cpu_embed_override >= 0) ? (cpu_embed_override == 1) : is_low_ram;
+    opts.no_mtp = (no_mtp_override >= 0) ? (no_mtp_override == 1) : is_low_ram;
+
     if (opts.src_dir.empty() || opts.dst_dir.empty()) {
         print_usage(argv[0]);
         return 2;
@@ -78,6 +107,11 @@ int main(int argc, char** argv) {
             hm::repack_hmq_v1_to_v2(ropts);
         } else {
             hm::convert_checkpoint(opts);
+        }
+        hm::add_checksums_to_manifest(opts.dst_dir);
+        if (opts.verbose) {
+            std::printf("[HeavyMetal] Recorded BLAKE3 checksums in %s/manifest.json\n",
+                        opts.dst_dir.c_str());
         }
         return 0;
     } catch (const std::exception& e) {

@@ -143,6 +143,134 @@ constant constexpr int HM_MOE_FMT_A6_V1   = 0; // HMQ v1 AFFINE6_G64 (lo4+hi2, 4
 constant constexpr int HM_MOE_FMT_A8_V1   = 1; // HMQ v1 AFFINE8_G64 (uint8, 64 B/grp)
 constant constexpr int HM_MOE_FMT_A6_PROG = 2; // HMQ v2 AFFINE6_PROG_G64 Full (W_base hi4 32 B + W_delta lo2 16 B)
 constant constexpr int HM_MOE_FMT_A4_PROG = 3; // HMQ v2 AFFINE6_PROG_G64 Lite (W_base hi4 32 B ONLY, s_eff=4*s, b_eff=b+1.5*s)
+constant constexpr int HM_MOE_FMT_LM3_G64 = 4; // Low-RAM RHT-64 + 3-bit Lloyd-Max (lo2 16 B + hi1 8 B = 24 B/grp + 2 B BF16 scale)
+constant constexpr int HM_MOE_FMT_LM2_G64 = 5; // Ultra-Low-RAM RHT-64 + 2-bit Lloyd-Max (lo2 16 B/grp + 2 B BF16 scale)
+
+constant float kHmLm3Lut[8] = {
+    -2.152226f, -1.344201f, -0.756239f, -0.245214f,
+     0.245163f,  0.756239f,  1.344201f,  2.152226f
+};
+constant float kHmLm2Lut[4] = {
+    -1.510538f, -0.452865f, 0.452773f, 1.510458f
+};
+constant int8_t kHmLm3I8[8] = { -127, -79, -45, -14, 14, 45, 79, 127 };
+constant int8_t kHmLm2I8[4] = { -127, -38, 38, 127 };
+
+static inline __attribute__((always_inline)) float hm_rht_sign(uint seed, uint k) {
+    uint h = (seed ^ (k * 0x9E3779B9u)) * 0x85EBCA6Bu;
+    h = (h ^ (h >> 13u)) * 0xC2B2AE35u;
+    return ((h ^ (h >> 16u)) & 1u) ? 1.0f : -1.0f;
+}
+
+static inline __attribute__((always_inline)) float hm_bf16_u16_to_f32(ushort bits) {
+    return as_type<float>(uint(bits) << 16u);
+}
+
+static inline __attribute__((always_inline)) HmW16 hm_unpack_lm3_16_w16(
+    uint lo_w,
+    ushort hi_h,
+    float sc
+) {
+    const uint hi = uint(hi_h);
+    HmW16 w;
+    w.v0 = float4(
+        kHmLm3Lut[((lo_w >>  0u) & 3u) | (((hi >>  0u) & 1u) << 2u)] * sc,
+        kHmLm3Lut[((lo_w >>  2u) & 3u) | (((hi >>  1u) & 1u) << 2u)] * sc,
+        kHmLm3Lut[((lo_w >>  4u) & 3u) | (((hi >>  2u) & 1u) << 2u)] * sc,
+        kHmLm3Lut[((lo_w >>  6u) & 3u) | (((hi >>  3u) & 1u) << 2u)] * sc
+    );
+    w.v1 = float4(
+        kHmLm3Lut[((lo_w >>  8u) & 3u) | (((hi >>  4u) & 1u) << 2u)] * sc,
+        kHmLm3Lut[((lo_w >> 10u) & 3u) | (((hi >>  5u) & 1u) << 2u)] * sc,
+        kHmLm3Lut[((lo_w >> 12u) & 3u) | (((hi >>  6u) & 1u) << 2u)] * sc,
+        kHmLm3Lut[((lo_w >> 14u) & 3u) | (((hi >>  7u) & 1u) << 2u)] * sc
+    );
+    w.v2 = float4(
+        kHmLm3Lut[((lo_w >> 16u) & 3u) | (((hi >>  8u) & 1u) << 2u)] * sc,
+        kHmLm3Lut[((lo_w >> 18u) & 3u) | (((hi >>  9u) & 1u) << 2u)] * sc,
+        kHmLm3Lut[((lo_w >> 20u) & 3u) | (((hi >> 10u) & 1u) << 2u)] * sc,
+        kHmLm3Lut[((lo_w >> 22u) & 3u) | (((hi >> 11u) & 1u) << 2u)] * sc
+    );
+    w.v3 = float4(
+        kHmLm3Lut[((lo_w >> 24u) & 3u) | (((hi >> 12u) & 1u) << 2u)] * sc,
+        kHmLm3Lut[((lo_w >> 26u) & 3u) | (((hi >> 13u) & 1u) << 2u)] * sc,
+        kHmLm3Lut[((lo_w >> 28u) & 3u) | (((hi >> 14u) & 1u) << 2u)] * sc,
+        kHmLm3Lut[((lo_w >> 30u) & 3u) | (((hi >> 15u) & 1u) << 2u)] * sc
+    );
+    return w;
+}
+
+static inline __attribute__((always_inline)) HmW16 hm_unpack_lm2_16_w16(
+    uint lo_w,
+    float sc
+) {
+    HmW16 w;
+    w.v0 = float4(
+        kHmLm2Lut[(lo_w >>  0u) & 3u] * sc,
+        kHmLm2Lut[(lo_w >>  2u) & 3u] * sc,
+        kHmLm2Lut[(lo_w >>  4u) & 3u] * sc,
+        kHmLm2Lut[(lo_w >>  6u) & 3u] * sc
+    );
+    w.v1 = float4(
+        kHmLm2Lut[(lo_w >>  8u) & 3u] * sc,
+        kHmLm2Lut[(lo_w >> 10u) & 3u] * sc,
+        kHmLm2Lut[(lo_w >> 12u) & 3u] * sc,
+        kHmLm2Lut[(lo_w >> 14u) & 3u] * sc
+    );
+    w.v2 = float4(
+        kHmLm2Lut[(lo_w >> 16u) & 3u] * sc,
+        kHmLm2Lut[(lo_w >> 18u) & 3u] * sc,
+        kHmLm2Lut[(lo_w >> 20u) & 3u] * sc,
+        kHmLm2Lut[(lo_w >> 22u) & 3u] * sc
+    );
+    w.v3 = float4(
+        kHmLm2Lut[(lo_w >> 24u) & 3u] * sc,
+        kHmLm2Lut[(lo_w >> 26u) & 3u] * sc,
+        kHmLm2Lut[(lo_w >> 28u) & 3u] * sc,
+        kHmLm2Lut[(lo_w >> 30u) & 3u] * sc
+    );
+    return w;
+}
+
+struct Rht64Args {
+    uint num_rows;
+    uint K;
+    uint seed;
+    uint _pad;
+};
+
+// Fast 1D Block-64 Randomized Walsh-Hadamard Transform on BF16 activations (out-of-place or in-place).
+// Grid: (K / 64, num_rows, 1), TG: (64, 1, 1). Stages 1..5 use pure simd_shuffle_xor (0 barriers!).
+kernel void hm_rht64_bf16(
+    const device bfloat* src [[buffer(0)]],
+    device bfloat* dst [[buffer(1)]],
+    constant Rht64Args& a [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint row = tgid.y;
+    const uint k = tgid.x * 64u + tid;
+    if (row >= a.num_rows || k >= a.K) return;
+
+    const size_t idx = size_t(row) * size_t(a.K) + size_t(k);
+    float v = float(src[idx]) * hm_rht_sign(a.seed, k);
+
+    // 5 intra-simdgroup butterfly stages (stride = 1, 2, 4, 8, 16)
+    const uint lane = tid & 31u;
+    #pragma unroll
+    for (uint s = 1u; s < 32u; s <<= 1u) {
+        const float other = simd_shuffle_xor(v, ushort(s));
+        v = ((lane & s) == 0u) ? (v + other) : (other - v);
+    }
+
+    // Final stage (stride = 32) across the two 32-lane simdgroups
+    threadgroup float sm[64];
+    sm[tid] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float partner = sm[tid ^ 32u];
+    const float out_val = ((tid < 32u) ? (v + partner) : (partner - v)) * 0.125f;
+    dst[idx] = bfloat(out_val);
+}
 
 static inline __attribute__((always_inline)) float hm_deq6_prog(
     uint hi4_word,
@@ -1135,9 +1263,11 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
 
     const uint K = a.hidden;
     const uint n_grp = K >> 6u;
-    const uint row_stride_u32 = (FMT == HM_MOE_FMT_A6_V1) ? (n_grp * 12u)
-                              : (FMT == HM_MOE_FMT_A8_V1) ? (n_grp * 16u)
-                                                          : (n_grp * 8u);
+    constexpr uint kGrpU32 = (FMT == HM_MOE_FMT_A6_V1)   ? 12u
+                           : (FMT == HM_MOE_FMT_A8_V1)   ? 16u
+                           : (FMT == HM_MOE_FMT_LM3_G64) ? 6u
+                           : (FMT == HM_MOE_FMT_LM2_G64) ? 4u : 8u;
+    const uint row_stride_u32 = n_grp * kGrpU32;
     const uint delta_stride_u32 = n_grp * 4u;
     const size_t exp_rows = size_t(2u * a.inter);
 
@@ -1150,6 +1280,8 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
     const device uint* du_row = (FMT == HM_MOE_FMT_A6_PROG) ? (W_delta + up_row_idx   * size_t(delta_stride_u32)) : nullptr;
     const device uint* sbg_u32_row = (const device uint*)(W_sb + gate_row_idx * size_t(n_grp));
     const device uint* sbu_u32_row = (const device uint*)(W_sb + up_row_idx   * size_t(n_grp));
+    const device ushort* sbg_bf16_row = (const device ushort*)W_sb + gate_row_idx * size_t(n_grp);
+    const device ushort* sbu_bf16_row = (const device ushort*)W_sb + up_row_idx   * size_t(n_grp);
 
     const uint lane_in_grp = lane & 3u;
 
@@ -1165,10 +1297,32 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
             const uint k0 = kbase + lane * 16u;
             if (k0 < K) {
                 const uint g = k0 >> 6u;
-                const uint sbg_u32 = sbg_u32_row[g];
-                const uint sbu_u32 = sbu_u32_row[g];
 
-                if constexpr (FMT == HM_MOE_FMT_A6_V1) {
+                if constexpr (FMT == HM_MOE_FMT_LM3_G64) {
+                    const device uint* grp_g = wg_row + g * 6u;
+                    const device uint* grp_u = wu_row + g * 6u;
+                    const uint lo_g = grp_g[lane_in_grp];
+                    const ushort hi_g = ((const device ushort*)(grp_g + 4u))[lane_in_grp];
+                    const uint lo_u = grp_u[lane_in_grp];
+                    const ushort hi_u = ((const device ushort*)(grp_u + 4u))[lane_in_grp];
+                    const float sc_g = hm_bf16_u16_to_f32(sbg_bf16_row[g]);
+                    const float sc_u = hm_bf16_u16_to_f32(sbu_bf16_row[g]);
+                    const uint4 x_lo = *(const device uint4*)(x0 + k0);
+                    const uint4 x_hi = *(const device uint4*)(x0 + k0 + 8u);
+                    ga += hm_dot_bf16_16_w16(x_lo, x_hi, hm_unpack_lm3_16_w16(lo_g, hi_g, sc_g));
+                    ua += hm_dot_bf16_16_w16(x_lo, x_hi, hm_unpack_lm3_16_w16(lo_u, hi_u, sc_u));
+                } else if constexpr (FMT == HM_MOE_FMT_LM2_G64) {
+                    const uint lo_g = (wg_row + g * 4u)[lane_in_grp];
+                    const uint lo_u = (wu_row + g * 4u)[lane_in_grp];
+                    const float sc_g = hm_bf16_u16_to_f32(sbg_bf16_row[g]);
+                    const float sc_u = hm_bf16_u16_to_f32(sbu_bf16_row[g]);
+                    const uint4 x_lo = *(const device uint4*)(x0 + k0);
+                    const uint4 x_hi = *(const device uint4*)(x0 + k0 + 8u);
+                    ga += hm_dot_bf16_16_w16(x_lo, x_hi, hm_unpack_lm2_16_w16(lo_g, sc_g));
+                    ua += hm_dot_bf16_16_w16(x_lo, x_hi, hm_unpack_lm2_16_w16(lo_u, sc_u));
+                } else if constexpr (FMT == HM_MOE_FMT_A6_V1) {
+                    const uint sbg_u32 = sbg_u32_row[g];
+                    const uint sbu_u32 = sbu_u32_row[g];
                     const device uint* grp_g = wg_row + g * 12u;
                     const device uint* grp_u = wu_row + g * 12u;
                     const uint2 lo_g = *(const device uint2*)(grp_g + lane_in_grp * 2u);
@@ -1186,6 +1340,8 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
                     const HmW16 wu = hm_unpack_affine6_16_w16(lo_u, hi_u, sbu.x, sbu.y);
                     ua += hm_dot_bf16_16_w16(x_lo, x_hi, wu);
                 } else if constexpr (FMT == HM_MOE_FMT_A8_V1) {
+                    const uint sbg_u32 = sbg_u32_row[g];
+                    const uint sbu_u32 = sbu_u32_row[g];
                     const uint4 raw_g = ((const device uint4*)(wg_row + g * 16u))[lane_in_grp];
                     const uint4 raw_u = ((const device uint4*)(wu_row + g * 16u))[lane_in_grp];
                     const uint4 x_lo = *(const device uint4*)(x0 + k0);
@@ -1199,6 +1355,8 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
                     const HmW16 wu = hm_unpack_affine8_16_w16(raw_u, sbu.x, sbu.y);
                     ua += hm_dot_bf16_16_w16(x_lo, x_hi, wu);
                 } else if constexpr (FMT == HM_MOE_FMT_A6_PROG) {
+                    const uint sbg_u32 = sbg_u32_row[g];
+                    const uint sbu_u32 = sbu_u32_row[g];
                     const uint2 bg = *(const device uint2*)(wg_row + g * 8u + lane_in_grp * 2u);
                     const uint  dg = (dg_row + g * 4u)[lane_in_grp];
                     const uint2 bu = *(const device uint2*)(wu_row + g * 8u + lane_in_grp * 2u);
@@ -1214,6 +1372,8 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
                     const HmW16 wu = hm_unpack_affine6_prog_16_w16(bu, du, sbu.x, sbu.y);
                     ua += hm_dot_bf16_16_w16(x_lo, x_hi, wu);
                 } else {
+                    const uint sbg_u32 = sbg_u32_row[g];
+                    const uint sbu_u32 = sbu_u32_row[g];
                     // HM_MOE_FMT_A4_PROG: Lite 4-bit base-only (ZERO W_delta reads!)
                     const uint2 bg = *(const device uint2*)(wg_row + g * 8u + lane_in_grp * 2u);
                     const uint2 bu = *(const device uint2*)(wu_row + g * 8u + lane_in_grp * 2u);
@@ -1250,10 +1410,42 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
             const uint k0 = kbase + lane * 16u;
             if (k0 < K) {
                 const uint g = k0 >> 6u;
-                const uint sbg_u32 = sbg_u32_row[g];
-                const uint sbu_u32 = sbu_u32_row[g];
 
-                if constexpr (FMT == HM_MOE_FMT_A6_V1) {
+                if constexpr (FMT == HM_MOE_FMT_LM3_G64) {
+                    const device uint* grp_g = wg_row + g * 6u;
+                    const device uint* grp_u = wu_row + g * 6u;
+                    const HmW16 wg = hm_unpack_lm3_16_w16(
+                        grp_g[lane_in_grp], ((const device ushort*)(grp_g + 4u))[lane_in_grp],
+                        hm_bf16_u16_to_f32(sbg_bf16_row[g]));
+                    g0 += hm_dot_bf16_16_ptr(x0 + k0, wg);
+                    if (ntok > 1u) g1 += hm_dot_bf16_16_ptr(x1 + k0, wg);
+                    if (ntok > 2u) g2 += hm_dot_bf16_16_ptr(x2 + k0, wg);
+                    if (ntok > 3u) g3 += hm_dot_bf16_16_ptr(x3 + k0, wg);
+
+                    const HmW16 wu = hm_unpack_lm3_16_w16(
+                        grp_u[lane_in_grp], ((const device ushort*)(grp_u + 4u))[lane_in_grp],
+                        hm_bf16_u16_to_f32(sbu_bf16_row[g]));
+                    u0 += hm_dot_bf16_16_ptr(x0 + k0, wu);
+                    if (ntok > 1u) u1 += hm_dot_bf16_16_ptr(x1 + k0, wu);
+                    if (ntok > 2u) u2 += hm_dot_bf16_16_ptr(x2 + k0, wu);
+                    if (ntok > 3u) u3 += hm_dot_bf16_16_ptr(x3 + k0, wu);
+                } else if constexpr (FMT == HM_MOE_FMT_LM2_G64) {
+                    const HmW16 wg = hm_unpack_lm2_16_w16(
+                        (wg_row + g * 4u)[lane_in_grp], hm_bf16_u16_to_f32(sbg_bf16_row[g]));
+                    g0 += hm_dot_bf16_16_ptr(x0 + k0, wg);
+                    if (ntok > 1u) g1 += hm_dot_bf16_16_ptr(x1 + k0, wg);
+                    if (ntok > 2u) g2 += hm_dot_bf16_16_ptr(x2 + k0, wg);
+                    if (ntok > 3u) g3 += hm_dot_bf16_16_ptr(x3 + k0, wg);
+
+                    const HmW16 wu = hm_unpack_lm2_16_w16(
+                        (wu_row + g * 4u)[lane_in_grp], hm_bf16_u16_to_f32(sbu_bf16_row[g]));
+                    u0 += hm_dot_bf16_16_ptr(x0 + k0, wu);
+                    if (ntok > 1u) u1 += hm_dot_bf16_16_ptr(x1 + k0, wu);
+                    if (ntok > 2u) u2 += hm_dot_bf16_16_ptr(x2 + k0, wu);
+                    if (ntok > 3u) u3 += hm_dot_bf16_16_ptr(x3 + k0, wu);
+                } else if constexpr (FMT == HM_MOE_FMT_A6_V1) {
+                    const uint sbg_u32 = sbg_u32_row[g];
+                    const uint sbu_u32 = sbu_u32_row[g];
                     const device uint* grp_g = wg_row + g * 12u;
                     const device uint* grp_u = wu_row + g * 12u;
                     const uint2 lo_g = *(const device uint2*)(grp_g + lane_in_grp * 2u);
@@ -1275,6 +1467,8 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
                     if (ntok > 2u) u2 += hm_dot_bf16_16_ptr(x2 + k0, wu);
                     if (ntok > 3u) u3 += hm_dot_bf16_16_ptr(x3 + k0, wu);
                 } else if constexpr (FMT == HM_MOE_FMT_A8_V1) {
+                    const uint sbg_u32 = sbg_u32_row[g];
+                    const uint sbu_u32 = sbu_u32_row[g];
                     const uint4 raw_g = ((const device uint4*)(wg_row + g * 16u))[lane_in_grp];
                     const uint4 raw_u = ((const device uint4*)(wu_row + g * 16u))[lane_in_grp];
 
@@ -1292,6 +1486,8 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
                     if (ntok > 2u) u2 += hm_dot_bf16_16_ptr(x2 + k0, wu);
                     if (ntok > 3u) u3 += hm_dot_bf16_16_ptr(x3 + k0, wu);
                 } else if constexpr (FMT == HM_MOE_FMT_A6_PROG) {
+                    const uint sbg_u32 = sbg_u32_row[g];
+                    const uint sbu_u32 = sbu_u32_row[g];
                     const uint2 bg = *(const device uint2*)(wg_row + g * 8u + lane_in_grp * 2u);
                     const uint  dg = (dg_row + g * 4u)[lane_in_grp];
                     const uint2 bu = *(const device uint2*)(wu_row + g * 8u + lane_in_grp * 2u);
@@ -1311,6 +1507,8 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
                     if (ntok > 2u) u2 += hm_dot_bf16_16_ptr(x2 + k0, wu);
                     if (ntok > 3u) u3 += hm_dot_bf16_16_ptr(x3 + k0, wu);
                 } else {
+                    const uint sbg_u32 = sbg_u32_row[g];
+                    const uint sbu_u32 = sbu_u32_row[g];
                     const uint2 bg = *(const device uint2*)(wg_row + g * 8u + lane_in_grp * 2u);
                     const uint2 bu = *(const device uint2*)(wu_row + g * 8u + lane_in_grp * 2u);
 
@@ -1425,6 +1623,40 @@ kernel void hm_moe_gate_up_silu_affine4_prog_gemv(
         X, W_base, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, tgid, sgid, lane);
 }
 
+kernel void hm_moe_gate_up_silu_lm3_gemv(
+    const device bfloat* X [[buffer(0)]],
+    const device uint* W_q [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device uint* active_ids [[buffer(5)]],
+    device bfloat* mid_out [[buffer(6)]],
+    constant MoeExpertArgs& a [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    moe_gate_up_silu_gemv_impl<HM_MOE_FMT_LM3_G64>(
+        X, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, tgid, sgid, lane);
+}
+
+kernel void hm_moe_gate_up_silu_lm2_gemv(
+    const device bfloat* X [[buffer(0)]],
+    const device uint* W_q [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device uint* active_ids [[buffer(5)]],
+    device bfloat* mid_out [[buffer(6)]],
+    constant MoeExpertArgs& a [[buffer(7)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    moe_gate_up_silu_gemv_impl<HM_MOE_FMT_LM2_G64>(
+        X, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, tgid, sgid, lane);
+}
+
 // ----------------------------------------------------------------------------
 // 3b. Fused gate+up+SiLU NAX int8 x int8 (122 TOPS) for Hot Experts (cnt >= nax_thresh)
 //     Supports BM=64 and BM=16, both on-the-fly A quantization and pre-quantized X_i8!
@@ -1502,6 +1734,51 @@ inline void hm_unpack_row_i8_half(
         }
         dst4[0] = uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
         dst4[1] = uint4(out_w[4], out_w[5], out_w[6], out_w[7]);
+    } else if constexpr (FMT == HM_MOE_FMT_LM3_G64) {
+        const uint lo0 = grp_u32[half_idx * 2u + 0u];
+        const uint lo1 = grp_u32[half_idx * 2u + 1u];
+        const uint hi_pair = grp_u32[4u + half_idx];
+        const uint lo_arr[2] = { lo0, lo1 };
+        const uint hi_arr[2] = { hi_pair & 0xFFFFu, hi_pair >> 16u };
+        uint out_w[8];
+        #pragma unroll
+        for (uint p = 0u; p < 2u; ++p) {
+            const uint lo = lo_arr[p];
+            const uint hi = hi_arr[p];
+            #pragma unroll
+            for (uint w = 0u; w < 4u; ++w) {
+                const uint b = w * 4u;
+                const char4 c = char4(
+                    kHmLm3I8[((lo >> (2u * (b + 0u))) & 3u) | (((hi >> (b + 0u)) & 1u) << 2u)],
+                    kHmLm3I8[((lo >> (2u * (b + 1u))) & 3u) | (((hi >> (b + 1u)) & 1u) << 2u)],
+                    kHmLm3I8[((lo >> (2u * (b + 2u))) & 3u) | (((hi >> (b + 2u)) & 1u) << 2u)],
+                    kHmLm3I8[((lo >> (2u * (b + 3u))) & 3u) | (((hi >> (b + 3u)) & 1u) << 2u)]
+                );
+                out_w[p * 4u + w] = as_type<uint>(c);
+            }
+        }
+        dst4[0] = uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
+        dst4[1] = uint4(out_w[4], out_w[5], out_w[6], out_w[7]);
+    } else if constexpr (FMT == HM_MOE_FMT_LM2_G64) {
+        const uint lo_arr[2] = { grp_u32[half_idx * 2u + 0u], grp_u32[half_idx * 2u + 1u] };
+        uint out_w[8];
+        #pragma unroll
+        for (uint p = 0u; p < 2u; ++p) {
+            const uint lo = lo_arr[p];
+            #pragma unroll
+            for (uint w = 0u; w < 4u; ++w) {
+                const uint b = w * 4u;
+                const char4 c = char4(
+                    kHmLm2I8[(lo >> (2u * (b + 0u))) & 3u],
+                    kHmLm2I8[(lo >> (2u * (b + 1u))) & 3u],
+                    kHmLm2I8[(lo >> (2u * (b + 2u))) & 3u],
+                    kHmLm2I8[(lo >> (2u * (b + 3u))) & 3u]
+                );
+                out_w[p * 4u + w] = as_type<uint>(c);
+            }
+        }
+        dst4[0] = uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
+        dst4[1] = uint4(out_w[4], out_w[5], out_w[6], out_w[7]);
     } else {
         // HM_MOE_FMT_A4_PROG: Lite 4-bit base-only (hi4 in [0..15] directly as int8_t, ZERO delta reads!)
         const uint4 hi4 = *(const device uint4*)(grp_u32 + half_idx * 4u);
@@ -1518,6 +1795,7 @@ inline void hm_unpack_row_i8_half(
 //   - v1 6b / prog6: sb_w = { scale, 32*scale + bias }    (q_i8 = q - 32)
 //   - v1 8b:         sb_w = { scale, 128*scale + bias }   (q_i8 = q - 128)
 //   - lite 4b:       sb_w = { 4*scale, 1.5*scale + bias } (q_i8 = hi4 in [0..15], zero offset = 0!)
+//   - rht lm3 / lm2: sb_w = { scale * max_c / 127, 0 }    (q_i8 = symmetric Lloyd-Max i8, bias = 0!)
 template <int FMT>
 inline void hm_load_b_tile_i8(
     const device uint* W_q,
@@ -1535,8 +1813,10 @@ inline void hm_load_b_tile_i8(
     uint tid
 ) {
     constexpr uint BK = 64u;
-    constexpr uint kGrpU32 = (FMT == HM_MOE_FMT_A6_V1) ? 12u
-                           : (FMT == HM_MOE_FMT_A8_V1) ? 16u : 8u;
+    constexpr uint kGrpU32 = (FMT == HM_MOE_FMT_A6_V1)   ? 12u
+                           : (FMT == HM_MOE_FMT_A8_V1)   ? 16u
+                           : (FMT == HM_MOE_FMT_LM3_G64) ? 6u
+                           : (FMT == HM_MOE_FMT_LM2_G64) ? 4u : 8u;
     const uint ln = tid >> 1u;       // 0..63
     const uint half_idx = tid & 1u;  // 0 or 1
     threadgroup int8_t* dst32 = B_smem + ln * BK + half_idx * 32u;
@@ -1548,12 +1828,19 @@ inline void hm_load_b_tile_i8(
             : nullptr;
         hm_unpack_row_i8_half<FMT>(grp, d_grp, half_idx, dst32);
         if (half_idx == 0u) {
-            const float2 sb = hm_unpack_sb(W_sb[row_idx * size_t(n_grp) + g]);
-            if constexpr (FMT == HM_MOE_FMT_A4_PROG) {
-                sb_w[ln] = float2(4.0f * sb.x, fma(1.5f, sb.x, sb.y));
+            if constexpr (FMT == HM_MOE_FMT_LM3_G64 || FMT == HM_MOE_FMT_LM2_G64) {
+                const device ushort* sb_bf16 = (const device ushort*)W_sb;
+                const float sc = hm_bf16_u16_to_f32(sb_bf16[row_idx * size_t(n_grp) + g]);
+                constexpr float kMaxC = (FMT == HM_MOE_FMT_LM3_G64) ? 2.152226f : 1.510538f;
+                sb_w[ln] = float2(sc * (kMaxC / 127.0f), 0.0f);
             } else {
-                constexpr float kZ = (FMT == HM_MOE_FMT_A8_V1) ? 128.0f : 32.0f;
-                sb_w[ln] = float2(sb.x, fma(kZ, sb.x, sb.y));
+                const float2 sb = hm_unpack_sb(W_sb[row_idx * size_t(n_grp) + g]);
+                if constexpr (FMT == HM_MOE_FMT_A4_PROG) {
+                    sb_w[ln] = float2(4.0f * sb.x, fma(1.5f, sb.x, sb.y));
+                } else {
+                    constexpr float kZ = (FMT == HM_MOE_FMT_A8_V1) ? 128.0f : 32.0f;
+                    sb_w[ln] = float2(sb.x, fma(kZ, sb.x, sb.y));
+                }
             }
         }
     } else {
@@ -1795,9 +2082,11 @@ inline void moe_gate_up_silu_nax_i8_impl(
 
     const uint K = a.hidden;
     const uint n_grp = K >> 6u;
-    const uint row_stride_u32 = (FMT == HM_MOE_FMT_A6_V1) ? (n_grp * 12u)
-                              : (FMT == HM_MOE_FMT_A8_V1) ? (n_grp * 16u)
-                                                          : (n_grp * 8u);
+    constexpr uint kGrpU32 = (FMT == HM_MOE_FMT_A6_V1)   ? 12u
+                           : (FMT == HM_MOE_FMT_A8_V1)   ? 16u
+                           : (FMT == HM_MOE_FMT_LM3_G64) ? 6u
+                           : (FMT == HM_MOE_FMT_LM2_G64) ? 4u : 8u;
+    const uint row_stride_u32 = n_grp * kGrpU32;
     const uint delta_stride_u32 = n_grp * 4u;
     const size_t exp_base_row = size_t(e) * size_t(2u * a.inter);
 
@@ -2081,6 +2370,83 @@ kernel void hm_moe_gate_up_silu_affine4_prog_nax_i8_preq_m16(
         nullptr, X_i8, S_a, Sum_a, W_base, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
 }
 
+// Low-RAM RHT-64 + 3-bit / 2-bit Lloyd-Max Pre-quantized X_i8 NAX kernels (122 TOPS!)
+kernel void hm_moe_gate_up_silu_lm3_nax_i8_preq(
+    const device int8_t* X_i8 [[buffer(0)]],
+    const device uint* W_q [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device uint* active_ids [[buffer(5)]],
+    device bfloat* mid_out [[buffer(6)]],
+    const device float* S_a [[buffer(7)]],
+    const device float* Sum_a [[buffer(8)]],
+    constant MoeExpertArgs& a [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup MoeNaxSmem<64> sm;
+    moe_gate_up_silu_nax_i8_impl<HM_MOE_FMT_LM3_G64, 64, true>(
+        nullptr, X_i8, S_a, Sum_a, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
+}
+
+kernel void hm_moe_gate_up_silu_lm3_nax_i8_preq_m16(
+    const device int8_t* X_i8 [[buffer(0)]],
+    const device uint* W_q [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device uint* active_ids [[buffer(5)]],
+    device bfloat* mid_out [[buffer(6)]],
+    const device float* S_a [[buffer(7)]],
+    const device float* Sum_a [[buffer(8)]],
+    constant MoeExpertArgs& a [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup MoeNaxSmem<16> sm;
+    moe_gate_up_silu_nax_i8_impl<HM_MOE_FMT_LM3_G64, 16, true>(
+        nullptr, X_i8, S_a, Sum_a, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
+}
+
+kernel void hm_moe_gate_up_silu_lm2_nax_i8_preq(
+    const device int8_t* X_i8 [[buffer(0)]],
+    const device uint* W_q [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device uint* active_ids [[buffer(5)]],
+    device bfloat* mid_out [[buffer(6)]],
+    const device float* S_a [[buffer(7)]],
+    const device float* Sum_a [[buffer(8)]],
+    constant MoeExpertArgs& a [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup MoeNaxSmem<64> sm;
+    moe_gate_up_silu_nax_i8_impl<HM_MOE_FMT_LM2_G64, 64, true>(
+        nullptr, X_i8, S_a, Sum_a, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
+}
+
+kernel void hm_moe_gate_up_silu_lm2_nax_i8_preq_m16(
+    const device int8_t* X_i8 [[buffer(0)]],
+    const device uint* W_q [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device uint* active_ids [[buffer(5)]],
+    device bfloat* mid_out [[buffer(6)]],
+    const device float* S_a [[buffer(7)]],
+    const device float* Sum_a [[buffer(8)]],
+    constant MoeExpertArgs& a [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup MoeNaxSmem<16> sm;
+    moe_gate_up_silu_nax_i8_impl<HM_MOE_FMT_LM2_G64, 16, true>(
+        nullptr, X_i8, S_a, Sum_a, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, active_ids, mid_out, a, sm, tgid, tid);
+}
+
 // ----------------------------------------------------------------------------
 // 4a. Expert down_proj * routing_weight GEMV (indirect dispatch: ZERO idle TGs!)
 //     32-lane NR=2 rows/simdgroup, 8 rows / TG -> indirect_args[3] = (hidden + 7) / 8:
@@ -2116,9 +2482,11 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
 
     const uint K = a.inter;
     const uint n_grp = K >> 6u;
-    const uint row_stride_u32 = (FMT == HM_MOE_FMT_A6_V1) ? (n_grp * 12u)
-                              : (FMT == HM_MOE_FMT_A8_V1) ? (n_grp * 16u)
-                                                          : (n_grp * 8u);
+    constexpr uint kGrpU32 = (FMT == HM_MOE_FMT_A6_V1)   ? 12u
+                           : (FMT == HM_MOE_FMT_A8_V1)   ? 16u
+                           : (FMT == HM_MOE_FMT_LM3_G64) ? 6u
+                           : (FMT == HM_MOE_FMT_LM2_G64) ? 4u : 8u;
+    const uint row_stride_u32 = n_grp * kGrpU32;
     const uint delta_stride_u32 = n_grp * 4u;
     const size_t row0_idx = size_t(e) * size_t(a.hidden) + size_t(row0);
     const size_t row1_idx = row0_idx + 1u;
@@ -2129,6 +2497,8 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
     const device uint* d1_row = (FMT == HM_MOE_FMT_A6_PROG) ? (W_delta + row1_idx * size_t(delta_stride_u32)) : nullptr;
     const device uint* sb0_u32 = (const device uint*)(W_sb + row0_idx * size_t(n_grp));
     const device uint* sb1_u32 = (const device uint*)(W_sb + row1_idx * size_t(n_grp));
+    const device ushort* sb0_bf16 = (const device ushort*)W_sb + row0_idx * size_t(n_grp);
+    const device ushort* sb1_bf16 = (const device ushort*)W_sb + row1_idx * size_t(n_grp);
     const uint lane_in_grp = lane & 3u;
 
     if (cnt == 1u) {
@@ -2138,9 +2508,31 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
             const uint k0 = kbase + lane * 16u;
             if (k0 < K) {
                 const uint g = k0 >> 6u;
-                const uint s0 = sb0_u32[g];
-                const uint s1 = r1_ok ? sb1_u32[g] : 0u;
-                if constexpr (FMT == HM_MOE_FMT_A6_V1) {
+                if constexpr (FMT == HM_MOE_FMT_LM3_G64) {
+                    const device uint* g0 = w0_row + g * 6u;
+                    const device uint* g1 = w1_row + g * 6u;
+                    const uint lo0 = g0[lane_in_grp];
+                    const ushort hi0 = ((const device ushort*)(g0 + 4u))[lane_in_grp];
+                    const uint lo1 = r1_ok ? g1[lane_in_grp] : 0u;
+                    const ushort hi1 = r1_ok ? ((const device ushort*)(g1 + 4u))[lane_in_grp] : ushort(0u);
+                    const float sc0 = hm_bf16_u16_to_f32(sb0_bf16[g]);
+                    const float sc1 = r1_ok ? hm_bf16_u16_to_f32(sb1_bf16[g]) : 0.0f;
+                    const uint4 x_lo = *(const device uint4*)(x0 + k0);
+                    const uint4 x_hi = *(const device uint4*)(x0 + k0 + 8u);
+                    acc0 += hm_dot_bf16_16_w16(x_lo, x_hi, hm_unpack_lm3_16_w16(lo0, hi0, sc0));
+                    if (r1_ok) acc1 += hm_dot_bf16_16_w16(x_lo, x_hi, hm_unpack_lm3_16_w16(lo1, hi1, sc1));
+                } else if constexpr (FMT == HM_MOE_FMT_LM2_G64) {
+                    const uint lo0 = (w0_row + g * 4u)[lane_in_grp];
+                    const uint lo1 = r1_ok ? (w1_row + g * 4u)[lane_in_grp] : 0u;
+                    const float sc0 = hm_bf16_u16_to_f32(sb0_bf16[g]);
+                    const float sc1 = r1_ok ? hm_bf16_u16_to_f32(sb1_bf16[g]) : 0.0f;
+                    const uint4 x_lo = *(const device uint4*)(x0 + k0);
+                    const uint4 x_hi = *(const device uint4*)(x0 + k0 + 8u);
+                    acc0 += hm_dot_bf16_16_w16(x_lo, x_hi, hm_unpack_lm2_16_w16(lo0, sc0));
+                    if (r1_ok) acc1 += hm_dot_bf16_16_w16(x_lo, x_hi, hm_unpack_lm2_16_w16(lo1, sc1));
+                } else if constexpr (FMT == HM_MOE_FMT_A6_V1) {
+                    const uint s0 = sb0_u32[g];
+                    const uint s1 = r1_ok ? sb1_u32[g] : 0u;
                     const device uint* g0 = w0_row + g * 12u;
                     const device uint* g1 = w1_row + g * 12u;
                     const uint2 lo0 = *(const device uint2*)(g0 + lane_in_grp * 2u);
@@ -2157,6 +2549,8 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
                         acc1 += hm_dot_bf16_16_w16(x_lo, x_hi, hm_unpack_affine6_16_w16(lo1, hi1, sb1.x, sb1.y));
                     }
                 } else if constexpr (FMT == HM_MOE_FMT_A8_V1) {
+                    const uint s0 = sb0_u32[g];
+                    const uint s1 = r1_ok ? sb1_u32[g] : 0u;
                     const uint4 r0 = ((const device uint4*)(w0_row + g * 16u))[lane_in_grp];
                     const uint4 r1 = r1_ok ? ((const device uint4*)(w1_row + g * 16u))[lane_in_grp] : uint4(0u);
                     const uint4 x_lo = *(const device uint4*)(x0 + k0);
@@ -2169,6 +2563,8 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
                         acc1 += hm_dot_bf16_16_w16(x_lo, x_hi, hm_unpack_affine8_16_w16(r1, sb1.x, sb1.y));
                     }
                 } else if constexpr (FMT == HM_MOE_FMT_A6_PROG) {
+                    const uint s0 = sb0_u32[g];
+                    const uint s1 = r1_ok ? sb1_u32[g] : 0u;
                     const uint2 b0 = *(const device uint2*)(w0_row + g * 8u + lane_in_grp * 2u);
                     const uint  d0 = (d0_row + g * 4u)[lane_in_grp];
                     const uint2 b1 = r1_ok ? *(const device uint2*)(w1_row + g * 8u + lane_in_grp * 2u) : uint2(0u);
@@ -2183,6 +2579,8 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
                         acc1 += hm_dot_bf16_16_w16(x_lo, x_hi, hm_unpack_affine6_prog_16_w16(b1, d1, sb1.x, sb1.y));
                     }
                 } else {
+                    const uint s0 = sb0_u32[g];
+                    const uint s1 = r1_ok ? sb1_u32[g] : 0u;
                     const uint2 b0 = *(const device uint2*)(w0_row + g * 8u + lane_in_grp * 2u);
                     const uint2 b1 = r1_ok ? *(const device uint2*)(w1_row + g * 8u + lane_in_grp * 2u) : uint2(0u);
                     const uint4 x_lo = *(const device uint4*)(x0 + k0);
@@ -2224,8 +2622,6 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
             const uint k0 = kbase + lane * 16u;
             if (k0 < K) {
                 const uint g = k0 >> 6u;
-                const uint s0 = sb0_u32[g];
-                const uint s1 = r1_ok ? sb1_u32[g] : 0u;
                 const uint4 x0_lo = *(const device uint4*)(x0 + k0);
                 const uint4 x0_hi = *(const device uint4*)(x0 + k0 + 8u);
                 const uint4 x1_lo = (ntok > 1u) ? *(const device uint4*)(x1 + k0) : uint4(0u);
@@ -2235,7 +2631,43 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
                 const uint4 x3_lo = (ntok > 3u) ? *(const device uint4*)(x3 + k0) : uint4(0u);
                 const uint4 x3_hi = (ntok > 3u) ? *(const device uint4*)(x3 + k0 + 8u) : uint4(0u);
 
-                if constexpr (FMT == HM_MOE_FMT_A6_V1) {
+                if constexpr (FMT == HM_MOE_FMT_LM3_G64) {
+                    const device uint* g0 = w0_row + g * 6u;
+                    const device uint* g1 = w1_row + g * 6u;
+                    const HmW16 w0 = hm_unpack_lm3_16_w16(
+                        g0[lane_in_grp], ((const device ushort*)(g0 + 4u))[lane_in_grp],
+                        hm_bf16_u16_to_f32(sb0_bf16[g]));
+                    a00 += hm_dot_bf16_16_w16(x0_lo, x0_hi, w0);
+                    if (ntok > 1u) a01 += hm_dot_bf16_16_w16(x1_lo, x1_hi, w0);
+                    if (ntok > 2u) a02 += hm_dot_bf16_16_w16(x2_lo, x2_hi, w0);
+                    if (ntok > 3u) a03 += hm_dot_bf16_16_w16(x3_lo, x3_hi, w0);
+                    if (r1_ok) {
+                        const HmW16 w1 = hm_unpack_lm3_16_w16(
+                            g1[lane_in_grp], ((const device ushort*)(g1 + 4u))[lane_in_grp],
+                            hm_bf16_u16_to_f32(sb1_bf16[g]));
+                        a10 += hm_dot_bf16_16_w16(x0_lo, x0_hi, w1);
+                        if (ntok > 1u) a11 += hm_dot_bf16_16_w16(x1_lo, x1_hi, w1);
+                        if (ntok > 2u) a12 += hm_dot_bf16_16_w16(x2_lo, x2_hi, w1);
+                        if (ntok > 3u) a13 += hm_dot_bf16_16_w16(x3_lo, x3_hi, w1);
+                    }
+                } else if constexpr (FMT == HM_MOE_FMT_LM2_G64) {
+                    const HmW16 w0 = hm_unpack_lm2_16_w16(
+                        (w0_row + g * 4u)[lane_in_grp], hm_bf16_u16_to_f32(sb0_bf16[g]));
+                    a00 += hm_dot_bf16_16_w16(x0_lo, x0_hi, w0);
+                    if (ntok > 1u) a01 += hm_dot_bf16_16_w16(x1_lo, x1_hi, w0);
+                    if (ntok > 2u) a02 += hm_dot_bf16_16_w16(x2_lo, x2_hi, w0);
+                    if (ntok > 3u) a03 += hm_dot_bf16_16_w16(x3_lo, x3_hi, w0);
+                    if (r1_ok) {
+                        const HmW16 w1 = hm_unpack_lm2_16_w16(
+                            (w1_row + g * 4u)[lane_in_grp], hm_bf16_u16_to_f32(sb1_bf16[g]));
+                        a10 += hm_dot_bf16_16_w16(x0_lo, x0_hi, w1);
+                        if (ntok > 1u) a11 += hm_dot_bf16_16_w16(x1_lo, x1_hi, w1);
+                        if (ntok > 2u) a12 += hm_dot_bf16_16_w16(x2_lo, x2_hi, w1);
+                        if (ntok > 3u) a13 += hm_dot_bf16_16_w16(x3_lo, x3_hi, w1);
+                    }
+                } else if constexpr (FMT == HM_MOE_FMT_A6_V1) {
+                    const uint s0 = sb0_u32[g];
+                    const uint s1 = r1_ok ? sb1_u32[g] : 0u;
                     const device uint* g0 = w0_row + g * 12u;
                     const device uint* g1 = w1_row + g * 12u;
                     const uint2 lo0 = *(const device uint2*)(g0 + lane_in_grp * 2u);
@@ -2259,6 +2691,8 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
                         if (ntok > 3u) a13 += hm_dot_bf16_16_w16(x3_lo, x3_hi, w1);
                     }
                 } else if constexpr (FMT == HM_MOE_FMT_A8_V1) {
+                    const uint s0 = sb0_u32[g];
+                    const uint s1 = r1_ok ? sb1_u32[g] : 0u;
                     const uint4 r0 = ((const device uint4*)(w0_row + g * 16u))[lane_in_grp];
                     const uint4 r1 = r1_ok ? ((const device uint4*)(w1_row + g * 16u))[lane_in_grp] : uint4(0u);
 
@@ -2278,6 +2712,8 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
                         if (ntok > 3u) a13 += hm_dot_bf16_16_w16(x3_lo, x3_hi, w1);
                     }
                 } else if constexpr (FMT == HM_MOE_FMT_A6_PROG) {
+                    const uint s0 = sb0_u32[g];
+                    const uint s1 = r1_ok ? sb1_u32[g] : 0u;
                     const uint2 b0 = *(const device uint2*)(w0_row + g * 8u + lane_in_grp * 2u);
                     const uint  d0 = (d0_row + g * 4u)[lane_in_grp];
                     const uint2 b1 = r1_ok ? *(const device uint2*)(w1_row + g * 8u + lane_in_grp * 2u) : uint2(0u);
@@ -2299,6 +2735,8 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
                         if (ntok > 3u) a13 += hm_dot_bf16_16_w16(x3_lo, x3_hi, w1);
                     }
                 } else {
+                    const uint s0 = sb0_u32[g];
+                    const uint s1 = r1_ok ? sb1_u32[g] : 0u;
                     const uint2 b0 = *(const device uint2*)(w0_row + g * 8u + lane_in_grp * 2u);
                     const uint2 b1 = r1_ok ? *(const device uint2*)(w1_row + g * 8u + lane_in_grp * 2u) : uint2(0u);
 
@@ -2439,6 +2877,42 @@ kernel void hm_moe_down_affine4_prog_gemv(
         mid_in, W_base, nullptr, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, tgid, sgid, lane);
 }
 
+kernel void hm_moe_down_lm3_gemv(
+    const device bfloat* mid_in [[buffer(0)]],
+    const device uint* W_q [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device float* sorted_weights [[buffer(5)]],
+    const device uint* active_ids [[buffer(6)]],
+    device bfloat* slot_out [[buffer(7)]],
+    constant MoeExpertArgs& a [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    moe_down_gemv_impl<HM_MOE_FMT_LM3_G64>(
+        mid_in, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, tgid, sgid, lane);
+}
+
+kernel void hm_moe_down_lm2_gemv(
+    const device bfloat* mid_in [[buffer(0)]],
+    const device uint* W_q [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device float* sorted_weights [[buffer(5)]],
+    const device uint* active_ids [[buffer(6)]],
+    device bfloat* slot_out [[buffer(7)]],
+    constant MoeExpertArgs& a [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    moe_down_gemv_impl<HM_MOE_FMT_LM2_G64>(
+        mid_in, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, tgid, sgid, lane);
+}
+
 // ----------------------------------------------------------------------------
 // 4b. Expert down_proj * routing_weight NAX int8 x int8 (BM=64 and BM=16, indirect dispatch!)
 // ----------------------------------------------------------------------------
@@ -2472,9 +2946,11 @@ inline void moe_down_nax_i8_impl(
 
     const uint K = a.inter;
     const uint n_grp = K >> 6u;
-    const uint row_stride_u32 = (FMT == HM_MOE_FMT_A6_V1) ? (n_grp * 12u)
-                              : (FMT == HM_MOE_FMT_A8_V1) ? (n_grp * 16u)
-                                                          : (n_grp * 8u);
+    constexpr uint kGrpU32 = (FMT == HM_MOE_FMT_A6_V1)   ? 12u
+                           : (FMT == HM_MOE_FMT_A8_V1)   ? 16u
+                           : (FMT == HM_MOE_FMT_LM3_G64) ? 6u
+                           : (FMT == HM_MOE_FMT_LM2_G64) ? 4u : 8u;
+    const uint row_stride_u32 = n_grp * kGrpU32;
     const uint delta_stride_u32 = n_grp * 4u;
     const size_t exp_base_row = size_t(e) * size_t(a.hidden);
 
@@ -2693,6 +3169,78 @@ kernel void hm_moe_down_affine4_prog_nax_i8_m16(
     threadgroup MoeNaxSmem<16> sm;
     moe_down_nax_i8_impl<HM_MOE_FMT_A4_PROG, 16>(
         mid_in, W_base, nullptr, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, sm, tgid, tid);
+}
+
+kernel void hm_moe_down_lm3_nax_i8(
+    const device bfloat* mid_in [[buffer(0)]],
+    const device uint* W_q [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device float* sorted_weights [[buffer(5)]],
+    const device uint* active_ids [[buffer(6)]],
+    device bfloat* slot_out [[buffer(7)]],
+    constant MoeExpertArgs& a [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup MoeNaxSmem<64> sm;
+    moe_down_nax_i8_impl<HM_MOE_FMT_LM3_G64, 64>(
+        mid_in, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, sm, tgid, tid);
+}
+
+kernel void hm_moe_down_lm3_nax_i8_m16(
+    const device bfloat* mid_in [[buffer(0)]],
+    const device uint* W_q [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device float* sorted_weights [[buffer(5)]],
+    const device uint* active_ids [[buffer(6)]],
+    device bfloat* slot_out [[buffer(7)]],
+    constant MoeExpertArgs& a [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup MoeNaxSmem<16> sm;
+    moe_down_nax_i8_impl<HM_MOE_FMT_LM3_G64, 16>(
+        mid_in, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, sm, tgid, tid);
+}
+
+kernel void hm_moe_down_lm2_nax_i8(
+    const device bfloat* mid_in [[buffer(0)]],
+    const device uint* W_q [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device float* sorted_weights [[buffer(5)]],
+    const device uint* active_ids [[buffer(6)]],
+    device bfloat* slot_out [[buffer(7)]],
+    constant MoeExpertArgs& a [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup MoeNaxSmem<64> sm;
+    moe_down_nax_i8_impl<HM_MOE_FMT_LM2_G64, 64>(
+        mid_in, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, sm, tgid, tid);
+}
+
+kernel void hm_moe_down_lm2_nax_i8_m16(
+    const device bfloat* mid_in [[buffer(0)]],
+    const device uint* W_q [[buffer(1)]],
+    const device HmScaleBias* W_sb [[buffer(2)]],
+    const device uint* expert_offsets [[buffer(3)]],
+    const device uint* sorted_tok_slot [[buffer(4)]],
+    const device float* sorted_weights [[buffer(5)]],
+    const device uint* active_ids [[buffer(6)]],
+    device bfloat* slot_out [[buffer(7)]],
+    constant MoeExpertArgs& a [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup MoeNaxSmem<16> sm;
+    moe_down_nax_i8_impl<HM_MOE_FMT_LM2_G64, 16>(
+        mid_in, W_q, nullptr, W_sb, expert_offsets, sorted_tok_slot, sorted_weights, active_ids, slot_out, a, sm, tgid, tid);
 }
 
 // ----------------------------------------------------------------------------

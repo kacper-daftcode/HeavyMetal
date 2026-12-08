@@ -304,6 +304,9 @@ void HmqManifest::save_to_file(const std::filesystem::path& path) const {
         root.set("delta_file_bytes", static_cast<int64_t>(delta_file_bytes));
     }
     root.set("ple_file_bytes", static_cast<int64_t>(ple_file_bytes));
+    if (embed_file_bytes > 0) {
+        root.set("embed_file_bytes", static_cast<int64_t>(embed_file_bytes));
+    }
     if (is_bailing()) {
         root.set("config", serialize_bailing_config(bailing_config));
     } else {
@@ -326,6 +329,11 @@ void HmqManifest::save_to_file(const std::filesystem::path& path) const {
             to.set("sb_offset", static_cast<int64_t>(t.sb_offset));
             to.set("sb_bytes", static_cast<int64_t>(t.sb_bytes));
             to.set("group_size", static_cast<int64_t>(t.group_size));
+        } else if (t.group_size > 0) {
+            to.set("group_size", static_cast<int64_t>(t.group_size));
+        }
+        if (t.rht_seed != 0u) {
+            to.set("rht_seed", static_cast<int64_t>(t.rht_seed));
         }
         if (t.delta_bytes > 0) {
             to.set("delta_file", t.delta_file);
@@ -363,6 +371,8 @@ HmqManifest HmqManifest::load_from_file(const std::filesystem::path& path) {
     if (qm == "6b8b") m.quant_mode = QuantMode::Affine6b8b;
     else if (qm == "8b") m.quant_mode = QuantMode::Affine8bAll;
     else if (qm == "4b") m.quant_mode = QuantMode::Affine4b;
+    else if (qm == "3b") m.quant_mode = QuantMode::Rht3b;
+    else if (qm == "2b3b") m.quant_mode = QuantMode::Rht2b3b;
     else throw std::runtime_error("Unknown quant_mode in manifest: " + qm);
 
     m.group_size = static_cast<uint32_t>(root.at("group_size").as_int());
@@ -372,6 +382,9 @@ HmqManifest HmqManifest::load_from_file(const std::filesystem::path& path) {
         m.delta_file_bytes = static_cast<uint64_t>(dfb->as_int());
     }
     m.ple_file_bytes = static_cast<uint64_t>(root.at("ple_file_bytes").as_int());
+    if (const auto* efb = root.find("embed_file_bytes")) {
+        m.embed_file_bytes = static_cast<uint64_t>(efb->as_int());
+    }
     if (m.is_bailing()) {
         m.bailing_config = deserialize_bailing_config(root.at("config"));
     } else {
@@ -394,6 +407,7 @@ HmqManifest HmqManifest::load_from_file(const std::filesystem::path& path) {
         if (const auto* sbo = to.find("sb_offset")) e.sb_offset = static_cast<uint64_t>(sbo->as_int());
         if (const auto* sbb = to.find("sb_bytes")) e.sb_bytes = static_cast<uint64_t>(sbb->as_int());
         if (const auto* gs = to.find("group_size")) e.group_size = static_cast<uint32_t>(gs->as_int());
+        if (const auto* rs = to.find("rht_seed")) e.rht_seed = static_cast<uint32_t>(rs->as_int());
         if (const auto* df = to.find("delta_file")) e.delta_file = df->as_string();
         if (const auto* dof = to.find("delta_offset")) e.delta_offset = static_cast<uint64_t>(dof->as_int());
         if (const auto* db = to.find("delta_bytes")) e.delta_bytes = static_cast<uint64_t>(db->as_int());

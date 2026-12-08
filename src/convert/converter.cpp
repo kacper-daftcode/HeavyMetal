@@ -72,18 +72,24 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
     }
     std::filesystem::create_directories(opts.dst_dir);
 
-    const Qwen4Config cfg = parse_qwen4_config_file(opts.src_dir / "config.json");
+    Qwen4Config cfg = parse_qwen4_config_file(opts.src_dir / "config.json");
+    if (opts.no_mtp) cfg.mtp_num_hidden_layers = 0;
+    if (opts.no_vision) cfg.vision_depth = 0;
 
     SafetensorsReader reader;
     reader.open(opts.src_dir);
     stats.source_tensor_count = reader.metadata().size();
 
-    auto plan = build_qwen4_conversion_plan(cfg, reader.metadata(), opts.mode, opts.head_bf16);
+    auto plan = build_qwen4_conversion_plan(
+        cfg, reader.metadata(), opts.mode, opts.head_bf16,
+        opts.ple_4b, opts.cpu_embed, opts.no_mtp, opts.no_vision
+    );
     stats.output_tensor_count = plan.size();
 
-    // Lay out exact aligned offsets for weights.hmq and ple.bin
+    // Lay out exact aligned offsets for weights.hmq, ple.bin, and optional embed.bin
     uint64_t weights_cursor = align_up(sizeof(HmqFileHeader), kTensorAlign);
     uint64_t ple_cursor = 0;
+    uint64_t embed_cursor = 0;
 
     HmqManifest manifest;
     manifest.format_version = kHmqFormatVersion;
@@ -95,6 +101,7 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
     manifest.tensors.reserve(plan.size());
 
     int ple_plan_idx = -1;
+    int embed_plan_idx = -1;
     for (size_t i = 0; i < plan.size(); ++i) {
         const auto& item = plan[i];
         uint64_t data_bytes = 0;
@@ -109,13 +116,20 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
         entry.shape = item.dst_shape;
         entry.data_bytes = data_bytes;
         entry.sb_bytes = sb_bytes;
-        entry.group_size = entry.is_quantized() ? kGroupSize : 0;
+        entry.group_size = (item.dst_dtype == DType::AFFINE4_G128)
+                               ? 128u
+                               : (entry.is_quantized() ? kGroupSize : 0u);
+        entry.rht_seed = item.rht_seed;
         entry.splits = item.splits;
 
         if (item.dst_file == "ple.bin") {
             ple_plan_idx = static_cast<int>(i);
             entry.data_offset = ple_cursor;
             ple_cursor = align_up(ple_cursor + data_bytes, kPageSize);
+        } else if (item.dst_file == "embed.bin") {
+            embed_plan_idx = static_cast<int>(i);
+            entry.data_offset = embed_cursor;
+            embed_cursor = align_up(embed_cursor + data_bytes, kPageSize);
         } else {
             weights_cursor = align_up(weights_cursor, kTensorAlign);
             entry.data_offset = weights_cursor;
@@ -131,19 +145,26 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
 
     const uint64_t total_weights_bytes = align_up(weights_cursor, kPageSize);
     const uint64_t total_ple_bytes = align_up(ple_cursor, kPageSize);
+    const uint64_t total_embed_bytes = align_up(embed_cursor, kPageSize);
     manifest.weights_file_bytes = total_weights_bytes;
     manifest.ple_file_bytes = total_ple_bytes;
+    manifest.embed_file_bytes = total_embed_bytes;
     stats.weights_bytes = total_weights_bytes;
     stats.ple_bytes = total_ple_bytes;
+    stats.embed_bytes = total_embed_bytes;
 
     const int nthreads = (opts.num_threads > 0)
                              ? opts.num_threads
                              : std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
 
     if (opts.verbose) {
-        std::printf("[HeavyMetal] Converting Qwen4-35B-A3B (%s%s) using %d CPU threads\n",
+        std::printf("[HeavyMetal] Converting Qwen4-35B-A3B (%s%s%s%s%s%s) using %d CPU threads\n",
                     quant_mode_name(opts.mode).data(),
                     opts.head_bf16 ? ", head=bf16" : ", head=8b",
+                    opts.ple_4b ? ", ple=4b" : ", ple=bf16",
+                    opts.cpu_embed ? ", embed=cpu_mmap" : "",
+                    opts.no_mtp ? ", no-mtp" : "",
+                    opts.no_vision ? ", no-vision" : "",
                     nthreads);
         std::printf("  Source tensors : %zu across %zu safetensors shards\n",
                     stats.source_tensor_count, reader.shard_count());
@@ -151,9 +172,15 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
         std::printf("  weights.hmq    : %.2f GiB (%llu B, 16 KiB page-aligned)\n",
                     static_cast<double>(total_weights_bytes) / (1024.0 * 1024.0 * 1024.0),
                     static_cast<unsigned long long>(total_weights_bytes));
-        std::printf("  ple.bin        : %.2f GiB (%llu B, lossless BF16)\n",
+        std::printf("  ple.bin        : %.2f GiB (%llu B, %s)\n",
                     static_cast<double>(total_ple_bytes) / (1024.0 * 1024.0 * 1024.0),
-                    static_cast<unsigned long long>(total_ple_bytes));
+                    static_cast<unsigned long long>(total_ple_bytes),
+                    opts.ple_4b ? "4-bit g=128 CPU mmap" : "lossless BF16");
+        if (total_embed_bytes > 0) {
+            std::printf("  embed.bin      : %.2f GiB (%llu B, lossless BF16 CPU mmap)\n",
+                        static_cast<double>(total_embed_bytes) / (1024.0 * 1024.0 * 1024.0),
+                        static_cast<unsigned long long>(total_embed_bytes));
+        }
         std::fflush(stdout);
     }
 
@@ -226,6 +253,7 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
     auto worker_fn = [&]() {
         std::vector<uint8_t> q_buf;
         std::vector<AffineScaleBias> sb_buf;
+        std::vector<bf16_t> sc_bf16_buf;
 
         while (true) {
             if (has_err.load(std::memory_order_acquire)) return;
@@ -247,30 +275,46 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
                     }
                     const size_t K = static_cast<size_t>(entry.shape.back());
                     const size_t groups_per_row = K / kGroupSize;
-                    const size_t grp_bytes = (entry.dtype == DType::AFFINE6_G64)
-                                                 ? kAffine6GroupBytes
-                                                 : kAffine8GroupBytes;
-                    const size_t out_q_bytes = ch.row_count * groups_per_row * grp_bytes;
-                    const size_t out_sb_count = ch.row_count * groups_per_row;
                     if ((ch.row_begin + ch.row_count) * K * sizeof(bf16_t) > tv.nbytes) {
                         throw std::runtime_error("Source tensor byte size too small for slice: " +
                                                  src_name);
                     }
-
-                    q_buf.resize(out_q_bytes);
-                    sb_buf.resize(out_sb_count);
-
                     const bf16_t* src_bf16 = reinterpret_cast<const bf16_t*>(tv.data) + ch.row_begin * K;
-                    if (entry.dtype == DType::AFFINE6_G64) {
-                        quantize_rows_affine6(src_bf16, ch.row_count, K, q_buf.data(), sb_buf.data());
-                    } else {
-                        quantize_rows_affine8(src_bf16, ch.row_count, K, q_buf.data(), sb_buf.data());
-                    }
+                    const size_t out_sb_count = ch.row_count * groups_per_row;
 
-                    const uint64_t q_off = entry.data_offset + ch.dst_row_offset * groups_per_row * grp_bytes;
-                    const uint64_t sb_off = entry.sb_offset + ch.dst_row_offset * groups_per_row * sizeof(AffineScaleBias);
-                    pwrite_all(wfd, q_buf.data(), out_q_bytes, q_off);
-                    pwrite_all(wfd, sb_buf.data(), out_sb_count * sizeof(AffineScaleBias), sb_off);
+                    if (entry.dtype == DType::RHT_LM3_G64 || entry.dtype == DType::RHT_LM2_G64) {
+                        const size_t grp_bytes = (entry.dtype == DType::RHT_LM3_G64)
+                                                     ? kRhtLm3GroupBytes
+                                                     : kAffine2GroupBytes;
+                        const size_t out_q_bytes = ch.row_count * groups_per_row * grp_bytes;
+                        q_buf.resize(out_q_bytes);
+                        sc_bf16_buf.resize(out_sb_count);
+                        if (entry.dtype == DType::RHT_LM3_G64) {
+                            quantize_rows_rht_lm3(src_bf16, ch.row_count, K, entry.rht_seed, q_buf.data(), sc_bf16_buf.data());
+                        } else {
+                            quantize_rows_rht_lm2(src_bf16, ch.row_count, K, entry.rht_seed, q_buf.data(), sc_bf16_buf.data());
+                        }
+                        const uint64_t q_off = entry.data_offset + ch.dst_row_offset * groups_per_row * grp_bytes;
+                        const uint64_t sb_off = entry.sb_offset + ch.dst_row_offset * groups_per_row * sizeof(bf16_t);
+                        pwrite_all(wfd, q_buf.data(), out_q_bytes, q_off);
+                        pwrite_all(wfd, sc_bf16_buf.data(), out_sb_count * sizeof(bf16_t), sb_off);
+                    } else {
+                        const size_t grp_bytes = (entry.dtype == DType::AFFINE6_G64)
+                                                     ? kAffine6GroupBytes
+                                                     : kAffine8GroupBytes;
+                        const size_t out_q_bytes = ch.row_count * groups_per_row * grp_bytes;
+                        q_buf.resize(out_q_bytes);
+                        sb_buf.resize(out_sb_count);
+                        if (entry.dtype == DType::AFFINE6_G64) {
+                            quantize_rows_affine6(src_bf16, ch.row_count, K, q_buf.data(), sb_buf.data());
+                        } else {
+                            quantize_rows_affine8(src_bf16, ch.row_count, K, q_buf.data(), sb_buf.data());
+                        }
+                        const uint64_t q_off = entry.data_offset + ch.dst_row_offset * groups_per_row * grp_bytes;
+                        const uint64_t sb_off = entry.sb_offset + ch.dst_row_offset * groups_per_row * sizeof(AffineScaleBias);
+                        pwrite_all(wfd, q_buf.data(), out_q_bytes, q_off);
+                        pwrite_all(wfd, sb_buf.data(), out_sb_count * sizeof(AffineScaleBias), sb_off);
+                    }
                 } else {
                     if (item.src_names.size() > 1) {
                         // Fused BF16 along axis 0
@@ -350,7 +394,29 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
         std::fflush(stdout);
     }
 
-    // Write ple.bin (128 lossless BF16 shards concatenated in order 0..127)
+    // Write optional CPU-mmap embed.bin (lossless BF16 token embeddings kept out of GPU RAM)
+    if (embed_plan_idx >= 0 && total_embed_bytes > 0) {
+        const auto& emb_item = plan[static_cast<size_t>(embed_plan_idx)];
+        const auto embed_path = opts.dst_dir / "embed.bin";
+        int efd = open_output_file(embed_path, total_embed_bytes);
+        try {
+            const TensorView tv = reader.get_tensor(emb_item.src_names[0]);
+            constexpr size_t kCopyBlock = 16 * 1024 * 1024;
+            size_t pos = 0;
+            while (pos < tv.nbytes) {
+                size_t n = std::min(kCopyBlock, tv.nbytes - pos);
+                pwrite_all(efd, tv.data + pos, n, pos);
+                pos += n;
+            }
+            reader.release_tensor_pages(emb_item.src_names[0]);
+        } catch (...) {
+            ::close(efd);
+            throw;
+        }
+        ::close(efd);
+    }
+
+    // Write ple.bin (128 shards: lossless BF16 or 4-bit AFFINE4_G128 68 B/row)
     const auto t_p0 = std::chrono::steady_clock::now();
     const auto ple_path = opts.dst_dir / "ple.bin";
     bool reuse_ple = false;
@@ -366,18 +432,24 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
 
     if (!reuse_ple && ple_plan_idx >= 0) {
         const auto& ple_item = plan[static_cast<size_t>(ple_plan_idx)];
+        const bool is_ple_q4 = (ple_item.dst_dtype == DType::AFFINE4_G128);
         int pfd = open_output_file(ple_path, total_ple_bytes);
 
-        // Precompute shard offsets in ple.bin
+        // Precompute shard byte offsets in ple.bin
         std::vector<uint64_t> shard_offsets(ple_item.src_names.size(), 0);
         uint64_t cur = 0;
         for (size_t s = 0; s < ple_item.src_names.size(); ++s) {
             shard_offsets[s] = cur;
-            cur += reader.get_tensor(ple_item.src_names[s]).nbytes;
+            const auto& tv = reader.get_tensor(ple_item.src_names[s]);
+            if (is_ple_q4) {
+                const uint64_t rows_s = tv.nbytes / (128u * sizeof(bf16_t));
+                cur += rows_s * kPleQ4RowBytes;
+            } else {
+                cur += tv.nbytes;
+            }
         }
 
-        // Copy shards in parallel using 4 I/O threads (optimal NVMe queue depth without thrashing)
-        const int io_threads = std::min(4, nthreads);
+        const int io_threads = is_ple_q4 ? std::min(12, nthreads) : std::min(4, nthreads);
         std::atomic<size_t> next_shard{0};
         std::atomic<size_t> done_shards{0};
         first_err = nullptr;
@@ -385,6 +457,7 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
 
         auto ple_worker = [&]() {
             constexpr size_t kCopyBlock = 16 * 1024 * 1024; // 16 MiB
+            std::vector<uint8_t> q4_buf;
             while (true) {
                 if (has_err.load(std::memory_order_acquire)) return;
                 size_t si = next_shard.fetch_add(1, std::memory_order_relaxed);
@@ -393,11 +466,28 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts) {
                     const std::string& sname = ple_item.src_names[si];
                     const TensorView tv = reader.get_tensor(sname);
                     uint64_t off = shard_offsets[si];
-                    size_t pos = 0;
-                    while (pos < tv.nbytes) {
-                        size_t n = std::min(kCopyBlock, tv.nbytes - pos);
-                        pwrite_all(pfd, tv.data + pos, n, off + pos);
-                        pos += n;
+                    if (is_ple_q4) {
+                        const size_t nrows = tv.nbytes / (128u * sizeof(bf16_t));
+                        const bf16_t* src_bf = reinterpret_cast<const bf16_t*>(tv.data);
+                        constexpr size_t kRowChunk = 65536u;
+                        q4_buf.resize(std::min(nrows, kRowChunk) * kPleQ4RowBytes);
+                        for (size_t r0 = 0; r0 < nrows; r0 += kRowChunk) {
+                            const size_t rc = std::min(kRowChunk, nrows - r0);
+                            for (size_t r = 0; r < rc; ++r) {
+                                quantize_affine4_row128(
+                                    src_bf + (r0 + r) * 128u,
+                                    q4_buf.data() + r * kPleQ4RowBytes
+                                );
+                            }
+                            pwrite_all(pfd, q4_buf.data(), rc * kPleQ4RowBytes, off + r0 * kPleQ4RowBytes);
+                        }
+                    } else {
+                        size_t pos = 0;
+                        while (pos < tv.nbytes) {
+                            size_t n = std::min(kCopyBlock, tv.nbytes - pos);
+                            pwrite_all(pfd, tv.data + pos, n, off + pos);
+                            pos += n;
+                        }
                     }
                     // Drop source shard from page cache right after copying
                     reader.release_tensor_pages(sname);

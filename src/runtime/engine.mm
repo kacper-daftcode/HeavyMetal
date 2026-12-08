@@ -3,6 +3,7 @@
 
 #include "hm/config.hpp"
 #include "hm/engine.hpp"
+#include "hm/quant_spec.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -370,6 +371,10 @@ struct Qwen4Engine::Impl {
 
     VisionEncoder& ensure_vision() {
         if (!vision_encoder) {
+            if (loader.manifest().config.vision_depth == 0) {
+                throw std::runtime_error(
+                    "Vision encoder weights are not present in this checkpoint (converted with --no-vision)");
+            }
             VisionEncoderConfig vcfg;
             if (!opts.vision_cache_dir.empty()) {
                 vcfg.cache.disk_cache_dir = opts.vision_cache_dir;
@@ -468,7 +473,9 @@ struct Qwen4Engine::Impl {
         const auto* mult = reinterpret_cast<const int64_t*>(ple.multipliers.data_cpu);
         const auto* vsizes = reinterpret_cast<const int64_t*>(ple.vocab_sizes.data_cpu);
         const auto* offs = reinterpret_cast<const int64_t*>(ple.offsets.data_cpu);
+        const bool ple_is_q4 = (ple.table.entry && ple.table.entry->dtype == DType::AFFINE4_G128);
         const auto* ple_tbl = reinterpret_cast<const bf16_t*>(ple.table.data_cpu);
+        const auto* ple_q4_tbl = reinterpret_cast<const uint8_t*>(ple.table.data_cpu);
         const uint64_t m0 = static_cast<uint64_t>(mult[0]);
         const uint64_t m1 = static_cast<uint64_t>(mult[1]);
         const uint64_t m2 = static_cast<uint64_t>(mult[2]);
@@ -500,13 +507,25 @@ struct Qwen4Engine::Impl {
                     int64_t rem = mixed % vs;
                     if (rem < 0) rem += vs;
                     row_idx[h] = static_cast<uint64_t>(rem + offs[h]);
-                    __builtin_prefetch(ple_tbl + row_idx[h] * 128ull, 0, 0);
-                    __builtin_prefetch(ple_tbl + row_idx[h] * 128ull + 64u, 0, 0);
+                    if (ple_is_q4) {
+                        __builtin_prefetch(ple_q4_tbl + row_idx[h] * uint64_t(kPleQ4RowBytes), 0, 0);
+                    } else {
+                        __builtin_prefetch(ple_tbl + row_idx[h] * 128ull, 0, 0);
+                        __builtin_prefetch(ple_tbl + row_idx[h] * 128ull + 64u, 0, 0);
+                    }
                 }
-                for (uint32_t h = 0; h < 16u; ++h) {
-                    std::memcpy(dst_row + size_t(h) * 128u,
-                                ple_tbl + row_idx[h] * 128ull,
-                                128u * sizeof(bf16_t));
+                if (ple_is_q4) {
+                    for (uint32_t h = 0; h < 16u; ++h) {
+                        dequantize_affine4_row128(
+                            ple_q4_tbl + row_idx[h] * uint64_t(kPleQ4RowBytes),
+                            dst_row + size_t(h) * 128u);
+                    }
+                } else {
+                    for (uint32_t h = 0; h < 16u; ++h) {
+                        std::memcpy(dst_row + size_t(h) * 128u,
+                                    ple_tbl + row_idx[h] * 128ull,
+                                    128u * sizeof(bf16_t));
+                    }
                 }
             }
         };
@@ -695,9 +714,9 @@ struct Qwen4Engine::Impl {
             }
         }
 
-        // Check whether this chunk contains <|image_pad|> tokens with vision embeddings to inject
-        bool cpu_embed_with_vision = false;
-        if (chunk_vision_embeds && chunk_vision_elems >= 2048u) {
+        // Check whether this chunk contains <|image_pad|> tokens or uses CPU-only mmap embed.bin
+        bool cpu_embed_with_vision = (embed_tokens.mtl_buffer_raw == nullptr);
+        if (!cpu_embed_with_vision && chunk_vision_embeds && chunk_vision_elems >= 2048u) {
             for (uint32_t m = 0; m < M; ++m) {
                 if (token_ids[m] == kImageTokenId) {
                     cpu_embed_with_vision = true;
@@ -713,7 +732,7 @@ struct Qwen4Engine::Impl {
             for (uint32_t m = 0; m < M; ++m) {
                 const bf16_t* src = nullptr;
                 const size_t vis_off = vis_idx * 2048u;
-                if (token_ids[m] == kImageTokenId &&
+                if (chunk_vision_embeds && token_ids[m] == kImageTokenId &&
                     vis_off < chunk_vision_elems &&
                     (chunk_vision_elems - vis_off) >= 2048u) {
                     src = chunk_vision_embeds + vis_off;

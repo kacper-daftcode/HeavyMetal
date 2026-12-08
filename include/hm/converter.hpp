@@ -13,6 +13,10 @@ struct ConvertOptions {
     QuantMode mode = QuantMode::Affine6b8b;
     bool head_bf16 = false;
     bool skip_ple = false; // If true and dst_dir/ple.bin already matches size, reuse it
+    bool ple_4b = false;   // Compress ple.bin to 4-bit AFFINE4_G128 (10.13 GiB vs 38.15 GiB, +0.001 KL)
+    bool cpu_embed = false; // Store embed_tokens in separate CPU-mmap embed.bin (saves 0.95 GiB GPU RAM)
+    bool no_mtp = false;    // Omit MTP3 draft weights (saves 0.65 GiB GPU RAM)
+    bool no_vision = false; // Omit Vision Tower weights (saves 0.83 GiB GPU RAM, text-only)
     bool include_lora = true; // For Edge0/BailingMoeV3: include Recover-LoRA adapter if present
     int num_threads = 0;   // 0 = auto (hardware_concurrency)
     bool verbose = true;
@@ -23,6 +27,7 @@ struct ConvertStats {
     size_t output_tensor_count = 0;
     uint64_t weights_bytes = 0;
     uint64_t ple_bytes = 0;
+    uint64_t embed_bytes = 0;
     double elapsed_weights_sec = 0.0;
     double elapsed_ple_sec = 0.0;
     double elapsed_total_sec = 0.0;

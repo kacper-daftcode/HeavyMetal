@@ -32,13 +32,15 @@ int main(int argc, char** argv) {
         loader.load(ctx, model_dir, true);
 
         const auto& m = loader.manifest();
-        std::printf("[HeavyMetal] Loaded %s (%s, group=%u, tensors=%zu) in %.2f ms | PLE GPU NoCopy=%s\n",
+        std::printf("[HeavyMetal] Loaded %s (%s, group=%u, tensors=%zu) in %.2f ms | PLE GPU NoCopy=%s | CPU embed.bin=%s | Vision=%s\n",
                     m.model_type.c_str(),
                     hm::quant_mode_name(m.quant_mode).data(),
                     m.group_size,
                     m.tensors.size(),
                     loader.last_load_ms(),
-                    loader.ple_gpu_mapped() ? "YES" : "NO");
+                    loader.ple_gpu_mapped() ? "YES" : "NO",
+                    m.embed_file_bytes > 0 ? "YES" : "NO",
+                    m.config.vision_depth > 0 ? "YES" : "NO");
 
         // Summarize bytes by role
         std::map<std::string, std::pair<size_t, uint64_t>> by_role;

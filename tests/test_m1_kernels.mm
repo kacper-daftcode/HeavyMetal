@@ -3116,6 +3116,272 @@ static void test_progressive_v2_kernels(const hm::MetalContext& ctx) {
     }
 }
 
+static void test_rht_lloydmax_moe_kernels(hm::MetalContext& ctx) {
+    std::printf("[M1 Test 6] RHT-64 + Lloyd-Max 3-bit / 2b3b Low-RAM MoE Kernels (GEMV + NAX i8)\n");
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
+    id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)ctx.mtl_queue_raw();
+    hm::KernelDispatcher kd(ctx);
+
+    std::mt19937 rng(314159);
+    std::normal_distribution<float> nd(0.0f, 0.35f);
+
+    // 6A. Verify hm_rht64_bf16 (out-of-place & in-place) against exact CPU rht_sign + fwht64_inplace
+    {
+        const uint32_t M = 17, K = 512;
+        const uint32_t seed = hm::rht_seed_for_layer(19);
+        std::vector<hm::bf16_t> src(size_t(M) * K);
+        for (auto& v : src) v = hm::float_to_bf16_rne(nd(rng));
+
+        std::vector<float> ref(size_t(M) * K);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t k0 = 0; k0 < K; k0 += 64u) {
+                float blk[64];
+                for (uint32_t i = 0; i < 64u; ++i) {
+                    blk[i] = hm::bf16_to_float(src[size_t(m) * K + k0 + i]) * hm::rht_sign(seed, k0 + i);
+                }
+                hm::fwht64_inplace(blk);
+                for (uint32_t i = 0; i < 64u; ++i) {
+                    ref[size_t(m) * K + k0 + i] = hm::bf16_to_float(hm::float_to_bf16_rne(blk[i]));
+                }
+            }
+        }
+
+        id<MTLBuffer> bSrc = make_buf(dev, src.data(), src.size() * 2u);
+        id<MTLBuffer> bDst = make_buf(dev, nullptr, src.size() * 2u);
+        id<MTLBuffer> bInplace = make_buf(dev, src.data(), src.size() * 2u);
+        struct Rht64Args { uint32_t num_rows, K, seed, _pad; } a{M, K, seed, 0u};
+
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_rht64_bf16");
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:bSrc offset:0 atIndex:0];
+        [enc setBuffer:bDst offset:0 atIndex:1];
+        [enc setBytes:&a length:sizeof(a) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(K >> 6u, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+        [enc setBuffer:bInplace offset:0 atIndex:0];
+        [enc setBuffer:bInplace offset:0 atIndex:1];
+        [enc setBytes:&a length:sizeof(a) atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(K >> 6u, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+
+        const auto* dp = static_cast<const hm::bf16_t*>([bDst contents]);
+        const auto* ip = static_cast<const hm::bf16_t*>([bInplace contents]);
+        std::vector<float> got_oop(ref.size()), got_inp(ref.size());
+        for (size_t i = 0; i < ref.size(); ++i) {
+            got_oop[i] = hm::bf16_to_float(dp[i]);
+            got_inp[i] = hm::bf16_to_float(ip[i]);
+        }
+        CHECK_COS("hm_rht64_bf16 out-of-place vs CPU", ref, got_oop, 0.99999);
+        CHECK_COS("hm_rht64_bf16 in-place vs CPU", ref, got_inp, 0.99999);
+    }
+
+    // 6B. End-to-end 5-stage MoE parity for BOTH 3b (LM3+LM3) and 2b3b (LM2 gate_up + LM3 down)
+    //     across M=1 (GEMV cnt=1), M=4 (GEMV cnt>1), M=16 (GEMV + NAX BM=16), M=48 (GEMV + NAX BM=64)!
+    for (bool mixed_2b3b : {false, true}) {
+        const uint32_t E = 32, H = 512, I = 128;
+        const uint32_t seed = hm::rht_seed_for_layer(mixed_2b3b ? 11u : 5u);
+        const hm::DType gu_dt = mixed_2b3b ? hm::DType::RHT_LM2_G64 : hm::DType::RHT_LM3_G64;
+        const hm::DType dn_dt = hm::DType::RHT_LM3_G64;
+        const size_t gu_grp_b = mixed_2b3b ? hm::kAffine2GroupBytes : hm::kRhtLm3GroupBytes;
+        const size_t dn_grp_b = hm::kRhtLm3GroupBytes;
+
+        std::vector<hm::bf16_t> W_gate_bf(size_t(E) * H), W_sg_bf(H);
+        std::vector<hm::bf16_t> W_gu_bf(size_t(E) * 2u * I * H);
+        std::vector<hm::bf16_t> W_dn_bf(size_t(E) * H * I);
+        for (auto& v : W_gate_bf) v = hm::float_to_bf16_rne(nd(rng) * 0.25f);
+        for (auto& v : W_sg_bf) v = hm::float_to_bf16_rne(nd(rng) * 0.25f);
+        for (auto& v : W_gu_bf) v = hm::float_to_bf16_rne(nd(rng) * 0.25f);
+        for (auto& v : W_dn_bf) v = hm::float_to_bf16_rne(nd(rng) * 0.25f);
+
+        const size_t gu_rows = size_t(E) * 2u * I;
+        const size_t dn_rows = size_t(E) * H;
+        const size_t gu_n_grp = H / 64u;
+        const size_t dn_n_grp = I / 64u;
+
+        std::vector<uint8_t> gu_q(gu_rows * gu_n_grp * gu_grp_b);
+        std::vector<hm::bf16_t> gu_sc(gu_rows * gu_n_grp);
+        std::vector<uint8_t> dn_q(dn_rows * dn_n_grp * dn_grp_b);
+        std::vector<hm::bf16_t> dn_sc(dn_rows * dn_n_grp);
+
+        if (mixed_2b3b) {
+            hm::quantize_rows_rht_lm2(W_gu_bf.data(), gu_rows, H, seed, gu_q.data(), gu_sc.data());
+        } else {
+            hm::quantize_rows_rht_lm3(W_gu_bf.data(), gu_rows, H, seed, gu_q.data(), gu_sc.data());
+        }
+        hm::quantize_rows_rht_lm3(W_dn_bf.data(), dn_rows, I, seed, dn_q.data(), dn_sc.data());
+
+        // Dequantized rotated-domain float weights for exact CPU reference
+        std::vector<float> gu_rot_ref(gu_rows * H);
+        for (size_t r = 0; r < gu_rows; ++r) {
+            for (size_t g = 0; g < gu_n_grp; ++g) {
+                const size_t gi = r * gu_n_grp + g;
+                if (mixed_2b3b) {
+                    hm::dequantize_rht_lm2_group_rot(gu_q.data() + gi * gu_grp_b, gu_sc[gi], gu_rot_ref.data() + r * H + g * 64u);
+                } else {
+                    hm::dequantize_rht_lm3_group_rot(gu_q.data() + gi * gu_grp_b, gu_sc[gi], gu_rot_ref.data() + r * H + g * 64u);
+                }
+            }
+        }
+        std::vector<float> dn_rot_ref(dn_rows * I);
+        for (size_t r = 0; r < dn_rows; ++r) {
+            for (size_t g = 0; g < dn_n_grp; ++g) {
+                const size_t gi = r * dn_n_grp + g;
+                hm::dequantize_rht_lm3_group_rot(dn_q.data() + gi * dn_grp_b, dn_sc[gi], dn_rot_ref.data() + r * I + g * 64u);
+            }
+        }
+
+        auto pack_buf = [&](const std::vector<uint8_t>& qbytes, const std::vector<hm::bf16_t>& sc, uint64_t& sb_off_out) {
+            const uint64_t sbo = (qbytes.size() + 63ull) & ~63ull;
+            sb_off_out = sbo;
+            std::vector<uint8_t> combined(sbo + sc.size() * sizeof(hm::bf16_t), 0);
+            std::memcpy(combined.data(), qbytes.data(), qbytes.size());
+            std::memcpy(combined.data() + sbo, sc.data(), sc.size() * sizeof(hm::bf16_t));
+            return make_buf(dev, combined.data(), combined.size());
+        };
+        uint64_t gu_sbo = 0, dn_sbo = 0;
+        id<MTLBuffer> bGu = pack_buf(gu_q, gu_sc, gu_sbo);
+        id<MTLBuffer> bDn = pack_buf(dn_q, dn_sc, dn_sbo);
+        id<MTLBuffer> bGate = make_buf(dev, W_gate_bf.data(), W_gate_bf.size() * 2u);
+        id<MTLBuffer> bSg = make_buf(dev, W_sg_bf.data(), W_sg_bf.size() * 2u);
+
+        hm::HmqTensorEntry e_gate, e_sg, e_gu, e_dn;
+        e_gate.dtype = hm::DType::BF16; e_gate.shape = {E, H};
+        e_sg.dtype = hm::DType::BF16; e_sg.shape = {1, H};
+        e_gu.dtype = gu_dt; e_gu.shape = {E, 2u * I, H}; e_gu.rht_seed = seed;
+        e_dn.dtype = dn_dt; e_dn.shape = {E, H, I}; e_dn.rht_seed = seed;
+
+        auto make_lt = [](const hm::HmqTensorEntry* e, id<MTLBuffer> b, uint64_t sbo) {
+            hm::LoadedTensor t;
+            t.entry = e;
+            t.mtl_buffer_raw = (__bridge void*)b;
+            t.data_offset = 0;
+            t.sb_offset = sbo;
+            return t;
+        };
+        hm::LoadedTensor t_gate = make_lt(&e_gate, bGate, 0);
+        hm::LoadedTensor t_sg = make_lt(&e_sg, bSg, 0);
+        hm::LoadedTensor t_gu = make_lt(&e_gu, bGu, gu_sbo);
+        hm::LoadedTensor t_dn = make_lt(&e_dn, bDn, dn_sbo);
+
+        auto cpu_rht_vec = [&](const std::vector<float>& in, uint32_t dim) {
+            std::vector<float> out(dim);
+            for (uint32_t k0 = 0; k0 < dim; k0 += 64u) {
+                float blk[64];
+                for (uint32_t i = 0; i < 64u; ++i) blk[i] = in[k0 + i] * hm::rht_sign(seed, k0 + i);
+                hm::fwht64_inplace(blk);
+                for (uint32_t i = 0; i < 64u; ++i) out[k0 + i] = hm::bf16_to_float(hm::float_to_bf16_rne(blk[i]));
+            }
+            return out;
+        };
+
+        for (uint32_t M : {1u, 4u, 16u, 48u}) {
+            std::vector<hm::bf16_t> X(size_t(M) * H), Sh(size_t(M) * H);
+            for (auto& v : X) v = hm::float_to_bf16_rne(nd(rng));
+            for (auto& v : Sh) v = hm::float_to_bf16_rne(nd(rng));
+
+            // Exact CPU reference
+            std::vector<float> ref(size_t(M) * H, 0.0f);
+            for (uint32_t m = 0; m < M; ++m) {
+                std::vector<float> xv(H);
+                for (uint32_t k = 0; k < H; ++k) xv[k] = hm::bf16_to_float(X[size_t(m) * H + k]);
+                std::vector<float> xrot = cpu_rht_vec(xv, H);
+
+                std::vector<float> logits(E);
+                float max_l = -1e30f;
+                for (uint32_t e = 0; e < E; ++e) {
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < H; ++k) acc += xv[k] * hm::bf16_to_float(W_gate_bf[size_t(e) * H + k]);
+                    logits[e] = acc;
+                    max_l = std::max(max_l, acc);
+                }
+                float sum_e = 0.0f;
+                std::vector<float> probs(E);
+                for (uint32_t e = 0; e < E; ++e) { probs[e] = std::exp(logits[e] - max_l); sum_e += probs[e]; }
+                for (uint32_t e = 0; e < E; ++e) probs[e] /= sum_e;
+                std::vector<uint32_t> order(E);
+                std::iota(order.begin(), order.end(), 0u);
+                std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return probs[a] > probs[b]; });
+                float wsum = 0.0f;
+                for (uint32_t r = 0; r < 8u; ++r) wsum += probs[order[r]];
+                float sg_dot = 0.0f;
+                for (uint32_t k = 0; k < H; ++k) sg_dot += xv[k] * hm::bf16_to_float(W_sg_bf[k]);
+                const float sg = cpu_sigmoid(sg_dot);
+
+                for (uint32_t r = 0; r < 8u; ++r) {
+                    const uint32_t e = order[r];
+                    const float rw = probs[e] / wsum;
+                    std::vector<float> mid(I);
+                    for (uint32_t j = 0; j < I; ++j) {
+                        float gv = 0.0f, uv = 0.0f;
+                        const float* wg = gu_rot_ref.data() + (size_t(e) * 2u * I + j) * H;
+                        const float* wu = gu_rot_ref.data() + (size_t(e) * 2u * I + I + j) * H;
+                        for (uint32_t k = 0; k < H; ++k) { gv += xrot[k] * wg[k]; uv += xrot[k] * wu[k]; }
+                        mid[j] = hm::bf16_to_float(hm::float_to_bf16_rne(cpu_silu(gv) * uv));
+                    }
+                    std::vector<float> mrot = cpu_rht_vec(mid, I);
+                    for (uint32_t d = 0; d < H; ++d) {
+                        float acc = 0.0f;
+                        const float* wd = dn_rot_ref.data() + (size_t(e) * H + d) * I;
+                        for (uint32_t j = 0; j < I; ++j) acc += mrot[j] * wd[j];
+                        ref[size_t(m) * H + d] += acc * rw;
+                    }
+                }
+                for (uint32_t d = 0; d < H; ++d) {
+                    ref[size_t(m) * H + d] += sg * hm::bf16_to_float(Sh[size_t(m) * H + d]);
+                }
+            }
+
+            id<MTLBuffer> bX = make_buf(dev, X.data(), X.size() * 2u);
+            id<MTLBuffer> bSh = make_buf(dev, Sh.data(), Sh.size() * 2u);
+            id<MTLBuffer> bLogits = make_buf(dev, nullptr, M * E * 4u);
+            id<MTLBuffer> bTopkIds = make_buf(dev, nullptr, M * 8u * 2u);
+            id<MTLBuffer> bTopkW = make_buf(dev, nullptr, M * 8u * 4u);
+            id<MTLBuffer> bSgOut = make_buf(dev, nullptr, M * 4u);
+            id<MTLBuffer> bOffsets = make_buf(dev, nullptr, 257u * 4u);
+            id<MTLBuffer> bSortedSlot = make_buf(dev, nullptr, M * 8u * 4u);
+            id<MTLBuffer> bSortedW = make_buf(dev, nullptr, M * 8u * 4u);
+            id<MTLBuffer> bActGemv = make_buf(dev, nullptr, 256u * 4u);
+            id<MTLBuffer> bActNax = make_buf(dev, nullptr, 256u * 4u);
+            id<MTLBuffer> bIndirect = make_buf(dev, nullptr, 12u * 4u);
+            id<MTLBuffer> bMid = make_buf(dev, nullptr, M * 8u * I * 2u);
+            id<MTLBuffer> bSlotOut = make_buf(dev, nullptr, M * 8u * H * 2u);
+            id<MTLBuffer> bY = make_buf(dev, nullptr, M * H * 2u);
+            hm::MoeScratchBuffers sc{
+                (__bridge void*)bLogits, (__bridge void*)bTopkIds, (__bridge void*)bTopkW,
+                (__bridge void*)bSgOut, (__bridge void*)bOffsets, (__bridge void*)bSortedSlot,
+                (__bridge void*)bSortedW, (__bridge void*)bActGemv, (__bridge void*)bActNax,
+                (__bridge void*)bIndirect, (__bridge void*)bMid, (__bridge void*)bSlotOut
+            };
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            kd.encode_moe_block((__bridge void*)enc, (__bridge void*)bX, 0,
+                                t_gate, t_sg, t_gu, t_dn,
+                                (__bridge void*)bSh, 0, (__bridge void*)bY, 0,
+                                sc, M, H, I, E, /*nax_thresh=*/4u, 8u, hm::ModelProfile::Full);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                std::fprintf(stderr, "FAILED RHT MoE CB (mixed=%d, M=%u)!\n", mixed_2b3b ? 1 : 0, M);
+                std::exit(1);
+            }
+            const auto* yp = static_cast<const hm::bf16_t*>([bY contents]);
+            std::vector<float> got(size_t(M) * H);
+            for (size_t i = 0; i < got.size(); ++i) got[i] = hm::bf16_to_float(yp[i]);
+
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "RHT-LM MoE %s (M=%u, nax_thresh=4)",
+                          mixed_2b3b ? "2b3b" : "3b", M);
+            CHECK_COS(lbl, ref, got, (M >= 4u) ? 0.9985 : 0.9999);
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     bool do_bench = false;
     std::string model_dir;
@@ -3145,6 +3411,7 @@ int main(int argc, char** argv) {
         test_engine3_hc_fused(ctx);
         test_engine3_gdn_wy_prefill(ctx);
         test_progressive_v2_kernels(ctx);
+        test_rht_lloydmax_moe_kernels(ctx);
         std::printf("[test_m1_kernels] ALL ACCURACY TESTS PASSED!\n");
 
         if (do_bench) {

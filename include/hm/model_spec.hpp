@@ -20,11 +20,12 @@ struct SourceTensorMeta {
 struct ConversionItem {
     std::string dst_name;
     std::string role;
-    std::string dst_file; // "weights.hmq" or "ple.bin"
+    std::string dst_file; // "weights.hmq", "ple.bin", or "embed.bin"
     DType dst_dtype = DType::BF16;
     std::vector<int64_t> dst_shape;
     std::vector<std::string> src_names; // 1 for single tensor, >1 for Shared-X / PLE concat
     std::vector<HmqSplitInfo> splits;   // Populated when src_names.size() > 1 (non-PLE)
+    uint32_t rht_seed = 0;              // Non-zero for RHT_LM3_G64 / RHT_LM2_G64
 };
 
 // Build the complete, deterministic conversion plan for Qwen4-35B-A3B.
@@ -33,7 +34,11 @@ std::vector<ConversionItem> build_qwen4_conversion_plan(
     const Qwen4Config& cfg,
     const std::unordered_map<std::string, SourceTensorMeta>& src_tensors,
     QuantMode mode,
-    bool head_bf16 = false
+    bool head_bf16 = false,
+    bool ple_4b = false,
+    bool cpu_embed = false,
+    bool no_mtp = false,
+    bool no_vision = false
 );
 
 // Compute exact byte sizes for a tensor's quantized/raw payload and scale/bias table.

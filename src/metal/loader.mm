@@ -127,6 +127,7 @@ struct HmqModelLoader::Impl {
     MappedRegion weights_region; // weights.hmq (v1) or weights_base.hmq (v2)
     MappedRegion delta_region;   // weights_delta.hmq (v2 only)
     MappedRegion ple_region;
+    MappedRegion embed_region;   // Optional CPU-only mmap embed.bin (0 B GPU RAM!)
     double last_load_ms = 0.0;
 };
 
@@ -137,6 +138,7 @@ void HmqModelLoader::unload() {
     impl_->weights_region.release();
     impl_->delta_region.release();
     impl_->ple_region.release();
+    impl_->embed_region.release();
     impl_->manifest = HmqManifest{};
     impl_->last_load_ms = 0.0;
 }
@@ -194,6 +196,14 @@ void HmqModelLoader::load(
             map_file_nocopy(device, ple_path,
                             impl_->manifest.ple_file_bytes, ple_gpu_nocopy, false, impl_->ple_region);
         }
+
+        // Map optional embed.bin as pure CPU-only mmap (0 B GPU RAM)
+        const auto embed_path = model_dir / "embed.bin";
+        if (impl_->manifest.embed_file_bytes > 0 && std::filesystem::exists(embed_path)) {
+            map_file_nocopy(device, embed_path,
+                            impl_->manifest.embed_file_bytes, /*create_gpu_buffer=*/false,
+                            /*require_gpu_buffer=*/false, impl_->embed_region);
+        }
     }
 
     const auto t1 = std::chrono::steady_clock::now();
@@ -225,7 +235,9 @@ LoadedTensor HmqModelLoader::get_tensor(const std::string& name) const {
     if (!e) {
         throw std::runtime_error("Tensor not found in HMQ manifest: " + name);
     }
-    const MappedRegion& reg = (e->file == "ple.bin") ? impl_->ple_region : impl_->weights_region;
+    const MappedRegion& reg = (e->file == "ple.bin")   ? impl_->ple_region
+                            : (e->file == "embed.bin") ? impl_->embed_region
+                                                       : impl_->weights_region;
     if (!reg.addr) {
         throw std::runtime_error("Backing file not mapped for tensor: " + name + " (" + e->file + ")");
     }
@@ -267,19 +279,32 @@ size_t HmqModelLoader::verify_tensor_gpu_vs_cpu(
     const size_t rows = std::min(total_rows, max_rows);
     const size_t groups_per_row = K / kGroupSize;
     const uint32_t num_groups = static_cast<uint32_t>(rows * groups_per_row);
-    const size_t grp_bytes = (e.dtype == DType::AFFINE6_G64)
-                                 ? kAffine6GroupBytes
-                                 : ((e.dtype == DType::AFFINE4_G64 || e.is_progressive())
-                                        ? kAffine4GroupBytes
-                                        : kAffine8GroupBytes);
+    const size_t grp_bytes = (e.dtype == DType::RHT_LM3_G64)
+                                 ? kRhtLm3GroupBytes
+                                 : (e.dtype == DType::RHT_LM2_G64)
+                                       ? kAffine2GroupBytes
+                                       : (e.dtype == DType::AFFINE6_G64)
+                                             ? kAffine6GroupBytes
+                                             : ((e.dtype == DType::AFFINE4_G64 || e.is_progressive())
+                                                    ? kAffine4GroupBytes
+                                                    : kAffine8GroupBytes);
     const size_t delta_grp_bytes = (e.dtype == DType::AFFINE6_PROG_G64)
                                        ? kAffine2GroupBytes
                                        : kAffine4GroupBytes;
 
     // CPU reference dequantization
     std::vector<bf16_t> cpu_out(rows * K);
+    const auto* sc_bf16_cpu = reinterpret_cast<const bf16_t*>(lt.sb_cpu);
     for (size_t g = 0; g < num_groups; ++g) {
-        if (e.dtype == DType::AFFINE4_G64) {
+        if (e.dtype == DType::RHT_LM3_G64) {
+            float tmp[64];
+            dequantize_rht_lm3_group_rot(lt.data_cpu + g * grp_bytes, sc_bf16_cpu[g], tmp);
+            for (int i = 0; i < 64; ++i) cpu_out[g * kGroupSize + i] = float_to_bf16_rne(tmp[i]);
+        } else if (e.dtype == DType::RHT_LM2_G64) {
+            float tmp[64];
+            dequantize_rht_lm2_group_rot(lt.data_cpu + g * grp_bytes, sc_bf16_cpu[g], tmp);
+            for (int i = 0; i < 64; ++i) cpu_out[g * kGroupSize + i] = float_to_bf16_rne(tmp[i]);
+        } else if (e.dtype == DType::AFFINE4_G64) {
             dequantize_affine4_group(lt.data_cpu + g * grp_bytes, lt.sb_cpu[g], cpu_out.data() + g * kGroupSize);
         } else if (e.dtype == DType::AFFINE6_G64) {
             dequantize_affine6_group(lt.data_cpu + g * grp_bytes, lt.sb_cpu[g], cpu_out.data() + g * kGroupSize);
@@ -300,7 +325,9 @@ size_t HmqModelLoader::verify_tensor_gpu_vs_cpu(
         id<MTLDevice> device = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx.mtl_queue_raw();
         std::string kname;
-        if (e.dtype == DType::AFFINE4_G64) kname = "hm_dequant_affine4_g64";
+        if (e.dtype == DType::RHT_LM3_G64) kname = "hm_dequant_rht_lm3_g64";
+        else if (e.dtype == DType::RHT_LM2_G64) kname = "hm_dequant_rht_lm2_g64";
+        else if (e.dtype == DType::AFFINE4_G64) kname = "hm_dequant_affine4_g64";
         else if (e.dtype == DType::AFFINE6_G64) kname = "hm_dequant_affine6_g64";
         else if (e.dtype == DType::AFFINE8_G64) kname = "hm_dequant_affine8_g64";
         else if (e.dtype == DType::AFFINE6_PROG_G64) kname = "hm_dequant_affine6_prog_g64";
