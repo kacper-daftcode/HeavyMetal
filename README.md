@@ -67,21 +67,27 @@ cmake --install build --prefix ~/.local
 
 > All **18/18** CTest suites pass cleanly on a fresh checkout without any downloaded weights (checkpoint-specific tests skip automatically unless `HM_TEST_QWEN4_DIR` / `HM_TEST_EDGE0_DIR` are set).
 
-### 2. Pull or Convert Models
+### 2. Pull Pre-Packaged HMQ Models (Zero BF16 Download)
 
 ```bash
-# Pull Edge0-8B-A1B (4.2 GB MLX-4b -> auto-repack to HMQ v1 + BLAKE3 checksums + register)
+# Edge0-8B-A1B (4.17 GiB HMQ v1 4-bit + BLAKE3 verification -> auto-registers)
 hm pull edge0
 
-# Or convert a local HuggingFace BF16 / MLX-4b checkpoint into HMQ
+# Qwen4-35B-A3B Progressive HMQ v2 (Full 6b/8b + Lite sharing +0 B extra RAM)
+hm pull qwen4
+
+# Or Lite-only on 64 GB Macs (skips 8.6 GiB weights_delta.hmq)
+hm pull qwen4-lite
+
+# Or convert any local HuggingFace BF16 / MLX-4b checkpoint into HMQ
 hm convert --src /path/to/Qwen4-35B-A3B --dst ~/Models/Qwen4-35B-A3B-HMQ --mode 6b8b
 hm convert --src ~/Models/Qwen4-35B-A3B-HMQ --dst ~/Models/Qwen4-35B-A3B-HMQ-v2 --repack-v2
-
-# Scan existing HMQ directories and generate ~/.config/heavymetal/config.json
 hm init --models-dir ~/Models
 ```
 
-> **Note on `hm pull qwen4`:** The built-in `qwen4` / `qwen4-lite` aliases currently point to upstream `Qwen/Qwen4-35B-A3B` (BF16). If you host a pre-converted HMQ v2 repository on HuggingFace (`manifest.json` + `weights_base.hmq` + `weights_delta.hmq` + `ple.bin`), you can pull it directly with `hm pull <org>/<repo>` (add `--lite-only` to skip `weights_delta.hmq`).
+Pre-converted HMQ checkpoints with BLAKE3 checksums are hosted on Hugging Face:
+- [`thepiratelab/Edge0-8B-A1B-HMQ`](https://huggingface.co/thepiratelab/Edge0-8B-A1B-HMQ) (`4.17 GiB`, HMQ v1 4-bit)
+- [`thepiratelab/Qwen4-35B-A3B-HMQ-v2`](https://huggingface.co/thepiratelab/Qwen4-35B-A3B-HMQ-v2) (`67.6 GiB`, Progressive HMQ v2 `6b/8b`, supports `--lite-only`)
 
 ### 3. Run as a macOS System Service
 
@@ -156,9 +162,10 @@ curl -s http://localhost:8080/v1/decide \
   -H "Content-Type: application/json" \
   -d '{
     "model": "auto",
+    "policy": "Interrupt ONLY for prod outages, security leaks, or urgent live messages.",
     "context": "PagerDuty ALERT: Production Postgres primary disk at 99.4%, writes failing.",
-    "calibrate": "prior",
-    "escalate_below": 0.75,
+    "calibrate": "permute",
+    "escalate_below": 0.80,
     "decisions": [
       {"id": "interrupt_user", "type": "noul",   "question": "Immediately interrupt the user?"},
       {"id": "category",       "type": "choice", "question": "Event type", "options": ["outage", "promo", "social", "newsletter"]},

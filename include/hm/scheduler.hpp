@@ -61,7 +61,7 @@ struct RequestCompletionStats {
 using TokenDeltaCallback = std::function<void(int32_t token_id, bool finished, FinishReason reason)>;
 using PrefixMatchCallback = std::function<void(uint32_t prefix_matched_tokens, bool hit_l1, bool hit_l2)>;
 using CompletionStatsCallback = std::function<void(const RequestCompletionStats&)>;
-using DecisionLogitsCallback = std::function<void(std::vector<float> candidate_logits, uint32_t cached_tokens)>;
+using DecisionLogitsCallback = std::function<void(std::vector<float> candidate_logits, uint32_t cached_tokens, float label_mass)>;
 using LogitMaskCallback = std::function<void(float* logits, size_t row_vocab, const int32_t* id_map)>;
 using TokenAcceptedCallback = std::function<void(int32_t token_id)>;
 
@@ -482,6 +482,7 @@ private:
         DecisionLogitsCallback cb;
         std::vector<float> logits;
         uint32_t cached_tokens = 0;
+        float label_mass = -1.0f;
     };
 
     static bool is_stop_token(const SamplingParams& p, int32_t tok) noexcept;

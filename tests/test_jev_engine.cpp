@@ -385,16 +385,20 @@ void test_shared_prefix_invariance_and_prompts() {
     CHECK(p0_fwd.context_prefix.ends_with("\n\n"));
     CHECK(p0_fwd.context_prefix.find(req.context) != std::string::npos);
 
-    // Question suffixes end cleanly on "Answer:\n" and differ per decision
-    CHECK(p0_fwd.question_suffix.ends_with("Answer:\n"));
-    CHECK(p1_fwd.question_suffix.ends_with("Answer:\n"));
-    CHECK(p2_fwd.question_suffix.ends_with("Answer:\n"));
+    // Question suffixes end cleanly on a newline and differ per decision/permutation
+    CHECK(p0_fwd.question_suffix.ends_with("Reply with ONLY Yes or No.\n"));
+    CHECK(p0_rev.question_suffix.ends_with("Reply with ONLY No or Yes.\n"));
+    CHECK(p0_fwd.option_labels == (std::vector<std::string>{"Yes", "No"}));
+    CHECK(p0_rev.option_labels == (std::vector<std::string>{"No", "Yes"}));
+    CHECK(p1_fwd.question_suffix.ends_with("Reply with ONLY one letter (A-P).\n"));
+    CHECK(p2_fwd.question_suffix.ends_with("Reply with ONLY a single digit from 1 to 5.\n"));
+    CHECK(p2_fwd.option_labels == (std::vector<std::string>{"1", "2", "3", "4", "5"}));
     CHECK(p0_fwd.question_suffix != p1_fwd.question_suffix);
     CHECK(p0_fwd.question_suffix != p0_rev.question_suffix);
 
-    // Verify 16 single-token ASCII labels "1".."9","A".."G"
+    // Verify 16 single-token uppercase letter labels "A".."P"
     const std::vector<std::string> expected_labels = {
-        "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F", "G"
+        "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P"
     };
     CHECK(p1_fwd.option_labels == expected_labels);
     CHECK(p1_rev.option_labels == expected_labels);
@@ -404,9 +408,17 @@ void test_shared_prefix_invariance_and_prompts() {
         CHECK_EQ(p1_fwd.perm_to_orig[i], i);
         CHECK_EQ(p1_rev.perm_to_orig[i], 15u - i);
     }
-    CHECK(p1_fwd.question_suffix.find("[G] cat_15\n") != std::string::npos);
-    CHECK(p1_rev.question_suffix.find("[1] cat_15\n") != std::string::npos);
-    CHECK(p1_rev.question_suffix.find("[G] cat_0\n") != std::string::npos);
+    CHECK(p1_fwd.question_suffix.find("P) cat_15\n") != std::string::npos);
+    CHECK(p1_rev.question_suffix.find("A) cat_15\n") != std::string::npos);
+    CHECK(p1_rev.question_suffix.find("P) cat_0\n") != std::string::npos);
+
+    // Optional policy is embedded in shared context_prefix and hashed into prior key
+    hm::JevDecisionRequest req_pol = req;
+    req_pol.policy = "Allow read-only commands; block destructive deletes.";
+    const auto pp_pol = hm::build_jev_prompt_parts(req_pol, d_noul, false);
+    CHECK(pp_pol.context_prefix.find("Policy:\nAllow read-only commands") != std::string::npos);
+    CHECK(hm::compute_prior_cache_key("edge0", d_noul, false, req_pol.policy) !=
+          hm::compute_prior_cache_key("edge0", d_noul, false, ""));
 
     // Prior prompt uses "(none)" placeholder and matches question_suffix identically
     const auto prior_p0 = hm::build_jev_prior_prompt_parts(d_noul, false);
@@ -530,8 +542,9 @@ void test_pmi_prior_calibration_and_cache() {
     CHECK_EQ(resp_none.results[0].value.as_string(), std::string("safe"));
     CHECK(resp_none.results[0].confidence > 0.94);
 
-    // 2) With Prior calibration (cold cache): computes prior once, debias fixes argmax -> "phishing"
+    // 2) With Prior calibration (cold cache, alpha=1.0): computes prior once, debias fixes argmax -> "phishing"
     req.calibrate = hm::JevCalibrationMode::Prior;
+    req.prior_alpha = 1.0f;
     const auto resp_prior_1 = hm::evaluate_jev_request(req, "edge0-12b-a2b", "", cache, mock_score);
     CHECK_EQ(prior_calls, 1);
     CHECK_EQ(ctx_calls, 2);
@@ -630,7 +643,7 @@ void test_permute_calibration_eliminates_positional_bias() {
         CHECK_EQ(labels.size(), 3u);
         std::vector<float> logits(3, 0.0f);
         for (size_t i = 0; i < 3; ++i) {
-            const std::string marker = "[" + labels[i] + "] ";
+            const std::string marker = labels[i] + ") ";
             const size_t pos = suffix.find(marker);
             CHECK(pos != std::string::npos);
             const size_t start = pos + marker.size();

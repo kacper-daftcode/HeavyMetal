@@ -13,13 +13,13 @@ namespace hm {
 namespace {
 
 constexpr char kOptionLabelChars[kJevMaxOptions] = {
-    '1', '2', '3', '4', '5', '6', '7', '8', '9',
-    'A', 'B', 'C', 'D', 'E', 'F', 'G'
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H',
+    'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P'
 };
 
-constexpr std::string_view kPriorHashDomain = "hm.jev.prior.v1";
+constexpr std::string_view kPriorHashDomain = "hm.jev.prior.v2";
 constexpr std::string_view kPrefixInstruction =
-    "You are a calibrated decision engine. Read the context and reply with ONLY the single option label.\n\nContext:\n";
+    "You are a precise decision engine. Read the context carefully and follow the exact output format.\n\n";
 
 inline char to_lower_ascii_ch(char c) noexcept {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
@@ -201,28 +201,56 @@ JevPromptParts build_prompt_parts_with_prefix(
     suffix += dec.question;
     suffix += "\n";
 
-    if (dec.type == JevDecisionType::Rating) {
-        suffix += "Scale: ";
-        suffix += std::to_string(dec.rating_min);
-        suffix += "..";
-        suffix += std::to_string(dec.rating_max);
-        suffix += "\n";
+    if (dec.type == JevDecisionType::Noul) {
+        // Zero-indirection semantic Yes/No tokens (avoids [1]/[2] hop & numbered-list bias).
+        if (!reversed_order) {
+            suffix += "Reply with ONLY Yes or No.\n";
+            parts.option_labels = {"Yes", "No"};
+            parts.perm_to_orig = {0, 1};
+        } else {
+            suffix += "Reply with ONLY No or Yes.\n";
+            parts.option_labels = {"No", "Yes"};
+            parts.perm_to_orig = {1, 0};
+        }
+    } else if (dec.type == JevDecisionType::Rating &&
+               dec.rating_min >= 0 && dec.rating_max <= 9) {
+        // Direct single-digit scale (0..9): zero label indirection.
+        const std::string smin = std::to_string(dec.rating_min);
+        const std::string smax = std::to_string(dec.rating_max);
+        if (!reversed_order) {
+            suffix += "Scale: " + smin + " to " + smax + " (integer).\n";
+            suffix += "Reply with ONLY a single digit from " + smin + " to " + smax + ".\n";
+            for (size_t i = 0; i < k; ++i) {
+                parts.option_labels.push_back(opts[i]);
+                parts.perm_to_orig.push_back(i);
+            }
+        } else {
+            suffix += "Scale: " + smax + " down to " + smin + " (integer).\n";
+            suffix += "Reply with ONLY a single digit from " + smax + " down to " + smin + ".\n";
+            for (size_t i = 0; i < k; ++i) {
+                const size_t orig_idx = k - 1 - i;
+                parts.option_labels.push_back(opts[orig_idx]);
+                parts.perm_to_orig.push_back(orig_idx);
+            }
+        }
+    } else {
+        // Choice (2..16) or multi-digit/signed Rating: letter labels A)..P) avoid markdown "1." bias.
+        for (size_t i = 0; i < k; ++i) {
+            const size_t orig_idx = reversed_order ? (k - 1 - i) : i;
+            std::string label = jev_option_label(i);
+            suffix += label;
+            suffix += ") ";
+            suffix += opts[orig_idx];
+            suffix += "\n";
+
+            parts.option_labels.push_back(std::move(label));
+            parts.perm_to_orig.push_back(orig_idx);
+        }
+        suffix += "Reply with ONLY one letter (A-";
+        suffix += jev_option_label(k - 1);
+        suffix += ").\n";
     }
 
-    suffix += "Options:\n";
-    for (size_t i = 0; i < k; ++i) {
-        const size_t orig_idx = reversed_order ? (k - 1 - i) : i;
-        std::string label = jev_option_label(i);
-        suffix += "[";
-        suffix += label;
-        suffix += "] ";
-        suffix += opts[orig_idx];
-        suffix += "\n";
-
-        parts.option_labels.push_back(std::move(label));
-        parts.perm_to_orig.push_back(orig_idx);
-    }
-    suffix += "Answer:\n";
     parts.question_suffix = std::move(suffix);
     return parts;
 }
@@ -414,6 +442,18 @@ JevDecisionRequest parse_jev_decision_request(
             throw std::invalid_argument("'context' must be a string");
         }
         req.context = ctx->as_string();
+    }
+
+    for (const char* pkey : {"policy", "instructions", "system"}) {
+        if (const JsonValue* pv = body.find(pkey); pv && !pv->is_null()) {
+            if (!pv->is_string()) {
+                throw std::invalid_argument(std::string("'") + pkey + "' must be a string");
+            }
+            if (!pv->as_string().empty()) {
+                req.policy = pv->as_string();
+                break;
+            }
+        }
     }
 
     if (const JsonValue* imgs = body.find("images"); imgs && !imgs->is_null()) {
@@ -635,10 +675,16 @@ JevDecisionRequest parse_jev_decision_request(
 // Prompt & Option-Token Builder
 // ============================================================================
 
-std::string build_jev_context_prefix(std::string_view context) {
+std::string build_jev_context_prefix(std::string_view context, std::string_view policy) {
     std::string out;
-    out.reserve(kPrefixInstruction.size() + context.size() + 16);
+    out.reserve(kPrefixInstruction.size() + policy.size() + context.size() + 32);
     out.append(kPrefixInstruction.data(), kPrefixInstruction.size());
+    if (!policy.empty()) {
+        out += "Policy:\n";
+        out.append(policy.data(), policy.size());
+        out += "\n\n";
+    }
+    out += "Context:\n";
     if (context.empty()) {
         out += "(none)";
     } else {
@@ -653,24 +699,28 @@ JevPromptParts build_jev_prompt_parts(
     const JevDecisionSpec& dec,
     bool reversed_order
 ) {
-    return build_prompt_parts_with_prefix(build_jev_context_prefix(req.context), dec, reversed_order);
+    return build_prompt_parts_with_prefix(
+        build_jev_context_prefix(req.context, req.policy), dec, reversed_order);
 }
 
 JevPromptParts build_jev_prior_prompt_parts(
     const JevDecisionSpec& dec,
-    bool reversed_order
+    bool reversed_order,
+    std::string_view policy
 ) {
-    return build_prompt_parts_with_prefix(build_jev_context_prefix(""), dec, reversed_order);
+    return build_prompt_parts_with_prefix(build_jev_context_prefix("", policy), dec, reversed_order);
 }
 
 Hash256 compute_prior_cache_key(
     std::string_view model_id,
     const JevDecisionSpec& dec,
-    bool reversed_order
+    bool reversed_order,
+    std::string_view policy
 ) {
     const std::vector<std::string> opts = effective_options(dec);
     Blake3Hasher hasher = Blake3Hasher::derive_key(kPriorHashDomain);
     hash_length_prefixed(hasher, model_id);
+    hash_length_prefixed(hasher, policy);
     hasher.update_u32_le(static_cast<uint32_t>(dec.type));
     hash_length_prefixed(hasher, dec.question);
     hasher.update_i32_le(static_cast<int32_t>(dec.rating_min));
@@ -852,6 +902,9 @@ JsonValue serialize_jev_response(const JevDecisionResponse& resp) {
         item.set("entropy", JsonValue(r.entropy));
         if (r.expected.has_value()) {
             item.set("expected", JsonValue(*r.expected));
+        }
+        if (r.label_mass.has_value()) {
+            item.set("label_mass", JsonValue(*r.label_mass));
         }
 
         JsonValue probs_obj = JsonValue::object();
@@ -1051,14 +1104,15 @@ JevDecisionResponse evaluate_jev_request(
             for (size_t k = 0; k < indices.size(); ++k) {
                 const JevDecisionSpec& dec = req.decisions[indices[k]];
                 const size_t expected_opts = effective_options(dec).size();
-                const Hash256 prior_key = compute_prior_cache_key(model, dec, /*reversed_order=*/false);
+                const Hash256 prior_key =
+                    compute_prior_cache_key(model, dec, /*reversed_order=*/false, req.policy);
 
                 auto cached = prior_cache.get(prior_key);
                 if (cached.has_value() && cached->size() == expected_opts) {
                     priors[k] = std::move(*cached);
                 } else {
                     const JevPromptParts prior_parts =
-                        build_jev_prior_prompt_parts(dec, /*reversed_order=*/false);
+                        build_jev_prior_prompt_parts(dec, /*reversed_order=*/false, req.policy);
                     JevScoreOutput prior_out = score_fn(
                         model,
                         prior_parts.context_prefix,
@@ -1101,6 +1155,10 @@ JevDecisionResponse evaluate_jev_request(
             total_cached_tokens += fwd_out.cached_tokens;
 
             std::vector<double> probs;
+            std::optional<double> avg_label_mass;
+            if (fwd_out.label_mass >= 0.0f && std::isfinite(fwd_out.label_mass)) {
+                avg_label_mass = static_cast<double>(fwd_out.label_mass);
+            }
             switch (req.calibrate) {
                 case JevCalibrationMode::None: {
                     probs = calibrated_softmax(fwd_out.candidate_logits, nullptr, 0.0f, req.temperature);
@@ -1127,6 +1185,13 @@ JevDecisionResponse evaluate_jev_request(
                             "' (expected " + std::to_string(rev.option_labels.size()) + ")");
                     }
                     total_cached_tokens += rev_out.cached_tokens;
+                    if (rev_out.label_mass >= 0.0f && std::isfinite(rev_out.label_mass)) {
+                        if (avg_label_mass.has_value()) {
+                            *avg_label_mass = 0.5 * (*avg_label_mass + static_cast<double>(rev_out.label_mass));
+                        } else {
+                            avg_label_mass = static_cast<double>(rev_out.label_mass);
+                        }
+                    }
 
                     const size_t num_opts = fwd.option_labels.size();
                     const double inv_temp = 1.0 / static_cast<double>(req.temperature);
@@ -1151,6 +1216,7 @@ JevDecisionResponse evaluate_jev_request(
 
             resp.results[dec_idx] =
                 JevLogitEvaluator::build_decision_result(dec, probs, mark_escalated);
+            resp.results[dec_idx].label_mass = avg_label_mass;
         }
     };
 

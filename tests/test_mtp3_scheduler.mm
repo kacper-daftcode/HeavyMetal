@@ -2439,8 +2439,9 @@ static void test_continuous_batch_scheduler() {
         dreq.is_turn_boundary = true;
         dreq.pin_prefix_on_commit = true;
         dreq.decision_candidate_tokens = {10, 20, 30, 40};
-        dreq.on_decision_logits = [&](std::vector<float> logits, uint32_t) {
+        dreq.on_decision_logits = [&](std::vector<float> logits, uint32_t, float mass) {
             CHECK_TRUE(!got_finish, "4I on_decision_logits fired after terminal on_delta!");
+            CHECK_TRUE(mass >= 0.0f && mass <= 1.0f, "4I label_mass out of [0, 1]!");
             got_logits = std::move(logits);
             saw_decision_before_finish = true;
         };

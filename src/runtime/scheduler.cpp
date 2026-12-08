@@ -905,7 +905,8 @@ void ContinuousBatchScheduler::run_prefill_step(
                                       ? out.last_logits_view
                                       : (out.last_logits.size() >= row_vocab ? out.last_logits.data() : nullptr);
         std::vector<float> cand_logits(slot.decision_candidate_tokens.size(), -1e9f);
-        if (logits_ptr) {
+        float label_mass = -1.0f;
+        if (logits_ptr && row_vocab > 0) {
             if (out.last_id_map != nullptr) {
                 for (size_t c = 0; c < slot.decision_candidate_tokens.size(); ++c) {
                     const int32_t tid = slot.decision_candidate_tokens[c];
@@ -929,9 +930,39 @@ void ContinuousBatchScheduler::run_prefill_step(
                     }
                 }
             }
+            // Compute exact fraction of full-vocabulary softmax mass landing on the candidate tokens
+            float max_v = -std::numeric_limits<float>::infinity();
+            for (size_t j = 0; j < row_vocab; ++j) {
+                if (logits_ptr[j] > max_v) max_v = logits_ptr[j];
+            }
+            if (std::isfinite(max_v)) {
+                double z_all = 0.0;
+                for (size_t j = 0; j < row_vocab; ++j) {
+                    const float d = logits_ptr[j] - max_v;
+                    if (d > -30.0f) z_all += std::exp(static_cast<double>(d));
+                }
+                double z_cand = 0.0;
+                for (size_t c = 0; c < slot.decision_candidate_tokens.size(); ++c) {
+                    bool dup = false;
+                    for (size_t p = 0; p < c; ++p) {
+                        if (slot.decision_candidate_tokens[p] == slot.decision_candidate_tokens[c]) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        const float d = cand_logits[c] - max_v;
+                        if (d > -30.0f) z_cand += std::exp(static_cast<double>(d));
+                    }
+                }
+                if (z_all > 0.0) {
+                    label_mass = static_cast<float>(std::clamp(z_cand / z_all, 0.0, 1.0));
+                }
+            }
         }
         if (slot.on_decision_logits) {
-            decision_callbacks.push_back({slot.on_decision_logits, std::move(cand_logits), slot.prefix_matched_tokens});
+            decision_callbacks.push_back({slot.on_decision_logits, std::move(cand_logits),
+                                          slot.prefix_matched_tokens, label_mass});
         }
         finalize_slot_locked(slot, FinishReason::Stop, /*emit_terminal_callback=*/true,
                              callbacks, complete_callbacks);
@@ -1945,7 +1976,7 @@ StepSummary ContinuousBatchScheduler::step() {
         if (acb.cb) acb.cb(acb.prefix_matched_tokens, acb.hit_l1, acb.hit_l2);
     }
     for (auto& dcb : decision_callbacks) {
-        if (dcb.cb) dcb.cb(std::move(dcb.logits), dcb.cached_tokens);
+        if (dcb.cb) dcb.cb(std::move(dcb.logits), dcb.cached_tokens, dcb.label_mass);
     }
     for (auto& ccb : complete_callbacks) {
         if (ccb.cb) ccb.cb(ccb.stats);

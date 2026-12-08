@@ -1217,59 +1217,59 @@ const std::vector<BuiltinModelAlias>& builtin_model_aliases() {
     static const std::vector<BuiltinModelAlias> kAliases = {
         {
             "edge0",
-            "inclusionAI/Edge0-8B-A1B-preview",
+            "thepiratelab/Edge0-8B-A1B-HMQ",
             "edge0-8b-a1b",
             false,
-            "Edge0-8B-A1B (BailingMoeV3 MLX-4b -> HMQ v1)"
+            "Edge0-8B-A1B (Pre-packed HMQ v1 4-bit + BLAKE3, 4.17 GiB)"
         },
         {
             "edge0-8b",
-            "inclusionAI/Edge0-8B-A1B-preview",
+            "thepiratelab/Edge0-8B-A1B-HMQ",
             "edge0-8b-a1b",
             false,
-            "Edge0-8B-A1B (BailingMoeV3 MLX-4b -> HMQ v1)"
+            "Edge0-8B-A1B (Pre-packed HMQ v1 4-bit + BLAKE3, 4.17 GiB)"
         },
         {
             "edge0-8b-a1b",
-            "inclusionAI/Edge0-8B-A1B-preview",
+            "thepiratelab/Edge0-8B-A1B-HMQ",
             "edge0-8b-a1b",
             false,
-            "Edge0-8B-A1B (BailingMoeV3 MLX-4b -> HMQ v1)"
+            "Edge0-8B-A1B (Pre-packed HMQ v1 4-bit + BLAKE3, 4.17 GiB)"
         },
         {
             "qwen4",
-            "Qwen/Qwen4-35B-A3B",
+            "thepiratelab/Qwen4-35B-A3B-HMQ-v2",
             "qwen4-35b-a3b",
             false,
-            "Qwen4-35B-A3B (HMQ v2 / BF16 -> HMQ 6b8b)"
+            "Qwen4-35B-A3B (Pre-packed Progressive HMQ v2 6b/8b + BLAKE3, 67.6 GiB)"
         },
         {
             "qwen4-35b",
-            "Qwen/Qwen4-35B-A3B",
+            "thepiratelab/Qwen4-35B-A3B-HMQ-v2",
             "qwen4-35b-a3b",
             false,
-            "Qwen4-35B-A3B (HMQ v2 / BF16 -> HMQ 6b8b)"
+            "Qwen4-35B-A3B (Pre-packed Progressive HMQ v2 6b/8b + BLAKE3, 67.6 GiB)"
         },
         {
             "qwen4-35b-a3b",
-            "Qwen/Qwen4-35B-A3B",
+            "thepiratelab/Qwen4-35B-A3B-HMQ-v2",
             "qwen4-35b-a3b",
             false,
-            "Qwen4-35B-A3B (HMQ v2 / BF16 -> HMQ 6b8b)"
+            "Qwen4-35B-A3B (Pre-packed Progressive HMQ v2 6b/8b + BLAKE3, 67.6 GiB)"
         },
         {
             "qwen4-lite",
-            "Qwen/Qwen4-35B-A3B",
+            "thepiratelab/Qwen4-35B-A3B-HMQ-v2",
             "qwen4-35b-a3b-lite",
             true,
-            "Qwen4-35B-A3B Lite (HMQ v2 --lite-only, skips weights_delta.hmq)"
+            "Qwen4-35B-A3B Lite (Pre-packed HMQ v2 --lite-only, skips 8.6 GiB delta)"
         },
         {
             "qwen4-35b-a3b-lite",
-            "Qwen/Qwen4-35B-A3B",
+            "thepiratelab/Qwen4-35B-A3B-HMQ-v2",
             "qwen4-35b-a3b-lite",
             true,
-            "Qwen4-35B-A3B Lite (HMQ v2 --lite-only, skips weights_delta.hmq)"
+            "Qwen4-35B-A3B Lite (Pre-packed HMQ v2 --lite-only, skips 8.6 GiB delta)"
         },
     };
     return kAliases;

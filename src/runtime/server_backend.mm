@@ -3572,14 +3572,43 @@ JevScoreOutput HeavyMetalHttpBackend::score_decision_candidates(
         mm_opt = std::move(mm);
     }
 
+    // Expand each candidate label into single-token lexical variants (exact, leading space,
+    // and lowercase for multi-char semantic labels like "Yes"/"No") and reduce via log-sum-exp.
     std::vector<int32_t> cand_ids;
-    cand_ids.reserve(candidate_labels.size());
-    for (const auto& lbl : candidate_labels) {
-        auto toks = impl_->engine.tokenizer().encode(lbl, /*allow_special=*/false);
-        if (toks.empty()) {
-            throw std::invalid_argument("Invalid decision candidate label: '" + lbl + "'");
+    std::vector<std::vector<size_t>> label_slots(candidate_labels.size());
+    cand_ids.reserve(candidate_labels.size() * 3);
+    auto add_variant = [&](size_t opt_idx, const std::string& text) {
+        auto toks = impl_->engine.tokenizer().encode(text, /*allow_special=*/false);
+        if (toks.size() != 1u) return false;
+        const int32_t tid = toks[0];
+        for (size_t existing : label_slots[opt_idx]) {
+            if (cand_ids[existing] == tid) return true;
         }
-        cand_ids.push_back(toks[0]);
+        label_slots[opt_idx].push_back(cand_ids.size());
+        cand_ids.push_back(tid);
+        return true;
+    };
+    for (size_t i = 0; i < candidate_labels.size(); ++i) {
+        const std::string& lbl = candidate_labels[i];
+        if (!add_variant(i, lbl)) {
+            auto toks = impl_->engine.tokenizer().encode(lbl, /*allow_special=*/false);
+            if (toks.empty()) {
+                throw std::invalid_argument("Invalid decision candidate label: '" + lbl + "'");
+            }
+            label_slots[i].push_back(cand_ids.size());
+            cand_ids.push_back(toks[0]);
+        }
+        (void)add_variant(i, " " + lbl);
+        if (lbl.size() > 1u) {
+            std::string low = lbl;
+            for (char& ch : low) {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            }
+            if (low != lbl) {
+                (void)add_variant(i, low);
+                (void)add_variant(i, " " + low);
+            }
+        }
     }
 
     struct DecSync {
@@ -3590,6 +3619,7 @@ JevScoreOutput HeavyMetalHttpBackend::score_decision_candidates(
         FinishReason reason = FinishReason::None;
         std::vector<float> logits;
         uint32_t cached_tokens = 0;
+        float label_mass = -1.0f;
     };
     auto sync = std::make_shared<DecSync>();
 
@@ -3604,12 +3634,14 @@ JevScoreOutput HeavyMetalHttpBackend::score_decision_candidates(
     ireq.mtp_enabled = false;
     ireq.mtp_draft_k = 0;
     ireq.is_turn_boundary = true;
+    const size_t flat_count = cand_ids.size();
     ireq.decision_candidate_tokens = std::move(cand_ids);
-    ireq.on_decision_logits = [sync](std::vector<float> logits, uint32_t cached) {
+    ireq.on_decision_logits = [sync](std::vector<float> logits, uint32_t cached, float mass) {
         {
             std::lock_guard<std::mutex> lk(sync->mu);
             sync->logits = std::move(logits);
             sync->cached_tokens = cached;
+            sync->label_mass = mass;
             sync->has_logits = true;
         }
         sync->cv.notify_one();
@@ -3656,10 +3688,18 @@ JevScoreOutput HeavyMetalHttpBackend::score_decision_candidates(
         }
     }
 
-    if (!sync->has_logits || sync->logits.size() != candidate_labels.size()) {
+    if (!sync->has_logits || sync->logits.size() != flat_count) {
         throw std::runtime_error("Failed to extract single-pass decision logits on Qwen4 backend");
     }
-    return JevScoreOutput{std::move(sync->logits), sync->cached_tokens};
+    std::vector<float> reduced(candidate_labels.size(), -1e9f);
+    for (size_t i = 0; i < candidate_labels.size(); ++i) {
+        double m = -std::numeric_limits<double>::infinity();
+        for (size_t idx : label_slots[i]) m = std::max(m, static_cast<double>(sync->logits[idx]));
+        double s = 0.0;
+        for (size_t idx : label_slots[i]) s += std::exp(static_cast<double>(sync->logits[idx]) - m);
+        reduced[i] = static_cast<float>(m + std::log(s));
+    }
+    return JevScoreOutput{std::move(reduced), sync->cached_tokens, sync->label_mass};
 }
 
 // ============================================================================
