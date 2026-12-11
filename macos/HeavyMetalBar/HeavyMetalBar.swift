@@ -748,7 +748,7 @@ struct HeavyMetalPopoverView: View {
     @ObservedObject var monitor: HeavyMetalMonitor
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             headerSection
 
             if let banner = monitor.banner {
@@ -770,8 +770,8 @@ struct HeavyMetalPopoverView: View {
 
             actionsSection
         }
-        .padding(14)
-        .frame(width: 364)
+        .padding(12)
+        .frame(width: 360)
     }
 
     private var headerSection: some View {
@@ -816,15 +816,6 @@ struct HeavyMetalPopoverView: View {
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
                 .background(monitor.visualState.badgeColor.opacity(0.14), in: Capsule())
-
-            Button {
-                Task { await monitor.pollOnce() }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 11, weight: .medium))
-            }
-            .buttonStyle(.borderless)
-            .help("Refresh now")
         }
     }
 
@@ -1148,15 +1139,17 @@ private struct MetricTile: View {
     let progress: Double?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 0) {
             Text(title)
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.secondary)
+                .padding(.bottom, 2)
             Text(value)
                 .font(.system(size: 14, weight: .semibold, design: .monospaced))
                 .foregroundStyle(accent)
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
+            Spacer(minLength: 2)
             if let progress {
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
@@ -1168,16 +1161,16 @@ private struct MetricTile: View {
                     }
                 }
                 .frame(height: 3)
-                .padding(.vertical, 1)
+                .padding(.bottom, 3)
             }
             Text(subtitle)
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 9)
+        .padding(.horizontal, 10)
         .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, minHeight: 68, maxHeight: 68, alignment: .topLeading)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
     }
 }
