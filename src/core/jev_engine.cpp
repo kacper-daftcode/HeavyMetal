@@ -5,8 +5,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <exception>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 #include <unordered_set>
 
 namespace hm {
@@ -538,6 +540,40 @@ JevDecisionRequest parse_jev_decision_request(
         req.escalate_model = em->as_string();
     }
 
+    if (const JsonValue* pr = body.find("priority"); pr && !pr->is_null()) {
+        if (!pr->is_string()) {
+            throw std::invalid_argument("'priority' must be one of 'interactive', 'normal', 'background'");
+        }
+        const std::string pmode = lower_ascii(trim_ascii(pr->as_string()));
+        if (pmode != "interactive" && pmode != "normal" && pmode != "background") {
+            throw std::invalid_argument(
+                "Invalid 'priority' '" + pr->as_string() +
+                "': must be one of 'interactive', 'normal', 'background'");
+        }
+        req.priority = pmode;
+    }
+
+    if (const JsonValue* pc = body.find("persist_cache"); pc && !pc->is_null()) {
+        if (!pc->is_bool()) {
+            throw std::invalid_argument("'persist_cache' must be a boolean");
+        }
+        req.persist_cache = pc->as_bool();
+    }
+
+    if (const JsonValue* nw = body.find("no_wake"); nw && !nw->is_null()) {
+        if (!nw->is_bool()) {
+            throw std::invalid_argument("'no_wake' must be a boolean");
+        }
+        req.no_wake = nw->as_bool();
+    }
+
+    if (const JsonValue* nti = body.find("no_touch_idle"); nti && !nti->is_null()) {
+        if (!nti->is_bool()) {
+            throw std::invalid_argument("'no_touch_idle' must be a boolean");
+        }
+        req.no_touch_idle = nti->as_bool();
+    }
+
     const JsonValue* decs = body.find("decisions");
     if (!decs || !decs->is_array()) {
         throw std::invalid_argument("'decisions' must be a non-empty array");
@@ -1059,7 +1095,9 @@ JevDecisionResponse evaluate_jev_request(
     const std::string& primary_model,
     const std::string& escalate_model,
     JevPriorCache& prior_cache,
-    const JevScoreFn& score_fn
+    const JevScoreFn& score_fn,
+    bool parallel_scoring,
+    const std::function<bool()>& is_cancelled
 ) {
     if (!score_fn) {
         throw std::invalid_argument("evaluate_jev_request: score_fn must not be null");
@@ -1083,6 +1121,13 @@ JevDecisionResponse evaluate_jev_request(
         throw std::invalid_argument("evaluate_jev_request: escalate_below must be finite in [0, 1]");
     }
 
+    auto check_cancelled = [&]() {
+        if (is_cancelled && is_cancelled()) {
+            throw std::runtime_error("Client disconnected during /v1/decide");
+        }
+    };
+    check_cancelled();
+
     const auto t_start = std::chrono::steady_clock::now();
 
     JevDecisionResponse resp;
@@ -1090,7 +1135,8 @@ JevDecisionResponse evaluate_jev_request(
     resp.model_used = primary_model;
     resp.results.resize(req.decisions.size());
 
-    uint64_t total_cached_tokens = 0;
+    std::atomic<uint64_t> total_prompt_tokens{0};
+    std::atomic<uint64_t> total_cached_tokens{0};
     const std::vector<std::string> empty_images;
 
     auto evaluate_subset = [&](const std::string& model,
@@ -1102,6 +1148,7 @@ JevDecisionResponse evaluate_jev_request(
         if (req.calibrate == JevCalibrationMode::Prior) {
             priors.resize(indices.size());
             for (size_t k = 0; k < indices.size(); ++k) {
+                check_cancelled();
                 const JevDecisionSpec& dec = req.decisions[indices[k]];
                 const size_t expected_opts = effective_options(dec).size();
                 const Hash256 prior_key =
@@ -1126,33 +1173,110 @@ JevDecisionResponse evaluate_jev_request(
                             " prior logits for decision '" + dec.id + "' on model '" + model +
                             "' (expected " + std::to_string(prior_parts.option_labels.size()) + ")");
                     }
-                    total_cached_tokens += prior_out.cached_tokens;
+                    total_prompt_tokens.fetch_add(prior_out.prompt_tokens, std::memory_order_relaxed);
+                    total_cached_tokens.fetch_add(prior_out.cached_tokens, std::memory_order_relaxed);
                     prior_cache.put(prior_key, prior_out.candidate_logits);
                     priors[k] = std::move(prior_out.candidate_logits);
                 }
             }
         }
 
-        // Phase 2: Back-to-back contextual single-pass logit extraction sharing `context_prefix`.
+        // Phase 2: Build all contextual passes (fwd, plus rev for Permute) sharing `context_prefix`.
+        struct PassTask {
+            size_t subset_idx = 0;
+            bool is_rev = false;
+            JevPromptParts parts;
+        };
+        const bool is_perm = (req.calibrate == JevCalibrationMode::Permute);
+        std::vector<PassTask> tasks;
+        tasks.reserve(indices.size() * (is_perm ? 2u : 1u));
+        for (size_t k = 0; k < indices.size(); ++k) {
+            const JevDecisionSpec& dec = req.decisions[indices[k]];
+            tasks.push_back(PassTask{k, false, build_jev_prompt_parts(req, dec, /*reversed_order=*/false)});
+            if (is_perm) {
+                tasks.push_back(PassTask{k, true, build_jev_prompt_parts(req, dec, /*reversed_order=*/true)});
+            }
+        }
+
+        std::vector<JevScoreOutput> fwd_outs(indices.size());
+        std::vector<JevScoreOutput> rev_outs(is_perm ? indices.size() : 0u);
+        std::vector<JevPromptParts*> fwd_parts_ptr(indices.size(), nullptr);
+        std::vector<JevPromptParts*> rev_parts_ptr(is_perm ? indices.size() : 0u, nullptr);
+        for (auto& tk : tasks) {
+            if (!tk.is_rev) fwd_parts_ptr[tk.subset_idx] = &tk.parts;
+            else rev_parts_ptr[tk.subset_idx] = &tk.parts;
+        }
+
+        auto run_task = [&](size_t tidx) {
+            check_cancelled();
+            const PassTask& tk = tasks[tidx];
+            const JevDecisionSpec& dec = req.decisions[indices[tk.subset_idx]];
+            JevScoreOutput out = score_fn(
+                model,
+                tk.parts.context_prefix,
+                tk.parts.question_suffix,
+                req.images,
+                tk.parts.option_labels
+            );
+            if (out.candidate_logits.size() != tk.parts.option_labels.size()) {
+                throw std::runtime_error(
+                    "Jev score_fn returned " + std::to_string(out.candidate_logits.size()) +
+                    (tk.is_rev ? " reversed" : "") + " logits for decision '" + dec.id +
+                    "' on model '" + model + "' (expected " +
+                    std::to_string(tk.parts.option_labels.size()) + ")");
+            }
+            total_prompt_tokens.fetch_add(out.prompt_tokens, std::memory_order_relaxed);
+            total_cached_tokens.fetch_add(out.cached_tokens, std::memory_order_relaxed);
+            if (!tk.is_rev) fwd_outs[tk.subset_idx] = std::move(out);
+            else rev_outs[tk.subset_idx] = std::move(out);
+        };
+
+        if (!tasks.empty()) {
+            // Always run task 0 first to populate L1 PrefixCache & Vision ImageCache cleanly.
+            run_task(0);
+            if (tasks.size() > 1) {
+                if (parallel_scoring && tasks.size() >= 3) {
+                    const size_t rem = tasks.size() - 1;
+                    const size_t n_workers = std::min<size_t>(4u, rem);
+                    std::atomic<size_t> next_idx{1};
+                    std::mutex err_mu;
+                    std::exception_ptr first_err = nullptr;
+                    std::atomic<bool> failed{false};
+
+                    std::vector<std::thread> workers;
+                    workers.reserve(n_workers);
+                    for (size_t w = 0; w < n_workers; ++w) {
+                        workers.emplace_back([&]() {
+                            while (!failed.load(std::memory_order_acquire)) {
+                                const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+                                if (i >= tasks.size()) break;
+                                try {
+                                    run_task(i);
+                                } catch (...) {
+                                    failed.store(true, std::memory_order_release);
+                                    std::lock_guard<std::mutex> lk(err_mu);
+                                    if (!first_err) first_err = std::current_exception();
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    for (auto& th : workers) th.join();
+                    if (first_err) std::rethrow_exception(first_err);
+                } else {
+                    for (size_t i = 1; i < tasks.size(); ++i) {
+                        run_task(i);
+                    }
+                }
+            }
+        }
+
+        // Phase 3: Reduce logits -> calibrated probabilities & typed decision results deterministically.
         for (size_t k = 0; k < indices.size(); ++k) {
             const size_t dec_idx = indices[k];
             const JevDecisionSpec& dec = req.decisions[dec_idx];
-
-            const JevPromptParts fwd = build_jev_prompt_parts(req, dec, /*reversed_order=*/false);
-            JevScoreOutput fwd_out = score_fn(
-                model,
-                fwd.context_prefix,
-                fwd.question_suffix,
-                req.images,
-                fwd.option_labels
-            );
-            if (fwd_out.candidate_logits.size() != fwd.option_labels.size()) {
-                throw std::runtime_error(
-                    "Jev score_fn returned " + std::to_string(fwd_out.candidate_logits.size()) +
-                    " logits for decision '" + dec.id + "' on model '" + model +
-                    "' (expected " + std::to_string(fwd.option_labels.size()) + ")");
-            }
-            total_cached_tokens += fwd_out.cached_tokens;
+            const JevPromptParts& fwd = *fwd_parts_ptr[k];
+            const JevScoreOutput& fwd_out = fwd_outs[k];
 
             std::vector<double> probs;
             std::optional<double> avg_label_mass;
@@ -1170,21 +1294,8 @@ JevDecisionResponse evaluate_jev_request(
                     break;
                 }
                 case JevCalibrationMode::Permute: {
-                    const JevPromptParts rev = build_jev_prompt_parts(req, dec, /*reversed_order=*/true);
-                    JevScoreOutput rev_out = score_fn(
-                        model,
-                        rev.context_prefix,
-                        rev.question_suffix,
-                        req.images,
-                        rev.option_labels
-                    );
-                    if (rev_out.candidate_logits.size() != rev.option_labels.size()) {
-                        throw std::runtime_error(
-                            "Jev score_fn returned " + std::to_string(rev_out.candidate_logits.size()) +
-                            " reversed logits for decision '" + dec.id + "' on model '" + model +
-                            "' (expected " + std::to_string(rev.option_labels.size()) + ")");
-                    }
-                    total_cached_tokens += rev_out.cached_tokens;
+                    const JevPromptParts& rev = *rev_parts_ptr[k];
+                    const JevScoreOutput& rev_out = rev_outs[k];
                     if (rev_out.label_mass >= 0.0f && std::isfinite(rev_out.label_mass)) {
                         if (avg_label_mass.has_value()) {
                             *avg_label_mass = 0.5 * (*avg_label_mass + static_cast<double>(rev_out.label_mass));
@@ -1230,6 +1341,7 @@ JevDecisionResponse evaluate_jev_request(
     const bool can_escalate =
         (req.escalate_below > 0.0f && !escalate_model.empty() && escalate_model != primary_model);
     if (can_escalate) {
+        check_cancelled();
         std::vector<size_t> uncertain;
         for (size_t i = 0; i < resp.results.size(); ++i) {
             if (resp.results[i].confidence < static_cast<double>(req.escalate_below)) {
@@ -1245,8 +1357,12 @@ JevDecisionResponse evaluate_jev_request(
 
     const auto t_end = std::chrono::steady_clock::now();
     resp.elapsed_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    resp.prompt_tokens = static_cast<uint32_t>(
+        std::min<uint64_t>(total_prompt_tokens.load(std::memory_order_relaxed),
+                           std::numeric_limits<uint32_t>::max()));
     resp.cached_tokens = static_cast<uint32_t>(
-        std::min<uint64_t>(total_cached_tokens, std::numeric_limits<uint32_t>::max()));
+        std::min<uint64_t>(total_cached_tokens.load(std::memory_order_relaxed),
+                           std::numeric_limits<uint32_t>::max()));
     return resp;
 }
 
@@ -1256,9 +1372,12 @@ JevDecisionResponse JevRunner::run(
     const JevDecisionRequest& req,
     const std::string& primary_model,
     const std::string& escalate_model,
-    const JevScoreFn& score_fn
+    const JevScoreFn& score_fn,
+    bool parallel_scoring,
+    const std::function<bool()>& is_cancelled
 ) {
-    return evaluate_jev_request(req, primary_model, escalate_model, prior_cache_, score_fn);
+    return evaluate_jev_request(
+        req, primary_model, escalate_model, prior_cache_, score_fn, parallel_scoring, is_cancelled);
 }
 
 } // namespace hm

@@ -908,6 +908,56 @@ void test_profile_root_hash_isolation() {
     std::printf("      PASS (Full & Lite chains isolated in both L1 & L2 with shared KV pool)\n");
 }
 
+void test_anchor_hygiene_and_ratio_cap() {
+    std::printf("[7/7] L2 anchor min_turn_anchor_seq_len & max_l2_anchor_ratio cap...\n");
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("hm_anchor_cap_test_" + std::to_string(::getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+
+    hm::PrefixCacheConfig cfg;
+    cfg.max_l1_pages = 32;
+    cfg.kv_page_bytes = 4096;
+    cfg.gdn_snapshot_budget = 16;
+    cfg.anchor_interval = 4096;
+    cfg.min_turn_anchor_seq_len = 512;
+    cfg.enable_l2 = true;
+    cfg.cache_dir = dir;
+    cfg.max_l2_bytes = 512ULL * 1024ULL; // 512 KiB budget -> 50% anchor cap = 256 KiB
+    cfg.max_l2_anchor_ratio = 0.50;
+
+    hm::MemoryKvPageStorage storage(cfg.max_l1_pages, cfg.kv_page_bytes);
+    hm::PrefixCache cache(cfg, &storage);
+
+    // min_turn_anchor_seq_len=512 skips short turns (64..448) while allowing >= 512
+    CHECK(!cache.should_anchor(64, true));
+    CHECK(!cache.should_anchor(448, true));
+    CHECK(cache.should_anchor(512, true));
+    CHECK(cache.should_anchor(4096, false));
+
+    // Write 10 x 64 KiB anchors (~80 KiB on disk each = 800 KiB > 256 KiB cap) alongside KV pages
+    std::vector<int32_t> toks = make_tokens(64, 9000);
+    auto pids = cache.allocate_pages(1);
+    auto cres = cache.commit_pages(hm::Hash256::zero(), 0, toks, pids, {}, false, false);
+    for (int i = 0; i < 10; ++i) {
+        std::vector<uint8_t> blob(64 * 1024, static_cast<uint8_t>(i + 1));
+        hm::Hash256 fake_page = hm::blake3(&i, sizeof(i));
+        cache.save_anchor(fake_page, 512, std::move(blob), false);
+    }
+    cache.flush();
+
+    auto st = cache.stats();
+    // Anchor ratio cap (256 KiB) must keep anchors <= 3 files and preserve the KV page untouched!
+    CHECK(st.l2_anchors_indexed <= 3);
+    CHECK(st.l2_pages_indexed >= 1);
+    CHECK(st.l2_bytes_used <= cfg.max_l2_bytes);
+
+    std::filesystem::remove_all(dir, ec);
+    std::printf("      PASS (min_turn_anchor_seq_len=512 & max_l2_anchor_ratio=0.50 verified: anchors=%llu, pages=%llu)\n",
+                static_cast<unsigned long long>(st.l2_anchors_indexed),
+                static_cast<unsigned long long>(st.l2_pages_indexed));
+}
+
 } // namespace
 
 int main() {
@@ -919,6 +969,7 @@ int main() {
     test_l2_persistence_and_recovery();
     test_nvme_100k_benchmark();
     test_profile_root_hash_isolation();
+    test_anchor_hygiene_and_ratio_cap();
     std::printf("=== ALL TESTS PASSED ===\n");
     return 0;
 }

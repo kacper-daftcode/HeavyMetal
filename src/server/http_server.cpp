@@ -645,6 +645,41 @@ ChatCompletionRequest HttpServer::parse_chat_completion_request(
         if (!re->is_string()) throw std::invalid_argument("'reasoning_effort' must be a string");
         req.reasoning_effort = re->as_string();
     }
+    if (const auto* pp = body.find("pin_prefix"); pp && !pp->is_null()) {
+        if (!pp->is_bool()) throw std::invalid_argument("'pin_prefix' must be a boolean");
+        req.pin_prefix = pp->as_bool();
+    }
+    if (const auto* cc = body.find("cache_control"); cc && !cc->is_null()) {
+        if (!cc->is_object()) throw std::invalid_argument("'cache_control' must be an object");
+        req.pin_prefix = true;
+    }
+    if (const auto* pr = body.find("priority"); pr && !pr->is_null()) {
+        if (!pr->is_string()) {
+            throw std::invalid_argument("'priority' must be one of 'interactive', 'normal', 'background'");
+        }
+        std::string pmode = pr->as_string();
+        for (char& ch : pmode) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        if (pmode != "interactive" && pmode != "normal" && pmode != "background") {
+            throw std::invalid_argument(
+                "Invalid 'priority' '" + pr->as_string() +
+                "': must be one of 'interactive', 'normal', 'background'");
+        }
+        req.priority = std::move(pmode);
+    }
+    if (const auto* pc = body.find("persist_cache"); pc && !pc->is_null()) {
+        if (!pc->is_bool()) throw std::invalid_argument("'persist_cache' must be a boolean");
+        req.persist_cache = pc->as_bool();
+    }
+    if (const auto* nw = body.find("no_wake"); nw && !nw->is_null()) {
+        if (!nw->is_bool()) throw std::invalid_argument("'no_wake' must be a boolean");
+        req.no_wake = nw->as_bool();
+    }
+    if (const auto* nti = body.find("no_touch_idle"); nti && !nti->is_null()) {
+        if (!nti->is_bool()) throw std::invalid_argument("'no_touch_idle' must be a boolean");
+        req.no_touch_idle = nti->as_bool();
+    }
     parse_thinking_budget_fields(body, "", req.max_thinking_tokens);
     parse_force_empty_think_fields(body, "", req.force_empty_think);
 
@@ -1865,7 +1900,7 @@ bool HttpServer::handle_request(int client_fd, const HttpRequest& req, bool keep
     if (!check_auth(req)) {
         std::string extra = cors + "WWW-Authenticate: Bearer\r\n";
         if (cfg_.access_log) {
-            Logger::instance().log_access(AccessLogEntry{"", req.method, req.path, "", 401, false, 0.0, 0, 0, 0, "unauthorized"});
+            Logger::instance().log_access(AccessLogEntry{"", req.method, req.path, "", 401, false, 0.0, 0, 0, 0, "unauthorized", ""});
         }
         return send_openai_error(client_fd, 401, "Missing or invalid Bearer API key",
                                  "authentication_error", keep_alive, extra, "invalid_api_key");
@@ -2443,22 +2478,34 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
             }
         };
 
+        bool model_sleeping = false;
         try {
             backend_->run_chat_completion(parsed, on_chunk, client_disconnected);
+        } catch (const ModelSleepingError& e) {
+            model_sleeping = true;
+            backend_error = e.what();
         } catch (const std::exception& e) {
             backend_error = e.what();
         }
 
         if (!backend_error.empty()) {
+            const int status_code = model_sleeping ? 503 : 500;
             if (cfg_.access_log) {
                 double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
                 Logger::instance().log_access(AccessLogEntry{
-                    parsed.request_id, req.method, req.path, parsed.model, 500, true, ms,
-                    final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, backend_error});
+                    parsed.request_id, req.method, req.path, parsed.model, status_code, true, ms,
+                    final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, backend_error, ""});
             }
             if (!headers_sent) {
-                send_openai_error(client_fd, 500, backend_error, "server_error", false, cors);
-                return false;
+                send_openai_error(
+                    client_fd,
+                    status_code,
+                    backend_error,
+                    model_sleeping ? "model_sleeping" : "server_error",
+                    model_sleeping ? keep_alive : false,
+                    cors,
+                    model_sleeping ? "model_sleeping" : "");
+                return model_sleeping ? keep_alive : false;
             }
             if (!client_disconnected.load(std::memory_order_acquire)) {
                 JsonValue err = JsonValue::object();
@@ -2522,9 +2569,11 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
         }
         if (cfg_.access_log) {
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
+            const bool disc = client_disconnected.load(std::memory_order_acquire);
             Logger::instance().log_access(AccessLogEntry{
-                parsed.request_id, req.method, req.path, parsed.model, 200, true, ms,
-                final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, ""});
+                parsed.request_id, req.method, req.path, parsed.model, disc ? 499 : 200, true, ms,
+                final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens,
+                disc ? "client_disconnected" : "", ""});
         }
         // RFC 9112: Properly terminated chunked SSE stream supports keep-alive reuse!
         if (keep_alive && chunked_closed_cleanly && !client_disconnected.load(std::memory_order_acquire)) {
@@ -2574,20 +2623,32 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
         }
     };
 
+    bool model_sleeping = false;
     try {
         backend_->run_chat_completion(parsed, on_chunk, client_disconnected);
+    } catch (const ModelSleepingError& e) {
+        model_sleeping = true;
+        backend_error = e.what();
     } catch (const std::exception& e) {
         backend_error = e.what();
     }
 
     if (!backend_error.empty()) {
+        const int status_code = model_sleeping ? 503 : 500;
         if (cfg_.access_log) {
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
             Logger::instance().log_access(AccessLogEntry{
-                parsed.request_id, req.method, req.path, parsed.model, 500, false, ms,
-                final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, backend_error});
+                parsed.request_id, req.method, req.path, parsed.model, status_code, false, ms,
+                final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, backend_error, ""});
         }
-        return send_openai_error(client_fd, 500, backend_error, "server_error", keep_alive, cors);
+        return send_openai_error(
+            client_fd,
+            status_code,
+            backend_error,
+            model_sleeping ? "model_sleeping" : "server_error",
+            keep_alive,
+            cors,
+            model_sleeping ? "model_sleeping" : "");
     }
 
     append_delta(stream_parser.finish());
@@ -2648,7 +2709,7 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
         Logger::instance().log_access(AccessLogEntry{
             parsed.request_id, req.method, req.path, parsed.model, 200, false, ms,
-            final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, ""});
+            final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, "", ""});
     }
     return send_response(client_fd, 200, "OK", "application/json", dump_json_compact(resp), keep_alive, extra_hdr);
 }
@@ -2776,7 +2837,7 @@ bool HttpServer::handle_completions(int client_fd, const HttpRequest& req, bool 
                 double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
                 Logger::instance().log_access(AccessLogEntry{
                     parsed.request_id, req.method, req.path, parsed.model, 500, true, ms,
-                    final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, backend_error});
+                    final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, backend_error, ""});
             }
             if (!headers_sent) {
                 send_openai_error(client_fd, 500, backend_error, "server_error", false, cors);
@@ -2820,9 +2881,11 @@ bool HttpServer::handle_completions(int client_fd, const HttpRequest& req, bool 
         }
         if (cfg_.access_log) {
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
+            const bool disc = client_disconnected.load(std::memory_order_acquire);
             Logger::instance().log_access(AccessLogEntry{
-                parsed.request_id, req.method, req.path, parsed.model, 200, true, ms,
-                final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, ""});
+                parsed.request_id, req.method, req.path, parsed.model, disc ? 499 : 200, true, ms,
+                final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens,
+                disc ? "client_disconnected" : "", ""});
         }
         if (keep_alive && chunked_closed_cleanly && !client_disconnected.load(std::memory_order_acquire)) {
             return true;
@@ -2858,7 +2921,7 @@ bool HttpServer::handle_completions(int client_fd, const HttpRequest& req, bool 
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
             Logger::instance().log_access(AccessLogEntry{
                 parsed.request_id, req.method, req.path, parsed.model, 500, false, ms,
-                final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, backend_error});
+                final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, backend_error, ""});
         }
         return send_openai_error(client_fd, 500, backend_error, "server_error", keep_alive, cors);
     }
@@ -2889,7 +2952,7 @@ bool HttpServer::handle_completions(int client_fd, const HttpRequest& req, bool 
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
         Logger::instance().log_access(AccessLogEntry{
             parsed.request_id, req.method, req.path, parsed.model, 200, false, ms,
-            final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, ""});
+            final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, "", ""});
     }
     return send_response(client_fd, 200, "OK", "application/json", dump_json_compact(resp), keep_alive, cors);
 }
@@ -3059,7 +3122,7 @@ bool HttpServer::handle_anthropic_messages(int client_fd, const HttpRequest& req
                 double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
                 Logger::instance().log_access(AccessLogEntry{
                     areq.request_id, req.method, req.path, parsed.model, 500, true, ms,
-                    final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, backend_error});
+                    final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, backend_error, ""});
             }
             if (!headers_sent) {
                 send_anthropic_error(client_fd, 500, "api_error", backend_error, false, cors);
@@ -3093,9 +3156,11 @@ bool HttpServer::handle_anthropic_messages(int client_fd, const HttpRequest& req
         }
         if (cfg_.access_log) {
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
+            const bool disc = client_disconnected.load(std::memory_order_acquire);
             Logger::instance().log_access(AccessLogEntry{
-                areq.request_id, req.method, req.path, parsed.model, 200, true, ms,
-                final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, ""});
+                areq.request_id, req.method, req.path, parsed.model, disc ? 499 : 200, true, ms,
+                final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens,
+                disc ? "client_disconnected" : "", ""});
         }
         if (keep_alive && chunked_closed_cleanly && !client_disconnected.load(std::memory_order_acquire)) {
             return true;
@@ -3153,7 +3218,7 @@ bool HttpServer::handle_anthropic_messages(int client_fd, const HttpRequest& req
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
             Logger::instance().log_access(AccessLogEntry{
                 areq.request_id, req.method, req.path, parsed.model, 500, false, ms,
-                final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, backend_error});
+                final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, backend_error, ""});
         }
         return send_anthropic_error(client_fd, 500, "api_error", backend_error, keep_alive, cors);
     }
@@ -3171,7 +3236,7 @@ bool HttpServer::handle_anthropic_messages(int client_fd, const HttpRequest& req
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
         Logger::instance().log_access(AccessLogEntry{
             areq.request_id, req.method, req.path, parsed.model, 200, false, ms,
-            final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, ""});
+            final_usage.prompt_tokens, final_usage.completion_tokens, final_usage.cached_tokens, "", ""});
     }
     return send_response(client_fd, 200, "OK", "application/json", dump_json_compact(resp), keep_alive, extra_hdr);
 }
@@ -3221,31 +3286,105 @@ bool HttpServer::handle_decide(int client_fd, const HttpRequest& req, bool keep_
 
     total_requests_.fetch_add(1, std::memory_order_relaxed);
     std::atomic<bool> client_disconnected{false};
+    std::atomic<bool> timed_out{false};
+
+    bool has_deadline = false;
+    std::chrono::steady_clock::time_point deadline{};
+    if (auto hdr_to = req.header("x-request-timeout-ms"); hdr_to.has_value() && !hdr_to->empty()) {
+        std::string s(*hdr_to);
+        char* endp = nullptr;
+        long long ms_val = std::strtoll(s.c_str(), &endp, 10);
+        if (endp && *endp == '\0' && ms_val > 0 && ms_val <= 3600000LL) {
+            has_deadline = true;
+            deadline = t_req_start + std::chrono::milliseconds(ms_val);
+        }
+    }
+
+    auto poll_disconnected = [client_fd, this, &client_disconnected, &timed_out, has_deadline, deadline]() -> bool {
+        if (stopping_.load(std::memory_order_acquire) ||
+            client_disconnected.load(std::memory_order_acquire)) {
+            return true;
+        }
+        if (has_deadline && std::chrono::steady_clock::now() >= deadline) {
+            timed_out.store(true, std::memory_order_release);
+            client_disconnected.store(true, std::memory_order_release);
+            return true;
+        }
+        pollfd pfd{};
+        pfd.fd = client_fd;
+        pfd.events = POLLIN | POLLHUP | POLLERR;
+        int rc = ::poll(&pfd, 1, 0);
+        if (rc > 0) {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                client_disconnected.store(true, std::memory_order_release);
+                return true;
+            }
+            if (pfd.revents & POLLIN) {
+                char probe = 0;
+                ssize_t n = ::recv(client_fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+                if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                    client_disconnected.store(true, std::memory_order_release);
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    const JevScoreOptions score_opts{
+        jreq.priority,
+        jreq.persist_cache,
+        jreq.no_wake,
+        jreq.no_touch_idle,
+        poll_disconnected,
+    };
 
     auto score_fn = [&](const std::string& model,
                         const std::string& prefix,
                         const std::string& suffix,
                         const std::vector<std::string>& images,
                         const std::vector<std::string>& labels) -> JevScoreOutput {
-        if (stopping_.load(std::memory_order_acquire)) {
-            client_disconnected.store(true, std::memory_order_release);
-            throw std::runtime_error("Server shutting down");
+        if (poll_disconnected()) {
+            throw std::runtime_error(timed_out.load(std::memory_order_acquire)
+                                         ? "Request deadline exceeded during /v1/decide"
+                                         : "Client disconnected during /v1/decide");
         }
-        return backend_->score_decision_candidates(
-            model, prefix, suffix, images, labels, jreq.allow_local_file_images, client_disconnected);
+        return backend_->score_decision_candidates_ex(
+            model, prefix, suffix, images, labels, jreq.allow_local_file_images, client_disconnected, score_opts);
     };
 
     JevDecisionResponse resp;
     try {
-        resp = jev_runner_.run(jreq, models.primary, models.escalate, score_fn);
-    } catch (const std::invalid_argument& e) {
-        return send_openai_error(client_fd, 400, e.what(), "invalid_request_error", keep_alive, cors);
-    } catch (const std::exception& e) {
+        resp = jev_runner_.run(jreq, models.primary, models.escalate, score_fn,
+                               /*parallel_scoring=*/true, poll_disconnected);
+    } catch (const ModelSleepingError& e) {
         if (cfg_.access_log) {
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
             Logger::instance().log_access(AccessLogEntry{
-                jreq.request_id, req.method, req.path, models.primary, 500, false, ms,
-                0, 0, 0, e.what()});
+                jreq.request_id, req.method, req.path, models.primary, 503, false, ms,
+                0, 0, 0, e.what(), ""});
+        }
+        return send_openai_error(
+            client_fd, 503, e.what(), "model_sleeping", keep_alive, cors, "model_sleeping");
+    } catch (const std::invalid_argument& e) {
+        return send_openai_error(client_fd, 400, e.what(), "invalid_request_error", keep_alive, cors);
+    } catch (const std::exception& e) {
+        const bool was_timeout = timed_out.load(std::memory_order_acquire);
+        const bool was_disc = client_disconnected.load(std::memory_order_acquire);
+        const int err_status = was_timeout ? 504 : (was_disc ? 499 : 500);
+        if (cfg_.access_log) {
+            double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
+            Logger::instance().log_access(AccessLogEntry{
+                jreq.request_id, req.method, req.path, models.primary, err_status, false, ms,
+                0, 0, 0, was_timeout ? "request_timeout" : (was_disc ? "client_disconnected" : e.what()),
+                "decisions=" + std::to_string(jreq.decisions.size())});
+        }
+        if (was_timeout) {
+            return send_openai_error(client_fd, 504, e.what(), "timeout_error", keep_alive, cors, "request_timeout");
+        }
+        if (was_disc) {
+            ::shutdown(client_fd, SHUT_WR);
+            return false;
         }
         return send_openai_error(client_fd, 500, e.what(), "server_error", keep_alive, cors);
     }
@@ -3257,9 +3396,16 @@ bool HttpServer::handle_decide(int client_fd, const HttpRequest& req, bool keep_
 
     if (cfg_.access_log) {
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req_start).count();
+        std::string det = "decisions=" + std::to_string(resp.results.size());
+        if (!jreq.images.empty()) {
+            det += " images=" + std::to_string(jreq.images.size());
+        }
+        if (resp.any_escalated && !resp.escalated_model.empty()) {
+            det += " escalated=" + resp.escalated_model;
+        }
         Logger::instance().log_access(AccessLogEntry{
             resp.request_id, req.method, req.path, resp.model_used, 200, false, ms,
-            0, 0, resp.cached_tokens, ""});
+            resp.prompt_tokens, 0, resp.cached_tokens, "", std::move(det)});
     }
     return send_response(client_fd, 200, "OK", "application/json",
                          dump_json_compact(serialize_jev_response(resp)), keep_alive, extra_hdr);

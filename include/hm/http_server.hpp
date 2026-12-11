@@ -80,6 +80,11 @@ struct UsageStats {
     }
 };
 
+// Thrown when a request sets `no_wake=true` and the target model is currently unloaded.
+struct ModelSleepingError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 // Parsed OpenAI POST /v1/chat/completions request.
 struct ChatCompletionRequest {
     std::string request_id;                       // e.g. "chatcmpl-<hex>"
@@ -88,7 +93,11 @@ struct ChatCompletionRequest {
     std::vector<JsonValue> tools;
     JsonValue tool_choice;                        // null, string, or object
     JsonValue response_format;                    // null, {"type":"text"|"json_object"|"json_schema", ...}
-    bool pin_prefix = false;                      // Pin prompt prefix in L1/L2 PrefixCache (e.g. cache_control)
+    bool pin_prefix = false;                      // Pin prompt prefix in L1/L2 PrefixCache (e.g. cache_control / pin_prefix)
+    std::optional<std::string> priority;          // Optional: "interactive" | "normal" | "background"
+    bool persist_cache = true;                    // If false, skip turn-boundary GDN anchor persistence
+    bool no_wake = false;                         // If true, fail fast with HTTP 503 when model is unloaded
+    bool no_touch_idle = false;                   // If true, do not reset model idle timer
     bool stream = false;
     bool stream_include_usage = false;
 
@@ -216,6 +225,19 @@ public:
         std::atomic<bool>& /*client_disconnected*/
     ) {
         throw std::runtime_error("Single-pass decision scoring (/v1/decide) is not supported by this backend");
+    }
+    virtual JevScoreOutput score_decision_candidates_ex(
+        const std::string& model,
+        const std::string& prefix,
+        const std::string& suffix,
+        const std::vector<std::string>& images,
+        const std::vector<std::string>& candidate_labels,
+        bool allow_local_file_images,
+        std::atomic<bool>& client_disconnected,
+        const JevScoreOptions& /*opts*/
+    ) {
+        return score_decision_candidates(
+            model, prefix, suffix, images, candidate_labels, allow_local_file_images, client_disconnected);
     }
     virtual MetricsSnapshot get_metrics() = 0;
 

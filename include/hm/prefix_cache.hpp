@@ -217,12 +217,14 @@ struct PrefixCacheConfig {
     size_t kv_page_bytes = kDefaultKvPageBytes;           // Raw byte size of each 64-token KV page
     uint32_t gdn_snapshot_budget = 64;                    // Max live GDN anchors in L1 RAM
     uint32_t anchor_interval = kDefaultGdnAnchorInterval; // Auto-anchor interval (tokens, multiple of 64)
+    uint32_t min_turn_anchor_seq_len = 0;                 // Minimum seq_len for turn-boundary anchors (0 = all multiples of 64)
     uint32_t image_cache_budget = 256;                    // Max L1 cached Vision embedding blobs
 
     // L2 Persistent NVMe cache settings
     bool enable_l2 = true;                                // Persist KV pages & GDN anchors to NVMe
     std::filesystem::path cache_dir;                      // Empty -> ~/.cache/heavymetal/kv_l2
     uint64_t max_l2_bytes = 64ULL * 1024 * 1024 * 1024;   // Max NVMe disk budget (default 64 GiB)
+    double max_l2_anchor_ratio = 0.50;                    // Max fraction of max_l2_bytes for anchors (prevents starving KV segments)
     uint64_t l2_segment_bytes = 128ULL * 1024 * 1024;     // Pack segment target size (default 128 MiB)
     bool use_f_nocache = true;                            // fcntl(F_NOCACHE) bypassing macOS UBC
     bool verify_l2_checksums = true;                      // Hardware CRC32C check on L2 restores

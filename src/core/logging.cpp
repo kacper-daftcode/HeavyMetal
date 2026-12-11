@@ -213,31 +213,37 @@ void Logger::log_access(const AccessLogEntry& e) {
         obj.set("status", JsonValue(e.status));
         obj.set("stream", JsonValue(e.stream));
         obj.set("elapsed_ms", JsonValue(e.elapsed_ms));
-        if (e.prompt_tokens > 0 || e.completion_tokens > 0) {
+        if (e.prompt_tokens > 0 || e.completion_tokens > 0 || e.cached_tokens > 0) {
             obj.set("prompt_tokens", JsonValue(static_cast<int64_t>(e.prompt_tokens)));
             obj.set("completion_tokens", JsonValue(static_cast<int64_t>(e.completion_tokens)));
             obj.set("cached_tokens", JsonValue(static_cast<int64_t>(e.cached_tokens)));
         }
+        if (!e.detail.empty()) obj.set("detail", JsonValue(e.detail));
         if (!e.error.empty()) obj.set("error", JsonValue(e.error));
         line = obj.dump(-1);
         line.push_back('\n');
     } else {
-        char buf[512];
-        if (e.prompt_tokens > 0 || e.completion_tokens > 0) {
+        char buf[640];
+        if (!e.request_id.empty() || !e.model.empty() ||
+            e.prompt_tokens > 0 || e.completion_tokens > 0 || e.cached_tokens > 0) {
             std::snprintf(buf, sizeof(buf),
-                          "%s [%s] [http] %s %s -> %d | req=%s model=%s stream=%d %.1fms prompt=%u cached=%u gen=%u%s%s\n",
+                          "%s [%s] [http] %s %s -> %d | req=%s model=%s stream=%d %.1fms prompt=%u cached=%u gen=%u%s%s%s%s\n",
                           ts, log_level_name(lvl), e.method.c_str(), e.path.c_str(), e.status,
                           e.request_id.empty() ? "-" : e.request_id.c_str(),
                           e.model.empty() ? "-" : e.model.c_str(),
                           e.stream ? 1 : 0, e.elapsed_ms,
                           e.prompt_tokens, e.cached_tokens, e.completion_tokens,
+                          e.detail.empty() ? "" : " ",
+                          e.detail.c_str(),
                           e.error.empty() ? "" : " err=",
                           e.error.c_str());
         } else {
             std::snprintf(buf, sizeof(buf),
-                          "%s [%s] [http] %s %s -> %d | %.1fms%s%s\n",
+                          "%s [%s] [http] %s %s -> %d | %.1fms%s%s%s%s\n",
                           ts, log_level_name(lvl), e.method.c_str(), e.path.c_str(), e.status,
                           e.elapsed_ms,
+                          e.detail.empty() ? "" : " ",
+                          e.detail.c_str(),
                           e.error.empty() ? "" : " err=",
                           e.error.c_str());
         }

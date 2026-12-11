@@ -58,6 +58,12 @@ struct ModelManagerBackend::Impl {
     std::chrono::steady_clock::time_point start_time;
 
     mutable std::mutex budget_mu;
+    mutable std::mutex power_policy_mu;
+    bool has_last_power_policy = false;
+    bool last_on_battery = false;
+    bool last_low_power_mode = false;
+    ThermalState last_thermal_state = ThermalState::Nominal;
+    EffectivePowerPolicy last_effective_policy{};
     std::atomic<bool> shutting_down{false};
     std::unique_ptr<PowerMonitor> power_monitor;
 
@@ -313,9 +319,29 @@ ModelManagerBackend::ModelManagerBackend(const AppConfig& app_cfg)
         });
         impl_->power_monitor->set_on_state_change([raw](const PowerSnapshot& snap, const EffectivePowerPolicy& pol) {
             if (raw->shutting_down.load(std::memory_order_acquire)) return;
+            bool significant_change = false;
+            {
+                std::lock_guard<std::mutex> lk(raw->power_policy_mu);
+                if (!raw->has_last_power_policy ||
+                    raw->last_on_battery != snap.on_battery ||
+                    raw->last_low_power_mode != snap.low_power_mode ||
+                    raw->last_thermal_state != snap.thermal_state ||
+                    raw->last_effective_policy != pol) {
+                    raw->has_last_power_policy = true;
+                    raw->last_on_battery = snap.on_battery;
+                    raw->last_low_power_mode = snap.low_power_mode;
+                    raw->last_thermal_state = snap.thermal_state;
+                    raw->last_effective_policy = pol;
+                    significant_change = true;
+                }
+            }
+            if (!significant_change) {
+                // Routine 1% battery level tick with no policy or power-source change — skip log/watchdog churn.
+                return;
+            }
             raw->apply_power_policy(snap, pol);
             std::ostringstream oss;
-            oss << "Power state updated: source=" << (snap.on_battery ? "battery" : "AC")
+            oss << "Applied power policy: source=" << (snap.on_battery ? "battery" : "AC")
                 << " (" << snap.battery_percent << "%)"
                 << " low_power=" << (snap.low_power_mode ? "ON" : "OFF")
                 << " thermal=" << thermal_state_name(snap.thermal_state)
@@ -324,9 +350,19 @@ ModelManagerBackend::ModelManagerBackend(const AppConfig& app_cfg)
             log_info("power", oss.str());
         });
         impl_->power_monitor->start();
-        impl_->apply_power_policy(
-            impl_->power_monitor->query_snapshot(),
-            impl_->power_monitor->current_policy());
+        {
+            const PowerSnapshot init_snap = impl_->power_monitor->query_snapshot();
+            const EffectivePowerPolicy init_pol = impl_->power_monitor->current_policy();
+            {
+                std::lock_guard<std::mutex> lk(impl_->power_policy_mu);
+                impl_->has_last_power_policy = true;
+                impl_->last_on_battery = init_snap.on_battery;
+                impl_->last_low_power_mode = init_snap.low_power_mode;
+                impl_->last_thermal_state = init_snap.thermal_state;
+                impl_->last_effective_policy = init_pol;
+            }
+            impl_->apply_power_policy(init_snap, init_pol);
+        }
     }
 }
 
@@ -404,14 +440,41 @@ JevScoreOutput ModelManagerBackend::score_decision_candidates(
     bool allow_local_file_images,
     std::atomic<bool>& client_disconnected
 ) {
-    PowerMonitor::ActiveWorkGuard work_guard(impl_->power_monitor.get());
+    return score_decision_candidates_ex(
+        model, prefix, suffix, images, candidate_labels,
+        allow_local_file_images, client_disconnected, JevScoreOptions{});
+}
+
+JevScoreOutput ModelManagerBackend::score_decision_candidates_ex(
+    const std::string& model,
+    const std::string& prefix,
+    const std::string& suffix,
+    const std::vector<std::string>& images,
+    const std::vector<std::string>& candidate_labels,
+    bool allow_local_file_images,
+    std::atomic<bool>& client_disconnected,
+    const JevScoreOptions& opts
+) {
     const size_t idx = impl_->resolve_index(model);
-    impl_->ensure_memory_budget_for(idx);
     auto& m = *impl_->models[idx];
-    m.last_used_ms.store(impl_->now_ms(), std::memory_order_release);
-    JevScoreOutput out = m.backend->score_decision_candidates(
-        model, prefix, suffix, images, candidate_labels, allow_local_file_images, client_disconnected);
-    m.last_used_ms.store(impl_->now_ms(), std::memory_order_release);
+    if (client_disconnected.load(std::memory_order_acquire) ||
+        (opts.poll_disconnected && opts.poll_disconnected())) {
+        client_disconnected.store(true, std::memory_order_release);
+        throw std::runtime_error("Client disconnected during /v1/decide");
+    }
+    if (opts.no_wake && !m.backend->is_loaded()) {
+        throw ModelSleepingError("Model '" + m.id + "' is currently unloaded (no_wake=true)");
+    }
+    PowerMonitor::ActiveWorkGuard work_guard(impl_->power_monitor.get());
+    impl_->ensure_memory_budget_for(idx);
+    if (!opts.no_touch_idle) {
+        m.last_used_ms.store(impl_->now_ms(), std::memory_order_release);
+    }
+    JevScoreOutput out = m.backend->score_decision_candidates_ex(
+        model, prefix, suffix, images, candidate_labels, allow_local_file_images, client_disconnected, opts);
+    if (!opts.no_touch_idle) {
+        m.last_used_ms.store(impl_->now_ms(), std::memory_order_release);
+    }
     return out;
 }
 
@@ -477,7 +540,11 @@ WakeResult ModelManagerBackend::wake_model(const std::string& model) {
 
 IdleStatus ModelManagerBackend::idle_status() const noexcept {
     IdleStatus out{};
-    out.idle_timeout_sec = impl_->default_idle_timeout_sec;
+    if (impl_->power_monitor) {
+        out.idle_timeout_sec = impl_->power_monitor->current_policy().idle_timeout_sec;
+    } else {
+        out.idle_timeout_sec = impl_->default_idle_timeout_sec;
+    }
     double min_idle = std::numeric_limits<double>::max();
     bool any_loaded = false;
     for (const auto& m : impl_->models) {
@@ -542,17 +609,29 @@ void ModelManagerBackend::run_chat_completion(
     const StreamCallback& on_chunk,
     std::atomic<bool>& client_disconnected
 ) {
-    PowerMonitor::ActiveWorkGuard work_guard(impl_->power_monitor.get());
     ChatCompletionRequest routed = req;
     if (is_auto_model_name(routed.model)) {
         routed.model = resolve_model_for_request(routed);
     }
     const size_t idx = impl_->resolve_index(routed.model);
-    impl_->ensure_memory_budget_for(idx);
     auto& m = *impl_->models[idx];
-    m.last_used_ms.store(impl_->now_ms(), std::memory_order_release);
+    if (client_disconnected.load(std::memory_order_acquire) ||
+        (routed.poll_disconnected && routed.poll_disconnected())) {
+        client_disconnected.store(true, std::memory_order_release);
+        return;
+    }
+    if (routed.no_wake && !m.backend->is_loaded()) {
+        throw ModelSleepingError("Model '" + m.id + "' is currently unloaded (no_wake=true)");
+    }
+    PowerMonitor::ActiveWorkGuard work_guard(impl_->power_monitor.get());
+    impl_->ensure_memory_budget_for(idx);
+    if (!routed.no_touch_idle) {
+        m.last_used_ms.store(impl_->now_ms(), std::memory_order_release);
+    }
     m.backend->run_chat_completion(routed, on_chunk, client_disconnected);
-    m.last_used_ms.store(impl_->now_ms(), std::memory_order_release);
+    if (!routed.no_touch_idle) {
+        m.last_used_ms.store(impl_->now_ms(), std::memory_order_release);
+    }
 }
 
 void ModelManagerBackend::run_completion(

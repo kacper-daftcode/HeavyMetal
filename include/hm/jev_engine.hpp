@@ -64,6 +64,14 @@ struct JevDecisionSpec {
     int rating_max = 5;
 };
 
+struct JevScoreOptions {
+    std::string priority = "interactive"; // "interactive" | "normal" | "background"
+    bool persist_cache = false;           // Ephemeral /v1/decide defaults to false (no 61.6MB GDN L2 churn)
+    bool no_wake = false;                 // Never wake unloaded model (returns HTTP 503 model_sleeping)
+    bool no_touch_idle = false;           // Do not reset idle unload timer (background piggyback)
+    std::function<bool()> poll_disconnected; // Optional non-blocking socket liveness & deadline probe
+};
+
 struct JevDecisionRequest {
     std::string request_id; // "dec-<hex>"
     std::string model = "auto";
@@ -77,6 +85,10 @@ struct JevDecisionRequest {
     std::string escalate_model;        // Optional explicit S2 model override; empty = auto escalate
     std::vector<JevDecisionSpec> decisions; // 1..32 decisions sharing `context` + `images`
     bool allow_local_file_images = false;
+    std::string priority = "interactive";   // "interactive" | "normal" | "background"
+    bool persist_cache = false;             // Default false: avoid committing ephemeral GDN anchors to L2 NVMe
+    bool no_wake = false;                   // If true, fail fast with HTTP 503 when target model is unloaded
+    bool no_touch_idle = false;             // If true, do not extend model idle timer
 };
 
 // Parse and strictly validate a POST /v1/decide JSON request body.
@@ -158,6 +170,7 @@ struct JevDecisionResponse {
     std::string model_used;
     std::string escalated_model; // Populated only when `any_escalated == true`
     bool any_escalated = false;
+    uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
     double elapsed_ms = 0.0;
     std::vector<JevDecisionResult> results;
@@ -250,6 +263,7 @@ struct JevScoreOutput {
     std::vector<float> candidate_logits; // Logits aligned 1:1 with `candidate_labels`
     uint32_t cached_tokens = 0;          // KV/prefix-cache tokens reused on this forward pass
     float label_mass = -1.0f;            // Optional fraction of full-vocab softmax mass on candidate tokens (<0 = N/A)
+    uint32_t prompt_tokens = 0;          // Prompt tokens processed on this forward pass
 };
 
 using JevScoreFn = std::function<JevScoreOutput(
@@ -286,7 +300,9 @@ JevDecisionResponse evaluate_jev_request(
     const std::string& primary_model,
     const std::string& escalate_model,
     JevPriorCache& prior_cache,
-    const JevScoreFn& score_fn
+    const JevScoreFn& score_fn,
+    bool parallel_scoring = false,
+    const std::function<bool()>& is_cancelled = {}
 );
 
 // Stateful runner owning a persistent thread-safe JevPriorCache across requests.
@@ -298,7 +314,9 @@ public:
         const JevDecisionRequest& req,
         const std::string& primary_model,
         const std::string& escalate_model,
-        const JevScoreFn& score_fn
+        const JevScoreFn& score_fn,
+        bool parallel_scoring = false,
+        const std::function<bool()>& is_cancelled = {}
     );
 
     JevPriorCache& prior_cache() noexcept { return prior_cache_; }

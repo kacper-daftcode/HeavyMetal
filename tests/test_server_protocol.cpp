@@ -1992,6 +1992,38 @@ void test_http_server_loopback(const hm::Qwen4Tokenizer* tok) {
         std::printf("  random per-request seed (omitted) + deterministic explicit seed OK\n");
     }
 
+    // 3i2. Cache pinning & background isolation fields on /v1/chat/completions
+    {
+        hm::JsonValue pin_req = hm::JsonValue::parse(
+            R"({"messages":[{"role":"user","content":"hi"}],"pin_prefix":true,"priority":"interactive"})");
+        auto pr = hm::HttpServer::parse_chat_completion_request(pin_req, "test-model");
+        CHECK(pr.pin_prefix);
+        CHECK(pr.persist_cache);
+        CHECK(!pr.no_wake);
+        CHECK(!pr.no_touch_idle);
+        CHECK(pr.priority.has_value() && *pr.priority == "interactive");
+
+        hm::JsonValue bg_req = hm::JsonValue::parse(
+            R"({"messages":[{"role":"user","content":"hi"}],"priority":"background","persist_cache":false,"no_wake":true,"no_touch_idle":true})");
+        auto br = hm::HttpServer::parse_chat_completion_request(bg_req, "test-model");
+        CHECK(!br.pin_prefix);
+        CHECK(!br.persist_cache);
+        CHECK(br.no_wake);
+        CHECK(br.no_touch_idle);
+        CHECK(br.priority.has_value() && *br.priority == "background");
+
+        bool bad_prio_threw = false;
+        try {
+            hm::JsonValue bad_p = hm::JsonValue::parse(
+                R"({"messages":[{"role":"user","content":"hi"}],"priority":"ultra"})");
+            (void)hm::HttpServer::parse_chat_completion_request(bad_p, "test-model");
+        } catch (const std::invalid_argument&) {
+            bad_prio_threw = true;
+        }
+        CHECK(bad_prio_threw);
+        std::printf("  pin_prefix / priority / persist_cache / no_wake / no_touch_idle parsing OK\n");
+    }
+
     // 3j. Graceful shutdown & zero leaked sockets/pipes
     server.stop();
     CHECK(!server.is_running());

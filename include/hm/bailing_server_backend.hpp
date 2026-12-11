@@ -109,6 +109,16 @@ public:
         bool allow_local_file_images,
         std::atomic<bool>& client_disconnected
     ) override;
+    JevScoreOutput score_decision_candidates_ex(
+        const std::string& model,
+        const std::string& prefix,
+        const std::string& suffix,
+        const std::vector<std::string>& images,
+        const std::vector<std::string>& candidate_labels,
+        bool allow_local_file_images,
+        std::atomic<bool>& client_disconnected,
+        const JevScoreOptions& opts
+    ) override;
 
     void shutdown();
 
@@ -152,6 +162,16 @@ public:
         const std::vector<std::string>& candidate_labels,
         bool allow_local_file_images,
         std::atomic<bool>& client_disconnected
+    ) override;
+    JevScoreOutput score_decision_candidates_ex(
+        const std::string& model,
+        const std::string& prefix,
+        const std::string& suffix,
+        const std::vector<std::string>& images,
+        const std::vector<std::string>& candidate_labels,
+        bool allow_local_file_images,
+        std::atomic<bool>& client_disconnected,
+        const JevScoreOptions& opts
     ) override;
 
     WakeResult wake() override;

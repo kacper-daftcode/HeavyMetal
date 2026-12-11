@@ -846,6 +846,7 @@ struct PrefixCache::L2Store {
     std::unordered_map<uint32_t, L2SegmentInfo> segments;
     uint32_t next_segment_id = 0;
     uint64_t physical_bytes = 0;
+    uint64_t anchor_physical_bytes = 0;
 
     // Telemetry counters (protected by owner.mu_)
     uint64_t evictions = 0;
@@ -1050,6 +1051,9 @@ struct PrefixCache::L2Store {
         physical_bytes = (physical_bytes >= it->second.file_bytes)
                              ? (physical_bytes - it->second.file_bytes)
                              : 0;
+        anchor_physical_bytes = (anchor_physical_bytes >= it->second.file_bytes)
+                                    ? (anchor_physical_bytes - it->second.file_bytes)
+                                    : 0;
         anchors.erase(it);
         index_dirty.store(true, std::memory_order_release);
     }
@@ -1240,6 +1244,16 @@ struct PrefixCache::L2Store {
 
         // Recompute exact physical_bytes and segment live statistics.
         recompute_segment_and_disk_stats();
+
+        // Enforce L2 budget & anchor ratio cap on startup so bloated legacy anchor dirs self-heal cleanly.
+        std::vector<std::filesystem::path> startup_unlinks;
+        enforce_l2_budget_locked(startup_unlinks);
+        for (const auto& p : startup_unlinks) {
+            ::unlink(p.c_str());
+        }
+        if (!startup_unlinks.empty()) {
+            persist_index_snapshot();
+        }
 
         const auto t1 = std::chrono::steady_clock::now();
         index_load_ms = elapsed_ms(t0, t1);
@@ -1525,8 +1539,12 @@ struct PrefixCache::L2Store {
             }
         }
         physical_bytes = 0;
+        anchor_physical_bytes = 0;
         for (const auto& [id, seg] : segments) physical_bytes += seg.file_bytes;
-        for (const auto& [h, a] : anchors) physical_bytes += a.file_bytes;
+        for (const auto& [h, a] : anchors) {
+            physical_bytes += a.file_bytes;
+            anchor_physical_bytes += a.file_bytes;
+        }
         for (const auto& [h, im] : images) physical_bytes += im.file_bytes;
     }
 
@@ -1934,6 +1952,7 @@ struct PrefixCache::L2Store {
             auto [it, inserted] = anchors.emplace(e.anchor_hash, e);
             if (inserted) {
                 physical_bytes += total_file_bytes;
+                anchor_physical_bytes += total_file_bytes;
                 ++anchors_written;
                 index_dirty.store(true, std::memory_order_release);
                 ++writes_since_index_save;
@@ -2012,8 +2031,37 @@ struct PrefixCache::L2Store {
         }
     }
 
-    // Evict oldest L2 entries/segments to keep physical_bytes <= max_l2_bytes.
+    // Evict oldest L2 entries/segments to keep physical_bytes <= max_l2_bytes
+    // and keep anchors within max_l2_anchor_ratio of max_l2_bytes.
     void enforce_l2_budget_locked(std::vector<std::filesystem::path>& files_to_unlink) {
+        if (owner.config_.max_l2_anchor_ratio > 0.0 && owner.config_.max_l2_anchor_ratio < 1.0 &&
+            owner.config_.max_l2_bytes > 0) {
+            const uint64_t max_anchor_bytes = static_cast<uint64_t>(
+                static_cast<double>(owner.config_.max_l2_bytes) * owner.config_.max_l2_anchor_ratio);
+            while (anchor_physical_bytes > max_anchor_bytes) {
+                uint64_t oldest_anc_tick = UINT64_MAX;
+                Hash256 oldest_anc_key{};
+                bool has_anc = false;
+                for (const auto& [h, a] : anchors) {
+                    if (!a.pinned && a.last_access_tick < oldest_anc_tick) {
+                        oldest_anc_tick = a.last_access_tick;
+                        oldest_anc_key = h;
+                        has_anc = true;
+                    }
+                }
+                if (!has_anc) break;
+                auto it = anchors.find(oldest_anc_key);
+                if (it == anchors.end()) break;
+                const uint64_t fb = it->second.file_bytes;
+                physical_bytes = (physical_bytes >= fb) ? (physical_bytes - fb) : 0;
+                anchor_physical_bytes = (anchor_physical_bytes >= fb) ? (anchor_physical_bytes - fb) : 0;
+                files_to_unlink.push_back(anchor_path(oldest_anc_key));
+                anchors.erase(it);
+                ++evictions;
+                index_dirty.store(true, std::memory_order_release);
+            }
+        }
+
         while (physical_bytes > owner.config_.max_l2_bytes) {
             // Find oldest unpinned anchor, oldest image, and oldest sealed unpinned segment.
             uint64_t oldest_anc_tick = UINT64_MAX;
@@ -2057,10 +2105,9 @@ struct PrefixCache::L2Store {
                 (!has_img || oldest_anc_tick <= oldest_img_tick)) {
                 auto it = anchors.find(oldest_anc_key);
                 if (it != anchors.end()) {
-                    physical_bytes =
-                        (physical_bytes >= it->second.file_bytes)
-                            ? (physical_bytes - it->second.file_bytes)
-                            : 0;
+                    const uint64_t fb = it->second.file_bytes;
+                    physical_bytes = (physical_bytes >= fb) ? (physical_bytes - fb) : 0;
+                    anchor_physical_bytes = (anchor_physical_bytes >= fb) ? (anchor_physical_bytes - fb) : 0;
                     files_to_unlink.push_back(anchor_path(oldest_anc_key));
                     anchors.erase(it);
                     ++evictions;
@@ -2790,7 +2837,9 @@ Hash256 PrefixCache::commit_page(const Hash256& parent_hash,
 
 bool PrefixCache::should_anchor(uint32_t seq_len, bool is_turn_or_tool_boundary) const noexcept {
     if (seq_len == 0 || (seq_len % kKvPageTokens) != 0) return false;
-    if (is_turn_or_tool_boundary) return true;
+    if (is_turn_or_tool_boundary) {
+        return seq_len >= config_.min_turn_anchor_seq_len;
+    }
     return config_.anchor_interval > 0 && (seq_len % config_.anchor_interval) == 0;
 }
 

@@ -41,6 +41,7 @@ struct AccessLogEntry {
     uint32_t completion_tokens = 0;
     uint32_t cached_tokens = 0;
     std::string error;
+    std::string detail;
 };
 
 class Logger {

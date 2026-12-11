@@ -954,6 +954,108 @@ void test_json_serialization_round_trip() {
     CHECK_EQ(parsed_no_esc.at("any_escalated").as_bool(), false);
 }
 
+void test_isolation_and_cache_flags_parsing() {
+    // Defaults: ephemeral persist_cache=false, interactive priority, no_wake=false, no_touch_idle=false
+    const hm::JsonValue def_body = hm::JsonValue::parse(R"({
+        "context": "hello",
+        "decisions": [{"id": "d1", "type": "noul", "question": "ok?"}]
+    })");
+    const auto dreq = hm::parse_jev_decision_request(def_body, "auto", false);
+    CHECK_EQ(dreq.priority, std::string("interactive"));
+    CHECK_EQ(dreq.persist_cache, false);
+    CHECK_EQ(dreq.no_wake, false);
+    CHECK_EQ(dreq.no_touch_idle, false);
+
+    // Explicit background isolation flags
+    const hm::JsonValue bg_body = hm::JsonValue::parse(R"({
+        "context": "email body",
+        "priority": "background",
+        "persist_cache": false,
+        "no_wake": true,
+        "no_touch_idle": true,
+        "decisions": [{"id": "d1", "type": "noul", "question": "urgent?"}]
+    })");
+    const auto breq = hm::parse_jev_decision_request(bg_body, "auto", false);
+    CHECK_EQ(breq.priority, std::string("background"));
+    CHECK_EQ(breq.persist_cache, false);
+    CHECK_EQ(breq.no_wake, true);
+    CHECK_EQ(breq.no_touch_idle, true);
+
+    // Invalid priority throws invalid_argument
+    bool threw = false;
+    try {
+        const hm::JsonValue bad = hm::JsonValue::parse(R"({
+            "context": "x",
+            "priority": "realtime",
+            "decisions": [{"id": "d1", "type": "noul", "question": "q?"}]
+        })");
+        (void)hm::parse_jev_decision_request(bad, "auto", false);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    CHECK(threw);
+}
+
+void test_parallel_scoring_and_cancellation() {
+    // 1) Parallel scoring produces bit-exact parity with sequential scoring across 6 Permute decisions
+    hm::JsonValue body = hm::JsonValue::object();
+    body.set("context", hm::JsonValue("Shared long agent log context for parallel batch test."));
+    body.set("calibrate", hm::JsonValue("permute"));
+    hm::JsonValue decs = hm::JsonValue::array();
+    for (int i = 0; i < 6; ++i) {
+        hm::JsonValue d = hm::JsonValue::object();
+        d.set("id", hm::JsonValue("dec_" + std::to_string(i)));
+        d.set("type", hm::JsonValue("noul"));
+        d.set("question", hm::JsonValue("Check condition #" + std::to_string(i) + "?"));
+        decs.push_back(std::move(d));
+    }
+    body.set("decisions", std::move(decs));
+    const auto req = hm::parse_jev_decision_request(body, "edge0-8b-a1b", false);
+
+    std::atomic<int> calls{0};
+    hm::JevScoreFn thread_safe_scorer = [&](const std::string&,
+                                            const std::string&,
+                                            const std::string& suffix,
+                                            const std::vector<std::string>&,
+                                            const std::vector<std::string>& labels) -> hm::JevScoreOutput {
+        calls.fetch_add(1, std::memory_order_relaxed);
+        CHECK_EQ(labels.size(), 2u);
+        const bool is_even = (suffix.find("#0") != std::string::npos ||
+                              suffix.find("#2") != std::string::npos ||
+                              suffix.find("#4") != std::string::npos);
+        const bool yes_first = (labels[0] == "Yes");
+        const float z_yes = is_even ? 3.5f : -2.5f;
+        const float z_no = is_even ? -2.5f : 3.5f;
+        std::vector<float> logits = yes_first ? std::vector<float>{z_yes, z_no}
+                                              : std::vector<float>{z_no, z_yes};
+        return hm::JevScoreOutput{std::move(logits), 64u, 0.99f, 120u};
+    };
+
+    hm::JevPriorCache cache(16);
+    const auto seq = hm::evaluate_jev_request(req, "edge0-8b-a1b", "", cache, thread_safe_scorer, false);
+    const auto par = hm::evaluate_jev_request(req, "edge0-8b-a1b", "", cache, thread_safe_scorer, true);
+    CHECK_EQ(seq.results.size(), 6u);
+    CHECK_EQ(par.results.size(), 6u);
+    CHECK_EQ(par.prompt_tokens, 12u * 120u);
+    for (size_t i = 0; i < 6; ++i) {
+        CHECK_EQ(seq.results[i].value.as_bool(), par.results[i].value.as_bool());
+        CHECK_NEAR(seq.results[i].confidence, par.results[i].confidence, 1e-12);
+    }
+
+    // 2) Cancellation probe stops immediately without burning remaining passes
+    std::atomic<int> cancel_calls{0};
+    bool cancelled = false;
+    try {
+        (void)hm::evaluate_jev_request(
+            req, "edge0-8b-a1b", "", cache, thread_safe_scorer, false,
+            [&]() { return cancel_calls.fetch_add(1) >= 2; });
+    } catch (const std::runtime_error&) {
+        cancelled = true;
+    }
+    CHECK(cancelled);
+    CHECK(cancel_calls.load() <= 4);
+}
+
 } // namespace
 
 int main() {
@@ -967,6 +1069,8 @@ int main() {
     test_rating_expected_and_entropy();
     test_system1_to_system2_escalation_selective();
     test_json_serialization_round_trip();
+    test_isolation_and_cache_flags_parsing();
+    test_parallel_scoring_and_cancellation();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "\nFAILED: %d check(s) failed\n", g_failures);

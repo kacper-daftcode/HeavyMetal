@@ -1700,9 +1700,11 @@ void HeavyMetalBatchEngine::init(const ServerEngineConfig& cfg) {
         pcfg.kv_page_bytes = impl_->kv_storage->page_bytes();
         pcfg.gdn_snapshot_budget = impl_->cfg.gdn_snapshot_budget;
         pcfg.anchor_interval = impl_->cfg.anchor_interval;
+        pcfg.min_turn_anchor_seq_len = 512;
         pcfg.enable_l2 = true;
         pcfg.cache_dir = impl_->cfg.cache_dir;
         pcfg.max_l2_bytes = impl_->cfg.max_l2_bytes;
+        pcfg.max_l2_anchor_ratio = 0.50;
         pcfg.namespace_fingerprint = compute_model_cache_fingerprint(
             impl_->loader.manifest(), impl_->cfg.fast_i8_prefill);
         impl_->prefix_cache = std::make_unique<PrefixCache>(pcfg, impl_->kv_storage.get());
@@ -3014,7 +3016,17 @@ void HeavyMetalHttpBackend::run_chat_completion(
     InferenceRequest ireq;
     static std::atomic<uint64_t> s_req_id_gen{1};
     ireq.request_id = s_req_id_gen.fetch_add(1, std::memory_order_relaxed);
-    ireq.priority = req.stream ? RequestPriority::Interactive : RequestPriority::Normal;
+    if (req.priority.has_value()) {
+        if (*req.priority == "background") {
+            ireq.priority = RequestPriority::Background;
+        } else if (*req.priority == "normal") {
+            ireq.priority = RequestPriority::Normal;
+        } else {
+            ireq.priority = RequestPriority::Interactive;
+        }
+    } else {
+        ireq.priority = req.stream ? RequestPriority::Interactive : RequestPriority::Normal;
+    }
     const ModelProfile req_profile = resolve_request_profile(impl_->cfg, req.model);
     ireq.profile = req_profile;
     ireq.prompt_ids = std::move(prompt_ids);
@@ -3092,8 +3104,8 @@ void HeavyMetalHttpBackend::run_chat_completion(
     }
     ireq.mtp_enabled = impl_->cfg.mtp3_enabled && (impl_->engine.mtp_drafter() != nullptr) && !constraint->is_active();
     ireq.mtp_draft_k = ireq.mtp_enabled ? 3u : 0u;
-    ireq.is_turn_boundary = true;
-    ireq.pin_prefix_on_commit = req.pin_prefix;
+    ireq.is_turn_boundary = req.persist_cache;
+    ireq.pin_prefix_on_commit = req.pin_prefix && req.persist_cache;
     ireq.on_admitted = [sync](uint32_t matched_tokens, bool, bool) {
         sync->cached_tokens.store(matched_tokens, std::memory_order_release);
     };
@@ -3576,6 +3588,21 @@ JevScoreOutput HeavyMetalHttpBackend::score_decision_candidates(
     bool allow_local_file_images,
     std::atomic<bool>& client_disconnected
 ) {
+    return score_decision_candidates_ex(
+        model, prefix, suffix, images, candidate_labels,
+        allow_local_file_images, client_disconnected, JevScoreOptions{});
+}
+
+JevScoreOutput HeavyMetalHttpBackend::score_decision_candidates_ex(
+    const std::string& model,
+    const std::string& prefix,
+    const std::string& suffix,
+    const std::vector<std::string>& images,
+    const std::vector<std::string>& candidate_labels,
+    bool allow_local_file_images,
+    std::atomic<bool>& client_disconnected,
+    const JevScoreOptions& opts
+) {
     if (candidate_labels.empty()) {
         throw std::invalid_argument("score_decision_candidates: candidate_labels must not be empty");
     }
@@ -3675,14 +3702,21 @@ JevScoreOutput HeavyMetalHttpBackend::score_decision_candidates(
     InferenceRequest ireq;
     static std::atomic<uint64_t> s_jev_req_id{0x10000000ULL};
     ireq.request_id = s_jev_req_id.fetch_add(1, std::memory_order_relaxed);
-    ireq.priority = RequestPriority::Interactive;
+    if (opts.priority == "background") {
+        ireq.priority = RequestPriority::Background;
+    } else if (opts.priority == "normal") {
+        ireq.priority = RequestPriority::Normal;
+    } else {
+        ireq.priority = RequestPriority::Interactive;
+    }
     ireq.profile = resolve_request_profile(impl_->cfg, model);
+    const uint32_t prompt_tok_count = static_cast<uint32_t>(prompt_ids.size());
     ireq.prompt_ids = std::move(prompt_ids);
     ireq.vision_spans = std::move(vision_spans);
     ireq.sampling_params.max_tokens = 1;
     ireq.mtp_enabled = false;
     ireq.mtp_draft_k = 0;
-    ireq.is_turn_boundary = true;
+    ireq.is_turn_boundary = opts.persist_cache;
     const size_t flat_count = cand_ids.size();
     ireq.decision_candidate_tokens = std::move(cand_ids);
     ireq.on_decision_logits = [sync](std::vector<float> logits, uint32_t cached, float mass) {
@@ -3725,7 +3759,9 @@ JevScoreOutput HeavyMetalHttpBackend::score_decision_candidates(
     {
         std::unique_lock<std::mutex> lk(sync->mu);
         while (!sync->done) {
-            if (client_disconnected.load(std::memory_order_acquire)) {
+            if (client_disconnected.load(std::memory_order_acquire) ||
+                (opts.poll_disconnected && opts.poll_disconnected())) {
+                client_disconnected.store(true, std::memory_order_release);
                 lk.unlock();
                 impl_->scheduler->cancel_request(rid);
                 impl_->wake_cv.notify_one();
@@ -3748,7 +3784,7 @@ JevScoreOutput HeavyMetalHttpBackend::score_decision_candidates(
         for (size_t idx : label_slots[i]) s += std::exp(static_cast<double>(sync->logits[idx]) - m);
         reduced[i] = static_cast<float>(m + std::log(s));
     }
-    return JevScoreOutput{std::move(reduced), sync->cached_tokens, sync->label_mass};
+    return JevScoreOutput{std::move(reduced), sync->cached_tokens, sync->label_mass, prompt_tok_count};
 }
 
 // ============================================================================
@@ -3832,8 +3868,18 @@ struct LazyHeavyMetalHttpBackend::Impl {
         touch_activity();
     }
 
-    std::shared_ptr<HeavyMetalHttpBackend> acquire_or_wake() {
+    std::shared_ptr<HeavyMetalHttpBackend> acquire_or_wake(
+        bool no_wake = false,
+        bool no_touch_idle = false
+    ) {
         std::lock_guard<std::mutex> lk(lifecycle_mu);
+        if (no_wake && !active) {
+            throw ModelSleepingError("Model is currently unloaded (no_wake=true)");
+        }
+        if (active && no_touch_idle) {
+            inflight.fetch_add(1, std::memory_order_acq_rel);
+            return active;
+        }
         bool was_loaded = false;
         double wake_ms = 0.0;
         ensure_awake_locked("incoming request", was_loaded, wake_ms);
@@ -4060,14 +4106,15 @@ void LazyHeavyMetalHttpBackend::run_chat_completion(
     const StreamCallback& on_chunk,
     std::atomic<bool>& client_disconnected
 ) {
-    auto backend = impl_->acquire_or_wake();
+    auto backend = impl_->acquire_or_wake(req.no_wake, req.no_touch_idle);
     struct InflightGuard {
         Impl* impl;
+        bool touch_idle;
         ~InflightGuard() {
-            impl->touch_activity();
+            if (touch_idle) impl->touch_activity();
             impl->inflight.fetch_sub(1, std::memory_order_acq_rel);
         }
-    } guard{impl_.get()};
+    } guard{impl_.get(), !req.no_touch_idle};
 
     backend->run_chat_completion(req, on_chunk, client_disconnected);
 }
@@ -4098,17 +4145,38 @@ JevScoreOutput LazyHeavyMetalHttpBackend::score_decision_candidates(
     bool allow_local_file_images,
     std::atomic<bool>& client_disconnected
 ) {
-    auto backend = impl_->acquire_or_wake();
+    return score_decision_candidates_ex(
+        model, prefix, suffix, images, candidate_labels,
+        allow_local_file_images, client_disconnected, JevScoreOptions{});
+}
+
+JevScoreOutput LazyHeavyMetalHttpBackend::score_decision_candidates_ex(
+    const std::string& model,
+    const std::string& prefix,
+    const std::string& suffix,
+    const std::vector<std::string>& images,
+    const std::vector<std::string>& candidate_labels,
+    bool allow_local_file_images,
+    std::atomic<bool>& client_disconnected,
+    const JevScoreOptions& opts
+) {
+    if (client_disconnected.load(std::memory_order_acquire) ||
+        (opts.poll_disconnected && opts.poll_disconnected())) {
+        client_disconnected.store(true, std::memory_order_release);
+        throw std::runtime_error("Client disconnected during /v1/decide");
+    }
+    auto backend = impl_->acquire_or_wake(opts.no_wake, opts.no_touch_idle);
     struct InflightGuard {
         Impl* impl;
+        bool touch_idle;
         ~InflightGuard() {
-            impl->touch_activity();
+            if (touch_idle) impl->touch_activity();
             impl->inflight.fetch_sub(1, std::memory_order_acq_rel);
         }
-    } guard{impl_.get()};
+    } guard{impl_.get(), !opts.no_touch_idle};
 
-    return backend->score_decision_candidates(
-        model, prefix, suffix, images, candidate_labels, allow_local_file_images, client_disconnected);
+    return backend->score_decision_candidates_ex(
+        model, prefix, suffix, images, candidate_labels, allow_local_file_images, client_disconnected, opts);
 }
 
 WakeResult LazyHeavyMetalHttpBackend::wake() {

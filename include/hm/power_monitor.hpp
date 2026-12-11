@@ -39,7 +39,7 @@ struct PowerPolicyConfig {
     bool prevent_sleep_while_active = true;
     bool unload_on_sleep = true;
     uint32_t ac_idle_timeout_sec = 300;
-    uint32_t battery_idle_timeout_sec = 60;
+    uint32_t battery_idle_timeout_sec = 180;
     uint32_t battery_max_slots = 2;
     uint32_t thermal_serious_max_slots = 2;
     uint32_t thermal_critical_max_slots = 1;

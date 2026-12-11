@@ -159,7 +159,7 @@ void test_policy_matrix_defaults() {
         s.low_power_mode = true;
         s.thermal_state = hm::ThermalState::Nominal;
         const auto p = hm::PowerMonitor::compute_policy(s, cfg);
-        CHECK_EQ(p.idle_timeout_sec, 60u);
+        CHECK_EQ(p.idle_timeout_sec, 180u);
         CHECK_EQ(p.max_slots_cap, 2u);
         CHECK(p.prefer_eco_model);
         CHECK(p.disable_speculative_mtp);
@@ -172,7 +172,7 @@ void test_policy_matrix_defaults() {
         s.low_power_mode = true;
         s.thermal_state = hm::ThermalState::Critical;
         const auto p = hm::PowerMonitor::compute_policy(s, cfg);
-        CHECK_EQ(p.idle_timeout_sec, 60u);
+        CHECK_EQ(p.idle_timeout_sec, 180u);
         CHECK_EQ(p.max_slots_cap, 1u);
         CHECK(p.prefer_eco_model);
         CHECK(p.disable_speculative_mtp);
@@ -187,7 +187,7 @@ void test_policy_matrix_defaults() {
         s.low_power_mode = false;
         s.thermal_state = hm::ThermalState::Nominal;
         const auto p = hm::PowerMonitor::compute_policy(s, cfg);
-        CHECK_EQ(p.idle_timeout_sec, 60u);
+        CHECK_EQ(p.idle_timeout_sec, 180u);
         CHECK_EQ(p.max_slots_cap, 2u);
         CHECK(p.prefer_eco_model);
         CHECK(!p.disable_speculative_mtp);
@@ -202,7 +202,7 @@ void test_policy_matrix_defaults() {
         s.low_power_mode = false;
         s.thermal_state = hm::ThermalState::Fair;
         const auto p = hm::PowerMonitor::compute_policy(s, cfg);
-        CHECK_EQ(p.idle_timeout_sec, 60u);
+        CHECK_EQ(p.idle_timeout_sec, 180u);
         CHECK_EQ(p.max_slots_cap, 2u);
         CHECK(p.prefer_eco_model);
         CHECK(!p.disable_speculative_mtp);
@@ -217,7 +217,7 @@ void test_policy_matrix_defaults() {
         s.low_power_mode = false;
         s.thermal_state = hm::ThermalState::Serious;
         const auto p = hm::PowerMonitor::compute_policy(s, cfg);
-        CHECK_EQ(p.idle_timeout_sec, 60u);
+        CHECK_EQ(p.idle_timeout_sec, 180u);
         CHECK_EQ(p.max_slots_cap, 2u);
         CHECK(p.prefer_eco_model);
         CHECK(!p.disable_speculative_mtp);
@@ -232,7 +232,7 @@ void test_policy_matrix_defaults() {
         s.low_power_mode = false;
         s.thermal_state = hm::ThermalState::Critical;
         const auto p = hm::PowerMonitor::compute_policy(s, cfg);
-        CHECK_EQ(p.idle_timeout_sec, 60u);
+        CHECK_EQ(p.idle_timeout_sec, 180u);
         CHECK_EQ(p.max_slots_cap, 1u);
         CHECK(p.prefer_eco_model);
         CHECK(p.disable_speculative_mtp);
@@ -247,7 +247,7 @@ void test_policy_matrix_defaults() {
         s.low_power_mode = true;
         s.thermal_state = hm::ThermalState::Nominal;
         const auto p = hm::PowerMonitor::compute_policy(s, cfg);
-        CHECK_EQ(p.idle_timeout_sec, 60u);
+        CHECK_EQ(p.idle_timeout_sec, 180u);
         CHECK_EQ(p.max_slots_cap, 2u);
         CHECK(p.prefer_eco_model);
         CHECK(p.disable_speculative_mtp);
@@ -262,7 +262,7 @@ void test_policy_matrix_defaults() {
         s.low_power_mode = true;
         s.thermal_state = hm::ThermalState::Critical;
         const auto p = hm::PowerMonitor::compute_policy(s, cfg);
-        CHECK_EQ(p.idle_timeout_sec, 60u);
+        CHECK_EQ(p.idle_timeout_sec, 180u);
         CHECK_EQ(p.max_slots_cap, 1u);
         CHECK(p.prefer_eco_model);
         CHECK(p.disable_speculative_mtp);
