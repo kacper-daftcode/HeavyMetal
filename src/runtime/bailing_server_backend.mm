@@ -1667,13 +1667,27 @@ bool BailingBatchEngine::restore_gdn_anchor(
     std::span<const uint32_t> kv_page_ids,
     const std::vector<uint8_t>& anchor_blob
 ) {
-    if (slot_id >= impl_->max_slots) return false;
+    if (slot_id >= impl_->max_slots || seq_len > impl_->max_seq_len) return false;
     if (anchor_blob.size() < sizeof(KdaAnchorHeader) + kKdaConvSlotBytes + kKdaStateSlotBytes) {
         return false;
     }
     KdaAnchorHeader hdr{};
     std::memcpy(&hdr, anchor_blob.data(), sizeof(hdr));
-    if (hdr.magic != kKdaAnchorMagic || hdr.num_layers != kBailingNumKdaLayers) return false;
+    if (hdr.magic != kKdaAnchorMagic || hdr.version != 1u ||
+        hdr.num_layers != kBailingNumKdaLayers || hdr.seq_len != seq_len) {
+        return false;
+    }
+    if (kv_page_ids.empty()) {
+        if (seq_len > impl_->cfg.uncached_context_limit()) return false;
+    } else {
+        if (kv_page_ids.size() > impl_->max_pages ||
+            uint64_t(seq_len) > uint64_t(kv_page_ids.size()) * kBailingKvPageTokens) {
+            return false;
+        }
+        for (uint32_t pid : kv_page_ids) {
+            if (pid >= impl_->kv_pool_pages) return false;
+        }
+    }
 
     impl_->cancel_pending_rollback(slot_id);
     impl_->slot_conv_bank[slot_id] = 0u;

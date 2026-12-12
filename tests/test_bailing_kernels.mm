@@ -3,6 +3,7 @@
 
 #include "hm/bailing_engine.hpp"
 #include "hm/bailing_kernels.hpp"
+#include "hm/bailing_server_backend.hpp"
 #include "hm/loader.hpp"
 #include "hm/metal_context.hpp"
 #include "hm/mtp3.hpp"
@@ -207,6 +208,63 @@ void test_generation_page_budget(const std::filesystem::path& model_dir) {
     std::printf("[PASS] Bailing generation page budget and cache exhaustion\n");
 }
 
+void test_batch_restore_anchor_validation(const std::filesystem::path& model_dir) {
+    hm::ServerEngineConfig cfg{};
+    cfg.model_dir = model_dir;
+    cfg.max_slots = 1;
+    cfg.max_seq_len = 256;
+    cfg.prefill_chunk = 256;
+    cfg.kv_pool_pages = 4;
+    cfg.enable_prefix_cache = false;
+    cfg.warmup = false;
+
+    hm::BailingBatchEngine engine;
+    engine.init(cfg);
+    engine.reset_slot(0);
+
+    std::vector<int32_t> p64(64, 42);
+    const std::vector<uint32_t> pages1{0};
+    hm::PrefillChunkRequest pr{};
+    pr.slot_id = 0;
+    pr.past_len = 0;
+    pr.tokens = p64;
+    pr.kv_page_ids = pages1;
+    pr.need_last_logits = true;
+    (void)engine.prefill_slot(pr);
+
+    const auto valid_blob = engine.capture_gdn_anchor(0, 64);
+    CHECK(valid_blob.size() > 16);
+
+    // Build a distinct sentinel blob with corrupted header or invalid page table;
+    // every invalid restore must return false without throwing or mutating slot 0.
+    auto bad_ver = valid_blob;
+    std::memset(bad_ver.data() + 16, 0x5A, std::min<size_t>(256, bad_ver.size() - 16));
+    uint32_t v2 = 2u;
+    std::memcpy(bad_ver.data() + 4, &v2, sizeof(v2));
+    CHECK(!engine.restore_gdn_anchor(0, 64, pages1, bad_ver));
+
+    auto other_blob = valid_blob;
+    std::memset(other_blob.data() + 16, 0xA5, std::min<size_t>(256, other_blob.size() - 16));
+    const std::vector<uint32_t> pages2{0, 1};
+    // Mismatched seq_len between argument and header.
+    CHECK(!engine.restore_gdn_anchor(0, 128, pages2, other_blob));
+    // OOB physical page ID.
+    const std::vector<uint32_t> oob_pages{4};
+    CHECK(!engine.restore_gdn_anchor(0, 64, oob_pages, other_blob));
+    // Insufficient page table for declared anchor seq_len (128 tokens with only 1 page).
+    uint32_t seq128 = 128u;
+    std::memcpy(other_blob.data() + 12, &seq128, sizeof(seq128));
+    CHECK(!engine.restore_gdn_anchor(0, 128, pages1, other_blob));
+    // Exceeds max_seq_len.
+    uint32_t seq320 = 320u;
+    std::memcpy(other_blob.data() + 12, &seq320, sizeof(seq320));
+    CHECK(!engine.restore_gdn_anchor(0, 320, pages2, other_blob));
+
+    // Slot 0 state must remain byte-exact with the original captured anchor.
+    CHECK(engine.capture_gdn_anchor(0, 64) == valid_blob);
+    std::printf("[PASS] BailingBatchEngine restore_gdn_anchor validation & atomicity\n");
+}
+
 } // namespace
 
 int main() {
@@ -227,6 +285,7 @@ int main() {
         }
 
         test_generation_page_budget(model_dir);
+        test_batch_restore_anchor_validation(model_dir);
         hm::HmqModelLoader loader;
         loader.load(ctx, model_dir, false, false);
 
