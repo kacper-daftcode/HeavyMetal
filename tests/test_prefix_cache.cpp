@@ -985,6 +985,56 @@ void test_anchor_hygiene_and_ratio_cap() {
                 static_cast<unsigned long long>(st.l2_pages_indexed));
 }
 
+void test_permanently_occupied_pages() {
+    std::printf("  [9] Permanently occupied L1 pages (Radix ancestors + pins + transient refs)...\n");
+    hm::PrefixCacheConfig cfg{};
+    cfg.max_l1_pages = 6;
+    cfg.kv_page_bytes = 256;
+    cfg.enable_l2 = false;
+
+    hm::MemoryKvPageStorage storage(cfg.max_l1_pages, cfg.kv_page_bytes);
+    hm::PrefixCache cache(cfg, &storage);
+
+    auto chain_ids = cache.allocate_pages(3);
+    CHECK(chain_ids.size() == 3);
+    auto chain_toks = make_tokens(3 * hm::kKvPageTokens, 7100);
+    auto chain = cache.commit_pages(hm::Hash256::zero(), 0, chain_toks, chain_ids, {}, /*keep_ref=*/false, /*pin=*/false);
+    CHECK(chain.page_ids.size() == 3);
+
+    // Separate page held by an external transient user (unpinned, ref_count=1).
+    auto ext_ids = cache.allocate_pages(1);
+    CHECK(ext_ids.size() == 1);
+    auto ext_toks = make_tokens(hm::kKvPageTokens, 7900);
+    auto ext = cache.commit_pages(hm::Hash256::zero(), 0, ext_toks, ext_ids, {}, /*keep_ref=*/true, /*pin=*/false);
+    CHECK(ext.page_ids.size() == 1);
+
+    // Uncommitted page owned privately by a caller.
+    auto uncomm = cache.allocate_page();
+    CHECK(uncomm.has_value());
+
+    // External transient refs are retryable, so they must not count as permanently occupied.
+    CHECK(cache.count_permanently_occupied_pages({}) == 0);
+    const std::vector<uint32_t> only_uncomm{*uncomm};
+    CHECK(cache.count_permanently_occupied_pages(only_uncomm) == 1);
+
+    // Pinning only the leaf blocks eviction of its unpinned Radix-tree ancestors too.
+    CHECK(cache.pin_page(chain.page_hashes[2]));
+    CHECK(cache.count_permanently_occupied_pages({}) == 3);
+
+    // Overlapping held IDs, pinned pages, and ancestors must not be double-counted.
+    const std::vector<uint32_t> overlap{chain.page_ids[0], chain.page_ids[2], *uncomm, *uncomm};
+    CHECK(cache.count_permanently_occupied_pages(overlap) == 4);
+
+    // Unpinning the leaf restores ancestor evictability unless held by the caller.
+    CHECK(cache.unpin_page(chain.page_hashes[2]));
+    const std::vector<uint32_t> hold_mid{chain.page_ids[1]};
+    CHECK(cache.count_permanently_occupied_pages(hold_mid) == 2);
+
+    cache.release_pages(ext.page_ids);
+    cache.free_uncommitted_page(*uncomm);
+    std::printf("      PASS\n");
+}
+
 } // namespace
 
 int main() {
@@ -997,6 +1047,7 @@ int main() {
     test_nvme_100k_benchmark();
     test_profile_root_hash_isolation();
     test_anchor_hygiene_and_ratio_cap();
+    test_permanently_occupied_pages();
     std::printf("=== ALL TESTS PASSED ===\n");
     return 0;
 }

@@ -3778,6 +3778,41 @@ std::optional<KvPageInfo> PrefixCache::inspect_page_by_id(uint32_t page_id) cons
     };
 }
 
+size_t PrefixCache::count_permanently_occupied_pages(std::span<const uint32_t> held_page_ids) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    const size_t total = config_.max_l1_pages;
+    std::vector<uint8_t> occupied(total, 0);
+    size_t count = 0;
+
+    auto mark_with_ancestors = [&](uint32_t page_id) {
+        if (page_id >= total || occupied[page_id]) return;
+        occupied[page_id] = 1;
+        ++count;
+        if (page_id >= l1_id_to_hash_.size() || !l1_id_to_hash_[page_id].has_value()) return;
+        auto it = l1_pages_.find(*l1_id_to_hash_[page_id]);
+        while (it != l1_pages_.end() && !it->second.parent_hash.is_zero()) {
+            auto pit = l1_pages_.find(it->second.parent_hash);
+            if (pit == l1_pages_.end()) break;
+            const uint32_t pid = pit->second.page_id;
+            if (pid >= total || occupied[pid]) break;
+            occupied[pid] = 1;
+            ++count;
+            it = pit;
+        }
+    };
+
+    for (uint32_t id : held_page_ids) {
+        mark_with_ancestors(id);
+    }
+    for (const auto& [h, node] : l1_pages_) {
+        (void)h;
+        if (node.pinned) {
+            mark_with_ancestors(node.page_id);
+        }
+    }
+    return count;
+}
+
 PrefixCacheStats PrefixCache::stats() const {
     std::lock_guard<std::mutex> lk(mu_);
     PrefixCacheStats s{};

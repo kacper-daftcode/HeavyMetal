@@ -2103,6 +2103,98 @@ static void test_continuous_batch_scheduler() {
         CHECK_TRUE(pcache->stats().l1_pages_in_use == 0, "KV recovery leaked pages");
     }
 
+    // 4F-d. Deadlock detection must account for unpinned Radix ancestors of a
+    // pinned leaf, and prefer evicting a victim that actually frees pages over
+    // a lower-priority slot holding zero pages.
+    {
+        // Part 1: Pin only the leaf of a 2-page chain in a 2-page pool.
+        auto pcache = make_prefix_cache(2, 4096);
+        auto ids = pcache->allocate_pages(2);
+        CHECK_TRUE(ids.size() == 2, "Expected 2 free pages");
+        auto chain_toks = make_prompt(128, 816);
+        auto cres = pcache->commit_pages(hm::Hash256::zero(), 0, chain_toks, ids, {}, false, false);
+        CHECK_TRUE(pcache->pin_page(cres.page_hashes[1]), "Failed to pin leaf page");
+
+        MockHeavyMetalBackend backend(1);
+        hm::SchedulerConfig cfg{};
+        cfg.max_slots = 1;
+        hm::ContinuousBatchScheduler sched(&backend, pcache.get(), cfg);
+        hm::InferenceRequest req{};
+        req.prompt_ids = make_prompt(16, 817);
+        req.sampling_params.max_tokens = 1;
+        hm::FinishReason reason = hm::FinishReason::None;
+        req.on_delta = [&](int32_t, bool fin, hm::FinishReason r) { if (fin) reason = r; };
+        sched.submit(req);
+        CHECK_TRUE(sched.step().requests_completed == 1 && !sched.has_work() &&
+                       reason == hm::FinishReason::Error,
+                   "Unpinned Radix ancestor of pinned leaf caused infinite retry");
+    }
+    {
+        // Part 2: In a 6-page pool, Interactive and Normal each grow to 3 pages
+        // while an admitted Background slot still holds 0 pages. Recovery must
+        // fail Normal (releasing 3 pages) so both Interactive and Background finish.
+        auto pcache = make_prefix_cache(6, 4096);
+        MockHeavyMetalBackend backend(3);
+        hm::SchedulerConfig cfg{};
+        cfg.max_slots = 3;
+        cfg.decode_steps_per_prefill = 200;
+        hm::ContinuousBatchScheduler sched(&backend, pcache.get(), cfg);
+
+        hm::InferenceRequest hi{};
+        hi.priority = hm::RequestPriority::Interactive;
+        hi.prompt_ids = make_prompt(63, 818);
+        hi.sampling_params.max_tokens = 132;
+        hi.mtp_enabled = false;
+        auto mid = hi;
+        mid.priority = hm::RequestPriority::Normal;
+        mid.prompt_ids = make_prompt(63, 819);
+        hm::InferenceRequest bg{};
+        bg.priority = hm::RequestPriority::Background;
+        bg.prompt_ids = make_prompt(16, 820);
+        bg.sampling_params.max_tokens = 4;
+        bg.mtp_enabled = false;
+
+        std::vector<int32_t> hi_out, bg_out;
+        hm::FinishReason hi_reason = hm::FinishReason::None;
+        hm::FinishReason mid_reason = hm::FinishReason::None;
+        hm::FinishReason bg_reason = hm::FinishReason::None;
+        hi.on_delta = [&](int32_t tok, bool fin, hm::FinishReason r) {
+            if (tok >= 0) hi_out.push_back(tok);
+            if (fin) hi_reason = r;
+        };
+        mid.on_delta = [&](int32_t, bool fin, hm::FinishReason r) { if (fin) mid_reason = r; };
+        bg.on_delta = [&](int32_t tok, bool fin, hm::FinishReason r) {
+            if (tok >= 0) bg_out.push_back(tok);
+            if (fin) bg_reason = r;
+        };
+
+        // Prefill Normal first, then Interactive (Interactive prefill runs immediately
+        // even with a Normal decoder active), leaving 4 free pages for Background admission.
+        sched.submit(mid);
+        CHECK_TRUE(sched.step().ran_prefill, "Normal prefill failed");
+        sched.submit(hi);
+        CHECK_TRUE(sched.step().ran_prefill, "Interactive prefill failed");
+        // Admit Background while headroom exists (0 pages owned while decoders run).
+        const uint64_t bg_id = sched.submit(bg);
+        CHECK_TRUE(sched.step().ran_decode_batch, "Expected decode step admitting Background");
+        const auto bg_snap = sched.get_slot_snapshot(bg_id);
+        CHECK_TRUE(bg_snap.has_value() && bg_snap->phase == hm::SlotPhase::Prefilling &&
+                       bg_snap->kv_pages.empty(),
+                   "Background slot was not admitted with zero pages");
+
+        for (int i = 0; i < 250 && sched.has_work(); ++i) sched.step();
+        CHECK_TRUE(!sched.has_work(), "Three-slot KV recovery stalled");
+        CHECK_TRUE(hi_reason == hm::FinishReason::Length &&
+                       mid_reason == hm::FinishReason::Error &&
+                       bg_reason == hm::FinishReason::Length,
+                   "KV recovery killed zero-page Background instead of page-holding Normal");
+        CHECK_TRUE(hi_out == MockHeavyMetalBackend::reference_generate(hi.prompt_ids, 132),
+                   "Interactive output changed during three-slot KV recovery");
+        CHECK_TRUE(bg_out == MockHeavyMetalBackend::reference_generate(bg.prompt_ids, 4),
+                   "Background output changed during three-slot KV recovery");
+        CHECK_TRUE(pcache->stats().l1_pages_in_use == 0, "Three-slot KV recovery leaked pages");
+    }
+
     // 4G. RequestCompletionStats / InferenceRequest::on_complete ordering & exact MTP telemetry
     //     Verifies on_complete fires strictly BEFORE final on_delta(finished=true), at most once,
     //     and matches SlotSnapshot & SchedulerMetrics across normal finish, sync cancel, queued
@@ -2708,6 +2800,76 @@ static void test_continuous_batch_scheduler() {
         sched.run_until_idle();
         CHECK_TRUE(backend.verified_pending && backend.full_batch, "Speculative transition dropped drafts or slots");
         CHECK_TRUE(sched.metrics().total_gen_tokens == 5 * 64, "Speculative transition lost generated tokens");
+    }
+
+    // 4M. Higher-priority non-speculative decoders filling mtp_max_active_slots
+    // must not starve a lower-priority decoder with stale pending drafts or block
+    // trailing non-speculative decoders behind it.
+    {
+        struct NoStarveBackend final : MockHeavyMetalBackend {
+            explicit NoStarveBackend(uint32_t max_s) : MockHeavyMetalBackend(max_s) {}
+            bool saw_all_six_batch = false;
+            std::vector<hm::DecodeVerifySlotOutput> decode_verify_batch(
+                std::span<const hm::DecodeVerifySlotInput> batch
+            ) override {
+                const bool speculative = std::any_of(batch.begin(), batch.end(),
+                    [](const auto& in) { return !in.draft_tokens.empty(); });
+                CHECK_TRUE(!speculative || batch.size() <= 4,
+                           "4M speculative batch exceeded mtp_max_active_slots");
+                if (batch.size() == 6) saw_all_six_batch = true;
+                return MockHeavyMetalBackend::decode_verify_batch(batch);
+            }
+        } backend(6);
+
+        hm::SchedulerConfig cfg{};
+        cfg.max_slots = 6;
+        cfg.mtp_max_active_slots = 4;
+        cfg.max_batch_tokens = 32;
+        hm::ContinuousBatchScheduler sched(&backend, nullptr, cfg);
+
+        // Slot 0 (Normal, MTP enabled) prefills first and queues pending drafts.
+        hm::InferenceRequest spec_lo{};
+        spec_lo.priority = hm::RequestPriority::Normal;
+        spec_lo.prompt_ids = make_prompt(16, 4030);
+        spec_lo.sampling_params.max_tokens = 24;
+        spec_lo.mtp_enabled = true;
+        spec_lo.mtp_draft_k = 3;
+        std::vector<int32_t> spec_lo_out;
+        spec_lo.on_delta = [&](int32_t tok, bool, hm::FinishReason) {
+            if (tok >= 0) spec_lo_out.push_back(tok);
+        };
+        sched.submit(spec_lo);
+        CHECK_TRUE(sched.step().ran_prefill, "4M initial speculative prefill failed");
+
+        // Four Interactive non-speculative decoders and a trailing Normal decoder join.
+        for (uint32_t i = 0; i < 4; ++i) {
+            hm::InferenceRequest hi{};
+            hi.priority = hm::RequestPriority::Interactive;
+            hi.prompt_ids = make_prompt(16, 4031 + i);
+            hi.sampling_params.max_tokens = 24;
+            hi.mtp_enabled = false;
+            sched.submit(std::move(hi));
+        }
+        hm::InferenceRequest trailing{};
+        trailing.priority = hm::RequestPriority::Normal;
+        trailing.prompt_ids = make_prompt(16, 4035);
+        trailing.sampling_params.max_tokens = 24;
+        trailing.mtp_enabled = false;
+        std::vector<int32_t> trailing_out;
+        trailing.on_delta = [&](int32_t tok, bool, hm::FinishReason) {
+            if (tok >= 0) trailing_out.push_back(tok);
+        };
+        sched.submit(trailing);
+
+        const uint64_t steps = sched.run_until_idle();
+        CHECK_TRUE(steps < 80, "4M decode batch starved lower-priority slots");
+        CHECK_TRUE(backend.saw_all_six_batch,
+                   "4M stale drafts prevented full 6-slot non-speculative batch");
+        CHECK_TRUE(spec_lo_out == MockHeavyMetalBackend::reference_generate(spec_lo.prompt_ids, 24),
+                   "4M stale-draft slot output diverged");
+        CHECK_TRUE(trailing_out == MockHeavyMetalBackend::reference_generate(trailing.prompt_ids, 24),
+                   "4M trailing slot output diverged");
+        CHECK_TRUE(sched.metrics().total_gen_tokens == 6 * 24, "4M lost generated tokens");
     }
 }
 

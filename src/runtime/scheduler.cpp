@@ -1959,15 +1959,27 @@ StepSummary ContinuousBatchScheduler::step() {
                         }
                         continue;
                     }
-                    const uint32_t need = 1u + static_cast<uint32_t>(slots_[sid].pending_draft_tokens.size());
-                    if (!packed.empty() && budget_used + need > config_.max_batch_tokens) {
-                        continue;
+                    if (!packed.empty() && budget_used + 1u > config_.max_batch_tokens) {
+                        break;
                     }
+                    uint32_t need = 1u + static_cast<uint32_t>(slots_[sid].pending_draft_tokens.size());
                     // New decoders can join after drafts have been generated.
                     // Verify outstanding drafts within the backend's slot cap,
                     // then allow full-width batches again once they drain.
-                    if ((speculative || need > 1u) && packed.size() >= config_.mtp_max_active_slots) {
-                        break;
+                    if (packed.size() >= config_.mtp_max_active_slots) {
+                        if (speculative) break;
+                        if (need > 1u) {
+                            // Higher-priority non-speculative slots already reached the
+                            // speculative slot cap; drop stale drafts so lower-priority
+                            // decoders neither starve nor block trailing slots.
+                            slots_[sid].pending_draft_tokens.clear();
+                            slots_[sid].pending_draft_logits.clear();
+                            slots_[sid].pending_draft_dists.clear();
+                            need = 1u;
+                        }
+                    }
+                    if (!packed.empty() && budget_used + need > config_.max_batch_tokens) {
+                        continue;
                     }
                     packed.push_back(sid);
                     budget_used += need;
@@ -1986,23 +1998,30 @@ StepSummary ContinuousBatchScheduler::step() {
             }
 
             // A full KV pool can block every slot indefinitely. Count only pages
-            // held by this scheduler and pins. External users and L2 writers may
-            // release their references, so their pages remain retryable.
+            // held by this scheduler, pinned pages, and cached Radix ancestors
+            // blocking their eviction. External users and L2 writers may release
+            // their references, so their pages remain retryable.
             if (!summary.did_work && prefix_cache_) {
-                const auto ps = prefix_cache_->stats();
-                std::vector<bool> held(ps.l1_pages_total);
-                size_t occupied = 0;
-                Slot* victim = nullptr;
+                const uint32_t total_pages = prefix_cache_->config().max_l1_pages;
+                std::vector<uint32_t> slot_ref_count(total_pages, 0u);
+                std::vector<uint32_t> held_ids;
+                Slot* victim_releasing = nullptr;
+                Slot* fallback_victim = nullptr;
                 Slot* cheapest = nullptr;
                 size_t min_extra = SIZE_MAX;
+
+                auto better_victim = [](const Slot* cur, const Slot& cand) {
+                    return !cur || cand.priority < cur->priority ||
+                           (cand.priority == cur->priority && cand.admitted_at > cur->admitted_at);
+                };
+
                 for (auto& sl : slots_) {
                     if (sl.phase == SlotPhase::Empty) continue;
-                    occupied += sl.uncommitted_pages.size();
-                    for (uint32_t id : sl.uncommitted_pages) held[id] = true;
+                    for (uint32_t id : sl.uncommitted_pages) {
+                        if (id < total_pages && slot_ref_count[id]++ == 0u) held_ids.push_back(id);
+                    }
                     for (uint32_t id : sl.kv_pages) {
-                        if (held[id]) continue; // Shared prefix.
-                        held[id] = true;
-                        ++occupied;
+                        if (id < total_pages && slot_ref_count[id]++ == 0u) held_ids.push_back(id);
                     }
 
                     // A decoder can drop speculative tokens and run one step.
@@ -2015,21 +2034,31 @@ StepSummary ContinuousBatchScheduler::step() {
                         cheapest = &sl;
                         min_extra = extra;
                     }
-                    if (!victim || sl.priority < victim->priority ||
-                        (sl.priority == victim->priority && sl.admitted_at > victim->admitted_at)) {
-                        victim = &sl;
+                    if (better_victim(fallback_victim, sl)) {
+                        fallback_victim = &sl;
                     }
                 }
 
-                if (ps.l1_pages_pinned && victim) {
-                    for (uint32_t id = 0; id < held.size() && occupied + min_extra <= held.size(); ++id) {
-                        if (held[id]) continue;
-                        const auto page = prefix_cache_->inspect_page_by_id(id);
-                        if (page && page->pinned) ++occupied;
+                for (auto& sl : slots_) {
+                    if (sl.phase == SlotPhase::Empty) continue;
+                    bool releases_unique = !sl.uncommitted_pages.empty();
+                    if (!releases_unique) {
+                        for (uint32_t id : sl.kv_pages) {
+                            if (id < total_pages && slot_ref_count[id] == 1u) {
+                                releases_unique = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (releases_unique && better_victim(victim_releasing, sl)) {
+                        victim_releasing = &sl;
                     }
                 }
 
-                if (victim && occupied + min_extra > ps.l1_pages_total) {
+                Slot* victim = victim_releasing ? victim_releasing : fallback_victim;
+                const size_t occupied = prefix_cache_->count_permanently_occupied_pages(held_ids);
+
+                if (victim && (min_extra > total_pages || occupied > total_pages - min_extra)) {
                     // No slot can advance even after all transient refs drain.
                     finalize_slot_locked(*victim, FinishReason::Error, true, callbacks, complete_callbacks);
                     ++summary.requests_completed;

@@ -359,6 +359,10 @@ public:
     // Inspection & diagnostics.
     std::optional<KvPageInfo> inspect_page(const Hash256& page_hash) const;
     std::optional<KvPageInfo> inspect_page_by_id(uint32_t page_id) const;
+    // Count distinct L1 pages that cannot be evicted even after all transient
+    // external refs drain: pages in `held_page_ids`, pinned cached pages, and
+    // their Radix-tree ancestors.
+    size_t count_permanently_occupied_pages(std::span<const uint32_t> held_page_ids) const;
     PrefixCacheStats stats() const;
     const PrefixCacheConfig& config() const noexcept { return config_; }
     bool l2_active() const noexcept;
