@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "hm/bailing_engine.hpp"
 #include "hm/bailing_kernels.hpp"
 #include "hm/loader.hpp"
 #include "hm/metal_context.hpp"
@@ -15,6 +16,7 @@
 #include <filesystem>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -86,10 +88,135 @@ void dequant_row_affine4(
     }
 }
 
+void test_affine4_scratch_capacity(
+    const hm::BailingKernelDispatcher& kd, id<MTLDevice> dev, id<MTLCommandQueue> queue
+) {
+    // At M=48 the dispatcher may dequantize the whole matrix. A nonzero
+    // offset makes the same buffer too small, as with the real LM head.
+    constexpr uint32_t M = 48, N = 128, K = 128;
+    constexpr size_t packed_bytes = N * K / 2;
+    constexpr size_t scratch_bytes = N * K * sizeof(uint16_t);
+    __attribute__((objc_precise_lifetime)) id<MTLBuffer> weights =
+        make_buf(dev, packed_bytes + N * (K / 64) * sizeof(hm::AffineScaleBias));
+    auto x = make_buf(dev, M * K * sizeof(uint16_t));
+    auto y = make_buf(dev, M * N * sizeof(float));
+    auto scratch = make_buf(dev, scratch_bytes);
+    auto* q = static_cast<uint8_t*>(weights.contents);
+    auto* sb = reinterpret_cast<hm::AffineScaleBias*>(q + packed_bytes);
+    auto* xp = static_cast<uint16_t*>(x.contents);
+    for (size_t i = 0; i < packed_bytes; ++i) q[i] = uint8_t(i * 13 + i / 37);
+    for (size_t i = 0; i < N * (K / 64); ++i) {
+        sb[i] = {hm::float_to_bf16_rne(0.5f), hm::float_to_bf16_rne(-4.0f)};
+    }
+    for (size_t i = 0; i < M * K; ++i) xp[i] = f_to_bf16(float(i % 7) - 3.0f);
+
+    hm::HmqTensorEntry entry;
+    entry.dtype = hm::DType::AFFINE4_G64;
+    entry.shape = {N, K};
+    hm::LoadedTensor w{&entry, q, sb, (__bridge void*)weights, 0, packed_bytes};
+    for (uint64_t offset : {0u, 256u}) {
+        std::memset(scratch.contents, 0xa5, scratch_bytes);
+        std::memset(y.contents, 0xff, y.length);
+        run_cb(queue, ^(id<MTLComputeCommandEncoder> enc) {
+            kd.encode_affine4_lora_linear(
+                (__bridge void*)enc, (__bridge void*)x, 0, w, nullptr,
+                nullptr, 0, (__bridge void*)scratch, offset,
+                nullptr, 0, (__bridge void*)y, 0, M, true);
+        });
+        if (offset != 0) {
+            const auto* bytes = static_cast<const uint8_t*>(scratch.contents);
+            CHECK(std::all_of(bytes, bytes + scratch_bytes, [](uint8_t b) { return b == 0xa5; }));
+        }
+        std::vector<float> row;
+        const auto* yp = static_cast<const float*>(y.contents);
+        for (uint32_t n = 0; n < N; ++n) {
+            dequant_row_affine4(w, n, row);
+            for (uint32_t m = 0; m < M; ++m) {
+                float ref = 0.0f;
+                for (uint32_t k = 0; k < K; ++k) ref += bf16_to_f(xp[m * K + k]) * row[k];
+                CHECK(yp[m * N + n] == ref); // All products and sums are exact half-integers.
+            }
+        }
+    }
+    std::printf("[PASS] AFFINE4 full and undersized BF16 scratch\n");
+}
+
+void test_generation_page_budget(const std::filesystem::path& model_dir) {
+    hm::EngineOptions opts;
+    opts.model_dir = model_dir;
+    opts.max_seq_len = 256;
+    opts.kv_pool_pages = 4;
+    opts.enable_prefix_cache = true;
+    opts.prefix_cache_cfg.enable_l2 = false;
+    hm::BailingEngine engine;
+    engine.init(opts);
+
+    hm::SamplingParams params;
+    params.max_tokens = 64;
+    std::vector<int32_t> prompt(255, 42), generated;
+    engine.generate(prompt, params, generated);
+    CHECK(generated.size() <= 1);
+    CHECK(engine.seq_len() == 255);
+    const auto expected = generated;
+
+    // Three cached pages are retained by a prefix hit. Temporarily reserve
+    // the fourth and verify that the engine fails before writing any KV.
+    auto held = engine.prefix_cache()->allocate_page();
+    CHECK(held.has_value());
+    bool exhausted = false;
+    try {
+        engine.generate(prompt, params, generated);
+    } catch (const std::runtime_error& e) {
+        exhausted = std::strstr(e.what(), "insufficient free KV pages") != nullptr;
+    }
+    CHECK(exhausted);
+    engine.prefix_cache()->free_uncommitted_page(*held);
+
+    params.max_tokens = UINT32_MAX;
+    const auto stats = engine.generate(prompt, params, generated);
+    CHECK(stats.cached_prefix_tokens == 192);
+    CHECK(generated == expected);
+    prompt.resize(257, 42);
+    bool oversized = false;
+    try {
+        engine.generate(prompt, params, generated);
+    } catch (const std::runtime_error& e) {
+        oversized = std::strstr(e.what(), "prompt exceeds max_seq_len") != nullptr;
+    }
+    CHECK(oversized);
+    engine.reset_state();
+    engine.set_page_table({3});
+    for (const auto& pages : std::vector<std::vector<int32_t>>{{-1}, {4}, {1, 1}}) {
+        bool rejected = false;
+        try {
+            engine.set_page_table(pages);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        CHECK(rejected);
+        CHECK(engine.page_table() == std::vector<int32_t>{3});
+    }
+    bool unmapped = false;
+    try {
+        engine.forward(prompt.data(), 65);
+    } catch (const std::runtime_error& e) {
+        unmapped = std::strstr(e.what(), "insufficient mapped KV pages") != nullptr;
+    }
+    CHECK(unmapped);
+    CHECK(engine.seq_len() == 0);
+    std::printf("[PASS] Bailing generation page budget and cache exhaustion\n");
+}
+
 } // namespace
 
 int main() {
     @autoreleasepool {
+        hm::MetalContext ctx;
+        hm::BailingKernelDispatcher kd(ctx);
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
+        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx.mtl_queue_raw();
+        test_affine4_scratch_capacity(kd, dev, queue);
+
         std::filesystem::path model_dir;
         if (const char* env_hmq = std::getenv("HM_TEST_EDGE0_DIR"); env_hmq && env_hmq[0] != '\0') {
             model_dir = env_hmq;
@@ -99,12 +226,9 @@ int main() {
             return 0;
         }
 
-        hm::MetalContext ctx;
+        test_generation_page_budget(model_dir);
         hm::HmqModelLoader loader;
         loader.load(ctx, model_dir, false, false);
-        hm::BailingKernelDispatcher kd(ctx);
-        id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
-        id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx.mtl_queue_raw();
 
         std::mt19937 rng(42);
         std::normal_distribution<float> nd(0.0f, 0.5f);

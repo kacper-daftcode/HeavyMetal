@@ -36,6 +36,7 @@ public:
 
     // BatchStepBackend interface
     size_t vocab_size() const noexcept override;
+    uint32_t uncached_context_limit() const noexcept override { return config().uncached_context_limit(); }
     void reset_slot(uint32_t slot_id) override;
     void release_slot(uint32_t slot_id) override;
     PrefillChunkOutput prefill_slot(const PrefillChunkRequest& req) override;

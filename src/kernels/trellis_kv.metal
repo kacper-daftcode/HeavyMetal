@@ -189,7 +189,7 @@ struct TkvBestStep {
 inline __attribute__((always_inline)) TkvBestStep hm_tkv_viterbi_step16(
     float x,
     float4 mv0, float4 mv1, float4 mv2, float4 mv3,
-    const threadgroup float* prev_cost,
+    const threadgroup float4* prev_cost,
     uint base_sp
 ) {
     const float4 xv = float4(x);
@@ -198,18 +198,10 @@ inline __attribute__((always_inline)) TkvBestStep hm_tkv_viterbi_step16(
     const float4 d2 = mv2 - xv;
     const float4 d3 = mv3 - xv;
 
-    const float4 p0 = float4(
-        prev_cost[(0u  << 3u) | base_sp], prev_cost[(1u  << 3u) | base_sp],
-        prev_cost[(2u  << 3u) | base_sp], prev_cost[(3u  << 3u) | base_sp]);
-    const float4 p1 = float4(
-        prev_cost[(4u  << 3u) | base_sp], prev_cost[(5u  << 3u) | base_sp],
-        prev_cost[(6u  << 3u) | base_sp], prev_cost[(7u  << 3u) | base_sp]);
-    const float4 p2 = float4(
-        prev_cost[(8u  << 3u) | base_sp], prev_cost[(9u  << 3u) | base_sp],
-        prev_cost[(10u << 3u) | base_sp], prev_cost[(11u << 3u) | base_sp]);
-    const float4 p3 = float4(
-        prev_cost[(12u << 3u) | base_sp], prev_cost[(13u << 3u) | base_sp],
-        prev_cost[(14u << 3u) | base_sp], prev_cost[(15u << 3u) | base_sp]);
+    // The 16 predecessors of each state are contiguous in the transposed
+    // cost table. All 16 lanes with the same base_sp read the same vectors.
+    const threadgroup float4* p = prev_cost + base_sp * 4u;
+    const float4 p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3];
 
     const float4 c0 = fma(d0, d0, p0);
     const float4 c1 = fma(d1, d1, p1);
@@ -304,7 +296,7 @@ kernel void hm_trellis_kv_store_fused(
     // Static TG-SRAM: 18,608 bytes (18.17 KiB, strictly <= 32,768 B M5 Max limit)
     threadgroup uchar tg_bp[128u * 128u];   // 16,384 B (4-bit backpointers, 2 steps/byte)
     threadgroup float tg_x[256u];           //  1,024 B (rotated normalized vector)
-    threadgroup float tg_cost[2u][128u];    //  1,024 B (ping-pong FP32 Viterbi path costs)
+    threadgroup float4 tg_cost[2u][32u];   // [step & 1][state & 7][(state >> 3) / 4]
     threadgroup float tg_min_val[4u];       //     16 B
     threadgroup uint  tg_min_idx[4u];       //     16 B
     threadgroup uint  tg_out[34u];          //    136 B (tg_out[33] = rms_bits)
@@ -354,7 +346,10 @@ kernel void hm_trellis_kv_store_fused(
         tg_x[base + 6u] = x_hi.z; tg_x[base + 7u] = x_hi.w;
     }
 
-    tg_cost[0][sn] = 0.0f;
+    const uint cost_idx = (sn & 7u) * 16u + (sn >> 3u);
+    auto cost_even = (threadgroup float*)tg_cost[0];
+    auto cost_odd = (threadgroup float*)tg_cost[1];
+    cost_even[cost_idx] = 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tg_out[33u] == 0u) {
@@ -367,18 +362,18 @@ kernel void hm_trellis_kv_store_fused(
         // Even step t = 2*k (4-way parallel reduction for ILP across p = 0..15)
         const TkvBestStep s_even = hm_tkv_viterbi_step16(
             tg_x[2u * k], mv0, mv1, mv2, mv3, tg_cost[0], base_sp);
-        tg_cost[1][sn] = s_even.cost;
+        cost_odd[cost_idx] = s_even.cost;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // Odd step t = 2*k + 1
         const TkvBestStep s_odd = hm_tkv_viterbi_step16(
             tg_x[2u * k + 1u], mv0, mv1, mv2, mv3, tg_cost[1], base_sp);
-        tg_cost[0][sn] = s_odd.cost;
+        cost_even[cost_idx] = s_odd.cost;
         tg_bp[k * 128u + sn] = uchar(s_even.pred | (s_odd.pred << 4u));
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    float my_c = tg_cost[0][sn];
+    float my_c = cost_even[cost_idx];
     uint my_idx = sn;
     #pragma unroll
     for (uint offset = 16u; offset >= 1u; offset >>= 1u) {
@@ -461,7 +456,7 @@ kernel void hm_trellis_kv_store_fused_small(
     // Static TG-SRAM: 18,608 bytes (18.17 KiB, strictly <= 32,768 B M5 Max limit)
     threadgroup uchar tg_bp[128u * 128u];   // 16,384 B (4-bit backpointers, 2 steps/byte)
     threadgroup float tg_x[256u];           //  1,024 B (rotated normalized vector)
-    threadgroup float tg_cost[2u][128u];    //  1,024 B (ping-pong FP32 Viterbi path costs)
+    threadgroup float4 tg_cost[2u][32u];   // Same layout as the prefill kernel.
     threadgroup float tg_min_val[4u];       //     16 B
     threadgroup uint  tg_min_idx[4u];       //     16 B
     threadgroup uint  tg_out[34u];          //    136 B (tg_out[33] = rms_bits)
@@ -511,7 +506,10 @@ kernel void hm_trellis_kv_store_fused_small(
         tg_x[base + 6u] = x_hi.z; tg_x[base + 7u] = x_hi.w;
     }
 
-    if (q == 0u) tg_cost[0][sn] = 0.0f;
+    const uint cost_idx = (sn & 7u) * 16u + (sn >> 3u);
+    auto cost_even = (threadgroup float*)tg_cost[0];
+    auto cost_odd = (threadgroup float*)tg_cost[1];
+    if (tid < 32u) tg_cost[0][tid] = float4(0.0f);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Fast path for exact zero vectors
@@ -522,19 +520,17 @@ kernel void hm_trellis_kv_store_fused_small(
 
     // 3. Single-pass 256-step 4-way-parallel Viterbi DP (4 threads/state!)
     const uint base_sp = sn >> 4u;
-    const uint sp0 = ((p_base + 0u) << 3u) | base_sp;
-    const uint sp1 = ((p_base + 1u) << 3u) | base_sp;
-    const uint sp2 = ((p_base + 2u) << 3u) | base_sp;
-    const uint sp3 = ((p_base + 3u) << 3u) | base_sp;
+    const uint sp = base_sp * 4u + q;
 
     for (uint k = 0u; k < 128u; ++k) {
         // ---- Even step t = 2*k (read tg_cost[0], write tg_cost[1]) ----
         const float x0 = tg_x[2u * k];
         float d0 = v0 - x0, d1 = v1 - x0, d2 = v2 - x0, d3 = v3 - x0;
-        float c0 = fma(d0, d0, tg_cost[0][sp0]);
-        float c1 = fma(d1, d1, tg_cost[0][sp1]);
-        float c2 = fma(d2, d2, tg_cost[0][sp2]);
-        float c3 = fma(d3, d3, tg_cost[0][sp3]);
+        const float4 prev_even = tg_cost[0][sp];
+        float c0 = fma(d0, d0, prev_even.x);
+        float c1 = fma(d1, d1, prev_even.y);
+        float c2 = fma(d2, d2, prev_even.z);
+        float c3 = fma(d3, d3, prev_even.w);
         uint p0 = p_base, p2 = p_base + 2u;
         if (c1 < c0) { c0 = c1; p0 = p_base + 1u; }
         if (c3 < c2) { c2 = c3; p2 = p_base + 3u; }
@@ -543,22 +539,25 @@ kernel void hm_trellis_kv_store_fused_small(
         // 2-cycle SIMD reduction across the 4 adjacent lanes owning state `sn`
         float oc = simd_shuffle_xor(c0, 1);
         uint  op = simd_shuffle_xor(p0, 1);
-        if (oc < c0 || (oc == c0 && op < p0)) { c0 = oc; p0 = op; }
+        // Only q=0 commits. At each butterfly its local subtree (and
+        // q=2's in the first round) has the lower indices on equal costs.
+        if (oc < c0) { c0 = oc; p0 = op; }
         oc = simd_shuffle_xor(c0, 2);
         op = simd_shuffle_xor(p0, 2);
-        if (oc < c0 || (oc == c0 && op < p0)) { c0 = oc; p0 = op; }
+        if (oc < c0) { c0 = oc; p0 = op; }
 
         const uint bp_even = p0;
-        if (q == 0u) tg_cost[1][sn] = c0;
+        if (q == 0u) cost_odd[cost_idx] = c0;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // ---- Odd step t = 2*k + 1 (read tg_cost[1], write tg_cost[0]) ----
         const float x1 = tg_x[2u * k + 1u];
         d0 = v0 - x1; d1 = v1 - x1; d2 = v2 - x1; d3 = v3 - x1;
-        c0 = fma(d0, d0, tg_cost[1][sp0]);
-        c1 = fma(d1, d1, tg_cost[1][sp1]);
-        c2 = fma(d2, d2, tg_cost[1][sp2]);
-        c3 = fma(d3, d3, tg_cost[1][sp3]);
+        const float4 prev_odd = tg_cost[1][sp];
+        c0 = fma(d0, d0, prev_odd.x);
+        c1 = fma(d1, d1, prev_odd.y);
+        c2 = fma(d2, d2, prev_odd.z);
+        c3 = fma(d3, d3, prev_odd.w);
         p0 = p_base; p2 = p_base + 2u;
         if (c1 < c0) { c0 = c1; p0 = p_base + 1u; }
         if (c3 < c2) { c2 = c3; p2 = p_base + 3u; }
@@ -566,13 +565,13 @@ kernel void hm_trellis_kv_store_fused_small(
 
         oc = simd_shuffle_xor(c0, 1);
         op = simd_shuffle_xor(p0, 1);
-        if (oc < c0 || (oc == c0 && op < p0)) { c0 = oc; p0 = op; }
+        if (oc < c0) { c0 = oc; p0 = op; }
         oc = simd_shuffle_xor(c0, 2);
         op = simd_shuffle_xor(p0, 2);
-        if (oc < c0 || (oc == c0 && op < p0)) { c0 = oc; p0 = op; }
+        if (oc < c0) { c0 = oc; p0 = op; }
 
         if (q == 0u) {
-            tg_cost[0][sn] = c0;
+            cost_even[cost_idx] = c0;
             tg_bp[k * 128u + sn] = uchar(bp_even | (p0 << 4u));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -580,7 +579,7 @@ kernel void hm_trellis_kv_store_fused_small(
 
     // 4. Deterministic argmin over final costs tg_cost[0][0..127] (first 128 threads)
     if (tid < 128u) {
-        float my_c = tg_cost[0][tid];
+        float my_c = cost_even[(tid & 7u) * 16u + (tid >> 3u)];
         uint my_idx = tid;
         #pragma unroll
         for (uint offset = 16u; offset >= 1u; offset >>= 1u) {

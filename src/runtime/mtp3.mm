@@ -817,6 +817,7 @@ struct Mtp3Drafter::Impl {
         qsa_sc.splitk_o = (__bridge void*)b_qsa_splitk_o;
         qsa_sc.splitk_ml = (__bridge void*)b_qsa_splitk_ml;
         qsa_sc.max_splits = (M <= 4u) ? 16u : 0u;
+        qsa_sc.compress_only = !run_head || (past_len + M) / 4u <= 512u;
 
         MoeScratchBuffers moe_sc{
             (__bridge void*)b_moe_logits,
@@ -1062,6 +1063,7 @@ struct Mtp3Drafter::Impl {
             qsa_sc.splitk_o = (__bridge void*)b_qsa_splitk_o;
             qsa_sc.splitk_ml = (__bridge void*)b_qsa_splitk_ml;
             qsa_sc.max_splits = 16u;
+            qsa_sc.compress_only = !run_head || (cur_past + 1u) / 4u <= 512u;
             return qsa_sc;
         };
 

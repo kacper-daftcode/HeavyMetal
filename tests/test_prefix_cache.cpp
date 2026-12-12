@@ -472,6 +472,23 @@ void test_l2_persistence_and_recovery() {
 
     hm::Hash256 expected_anchor_hash{};
 
+    // Recomputing a page can produce different KV despite identical token
+    // hashes. Reject the entire batch, including any earlier matching pages.
+    auto verify_conflict = [&](hm::PrefixCache& cache, hm::MemoryKvPageStorage& storage) {
+        const auto free_before = cache.stats().l1_pages_free;
+        auto ids = cache.allocate_pages(2);
+        CHECK(ids.size() == 2);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            fill_pattern(storage.direct_page_ptr(ids[i]), kPageBytes, 10000ULL + i);
+        }
+        storage.direct_page_ptr(ids[1])[kPageBytes - 1] ^= 1;
+        const auto rejected = cache.commit_pages({}, 0, tokens, ids, spans, true, false, true);
+        CHECK(rejected.payload_conflict && rejected.page_ids.empty());
+        CHECK(cache.stats().l1_pages_free == free_before - 2);
+        cache.free_uncommitted_pages(ids);
+        CHECK(cache.stats().l1_pages_free == free_before);
+    };
+
     // --- Session 1: populate & destroy PrefixCache + Storage (simulating process exit) ---
     {
         hm::PrefixCacheConfig cfg{};
@@ -499,6 +516,15 @@ void test_l2_persistence_and_recovery() {
         cache.put_image_embedding(img_hash, img_emb);
         cache.flush();
 
+        verify_conflict(cache, storage);
+        auto dup = cache.allocate_page();
+        CHECK(dup.has_value());
+        fill_pattern(storage.direct_page_ptr(*dup), kPageBytes, 10000ULL);
+        const auto same = cache.commit_pages({}, 0, tokens, std::span(&*dup, 1), spans, true, false, true);
+        CHECK(!same.payload_conflict && same.deduplicated_count == 1);
+        CHECK(same.page_ids.front() == pids.front());
+        cache.release_pages(same.page_ids);
+
         auto st = cache.stats();
         CHECK(st.l2_pages_indexed == kNumPages);
         CHECK(st.l2_anchors_indexed == 1);
@@ -524,6 +550,7 @@ void test_l2_persistence_and_recovery() {
         CHECK(st.l2_anchors_indexed == 1);
         CHECK(st.index_load_ms < 5.0);
 
+        verify_conflict(fresh_cache, fresh_storage);
         auto m = fresh_cache.match_prefix(tokens, spans);
         CHECK(m.matched_tokens == kNumPages * hm::kKvPageTokens);
         CHECK(m.kv_page_ids.size() == kNumPages);

@@ -2696,7 +2696,8 @@ CommitPagesResult PrefixCache::commit_pages(const Hash256& parent_hash,
                                             std::span<const uint32_t> page_ids,
                                             std::span<const VisionSpan> vision_spans,
                                             bool keep_ref,
-                                            bool pin) {
+                                            bool pin,
+                                            bool verify_duplicates) {
     const auto t0 = std::chrono::steady_clock::now();
 
     if ((start_token_offset % kKvPageTokens) != 0) {
@@ -2727,6 +2728,41 @@ CommitPagesResult PrefixCache::commit_pages(const Hash256& parent_hash,
     bool recycled_any = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        // Different prefill batches can select different MoE kernels for
+        // identical prefix tokens. Never pair a newly computed recurrent
+        // state with a different KV page from an earlier request. Check the
+        // entire overlap before changing refcounts or queuing L2 writes.
+        if (verify_duplicates && storage_) {
+            std::vector<uint8_t> incoming, canonical;
+            auto read = [&](uint32_t id, std::vector<uint8_t>& scratch) -> const uint8_t* {
+                if (const auto* p = storage_->direct_page_ptr(id)) return p;
+                scratch.resize(config_.kv_page_bytes);
+                storage_->read_page_bytes(id, scratch.data(), scratch.size());
+                return scratch.data();
+            };
+            for (size_t i = 0; i < n_pages; ++i) {
+                const uint32_t pid = page_ids[i];
+                if (pid >= config_.max_l1_pages) {
+                    throw std::out_of_range("commit_pages: page_id out of range");
+                }
+                const auto& hash = res.page_hashes[i];
+                bool conflict = false;
+                if (const auto it = l1_pages_.find(hash); it != l1_pages_.end()) {
+                    const uint32_t other = it->second.page_id;
+                    conflict = pid != other && std::memcmp(read(pid, incoming), read(other, canonical),
+                                                            config_.kv_page_bytes) != 0;
+                } else if (l2_->enabled) {
+                    const auto disk = l2_->pages.find(hash);
+                    conflict = disk != l2_->pages.end() &&
+                               crc32c(read(pid, incoming), config_.kv_page_bytes) != disk->second.crc32c;
+                }
+                if (conflict) {
+                    CommitPagesResult rejected{};
+                    rejected.payload_conflict = true;
+                    return rejected;
+                }
+            }
+        }
         Hash256 cur_parent = effective_parent;
         for (size_t i = 0; i < n_pages; ++i) {
             const uint32_t pid = page_ids[i];

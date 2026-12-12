@@ -6,10 +6,14 @@
 #include "hm/chat_template.hpp"
 #include "hm/ngram_drafter.hpp"
 
+#include "benchmark_cache_dir.hpp"
+
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -35,17 +39,18 @@ int main(int argc, char** argv) {
             opts.max_seq_len = 8192;
             opts.prefill_chunk = 2048;
             opts.enable_prefix_cache = true;
-            opts.prefix_cache_cfg.cache_dir = "/tmp/hm_bench_edge0_l2";
-            std::filesystem::remove_all(opts.prefix_cache_cfg.cache_dir);
+            const BenchmarkCacheDir cache_dir;
+            opts.prefix_cache_cfg.cache_dir = cache_dir.path;
+            opts.prefix_cache_cfg.fail_on_lock_conflict = true;
 
-            hm::BailingEngine eng;
-            eng.init(opts);
-            const double load_ms = eng.loader().last_load_ms();
-            eng.warmup();
+            std::optional<hm::BailingEngine> eng(std::in_place);
+            eng->init(opts);
+            const double load_ms = eng->loader().last_load_ms();
+            eng->warmup();
 
             std::printf("==================================================================\n");
             std::printf("HeavyMetal Edge0-8B-A1B Silicon Benchmark on %s\n",
-                        eng.metal_context().device_info().name.c_str());
+                        eng->metal_context().device_info().name.c_str());
             std::printf("Cold mmap+MTLBuffer load: %.2f ms\n", load_ms);
             std::printf("==================================================================\n");
 
@@ -53,10 +58,10 @@ int main(int argc, char** argv) {
             for (uint32_t plen : {128u, 512u, 2048u}) {
                 std::vector<int32_t> ids(plen);
                 for (uint32_t i = 0; i < plen; ++i) ids[i] = 100 + int32_t(i % 5000);
-                eng.reset_state();
+                eng->reset_state();
                 int32_t argmax = 0;
                 const auto t0 = std::chrono::steady_clock::now();
-                eng.forward(ids.data(), plen, nullptr, nullptr, &argmax);
+                eng->forward(ids.data(), plen, nullptr, nullptr, &argmax);
                 const double ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0).count();
                 std::printf("Prefill M=%4u : %7.2f ms  (%8.1f tok/s)\n",
@@ -73,13 +78,13 @@ int main(int argc, char** argv) {
                 const double active_mb = 715.0 + double(ctx_len) * 6.0 * 1152.0 / (1024.0 * 1024.0);
 
                 // (i) 1-step sync decode
-                eng.reset_state();
+                eng->reset_state();
                 int32_t tok = 0;
-                eng.forward(prompt.data(), ctx_len, nullptr, nullptr, &tok);
-                for (int w = 0; w < 4; ++w) eng.forward(&tok, 1, nullptr, nullptr, &tok);
+                eng->forward(prompt.data(), ctx_len, nullptr, nullptr, &tok);
+                for (int w = 0; w < 4; ++w) eng->forward(&tok, 1, nullptr, nullptr, &tok);
                 const auto t0 = std::chrono::steady_clock::now();
                 for (int s = 0; s < N_DEC; ++s) {
-                    eng.forward(&tok, 1, nullptr, nullptr, &tok);
+                    eng->forward(&tok, 1, nullptr, nullptr, &tok);
                     ref_toks[s] = tok;
                 }
                 const double ms_sync = std::chrono::duration<double, std::milli>(
@@ -92,13 +97,13 @@ int main(int argc, char** argv) {
 
                 // (ii) Autonomous Pipelined CB Greedy Decode (K=8 and K=32, starting from exact same state!)
                 for (uint32_t K_STEP : {8u, 32u}) {
-                    eng.reset_state();
+                    eng->reset_state();
                     tok = 0;
-                    eng.forward(prompt.data(), ctx_len, nullptr, nullptr, &tok);
-                    for (int w = 0; w < 4; ++w) eng.forward(&tok, 1, nullptr, nullptr, &tok);
+                    eng->forward(prompt.data(), ctx_len, nullptr, nullptr, &tok);
+                    for (int w = 0; w < 4; ++w) eng->forward(&tok, 1, nullptr, nullptr, &tok);
                     const auto t1 = std::chrono::steady_clock::now();
                     for (uint32_t s = 0; s < N_DEC; s += K_STEP) {
-                        eng.forward_greedy_steps(tok, K_STEP, ms_toks.data() + s);
+                        eng->forward_greedy_steps(tok, K_STEP, ms_toks.data() + s);
                         tok = ms_toks[s + K_STEP - 1u];
                     }
                     const double ms_multi = std::chrono::duration<double, std::milli>(
@@ -127,16 +132,17 @@ int main(int argc, char** argv) {
                 sp.max_tokens = 8;
                 std::vector<int32_t> g1, g2;
 
-                auto s_cold = eng.generate(prompt, sp, g1);
-                auto s_l1 = eng.generate(prompt, sp, g2);
-                eng.flush_cache();
+                auto s_cold = eng->generate(prompt, sp, g1);
+                auto s_l1 = eng->generate(prompt, sp, g2);
+                eng->flush_cache();
 
-                // Recreate engine with SAME L2 dir to test cold L2 NVMe restore!
-                hm::BailingEngine eng2;
-                eng2.init(opts);
-                eng2.warmup();
+                // Destroy the writer (and its exclusive lock) before reopening L2.
+                eng.emplace();
+                eng->init(opts);
+                eng->warmup();
                 std::vector<int32_t> g3;
-                auto s_l2 = eng2.generate(prompt, sp, g3);
+                auto s_l2 = eng->generate(prompt, sp, g3);
+                const auto cache = eng->prefix_cache()->stats();
 
                 bool exact_l1 = (g1 == g2);
                 bool exact_l2 = (g1 == g3);
@@ -149,6 +155,15 @@ int main(int argc, char** argv) {
                 std::printf("  L2   : restore=%5.2f ms + tail=%5.1f ms | cached=%4u/%4u | bit-exact=%s\n",
                             s_l2.prefix_restore_ms, s_l2.prefill_ms, s_l2.cached_prefix_tokens, s_l2.prompt_tokens,
                             exact_l2 ? "YES" : "NO");
+                if (s_cold.cached_prefix_tokens != 0 || s_l1.cached_prefix_tokens != 2048 ||
+                    s_l2.cached_prefix_tokens != 2048 || cache.l2_pages_restored != 32 ||
+                    cache.l2_anchors_restored != 1 || !exact_l1 || !exact_l2) {
+                    std::fprintf(stderr, "ERROR: PrefixCache hit or parity mismatch "
+                                 "(L2 restored %llu pages, %llu anchors)\n",
+                                 static_cast<unsigned long long>(cache.l2_pages_restored),
+                                 static_cast<unsigned long long>(cache.l2_anchors_restored));
+                    return 4;
+                }
             }
 
             // 1d. Wave 3 Track D1: Zero-Cost Lossless N-gram Speculative Decoding (Code Refactor Prompt)
@@ -194,23 +209,23 @@ int main(int argc, char** argv) {
                 user_msg.set("role", hm::JsonValue("user"));
                 user_msg.set("content", hm::JsonValue(code_prompt));
                 creq.messages.push_back(std::move(user_msg));
-                auto rendered = hm::BailingChatRenderer::render_tokens(eng.tokenizer(), creq);
+                auto rendered = hm::BailingChatRenderer::render_tokens(eng->tokenizer(), creq);
                 const auto& pids = rendered.token_ids;
-                const int32_t eos_id = eng.tokenizer().eos_id();
-                const int32_t pad_id = eng.tokenizer().pad_id();
+                const int32_t eos_id = eng->tokenizer().eos_id();
+                const int32_t pad_id = eng->tokenizer().pad_id();
                 constexpr uint32_t MAX_SPEC_GEN = 128u;
 
                 // (i) 1-step sync greedy reference
-                eng.reset_state();
+                eng->reset_state();
                 int32_t tok = 0;
-                eng.forward(pids.data(), static_cast<uint32_t>(pids.size()), nullptr, nullptr, &tok);
+                eng->forward(pids.data(), static_cast<uint32_t>(pids.size()), nullptr, nullptr, &tok);
                 std::vector<int32_t> ref_ids;
                 ref_ids.reserve(MAX_SPEC_GEN);
                 const auto t_ref0 = std::chrono::steady_clock::now();
                 if (tok != eos_id && tok != pad_id) {
                     ref_ids.push_back(tok);
                     while (ref_ids.size() < MAX_SPEC_GEN) {
-                        eng.forward(&tok, 1u, nullptr, nullptr, &tok);
+                        eng->forward(&tok, 1u, nullptr, nullptr, &tok);
                         if (tok == eos_id || tok == pad_id) break;
                         ref_ids.push_back(tok);
                     }
@@ -220,9 +235,9 @@ int main(int argc, char** argv) {
                 const double ref_tps = 1000.0 * double(ref_ids.size()) / ref_ms;
 
                 // (ii) Direct N-gram Speculative Verification Loop (with acceptance stats!)
-                eng.reset_state();
+                eng->reset_state();
                 tok = 0;
-                eng.forward(pids.data(), static_cast<uint32_t>(pids.size()), nullptr, nullptr, &tok);
+                eng->forward(pids.data(), static_cast<uint32_t>(pids.size()), nullptr, nullptr, &tok);
                 std::vector<int32_t> spec_ids;
                 spec_ids.reserve(MAX_SPEC_GEN);
                 std::vector<int32_t> hist = pids;
@@ -239,7 +254,7 @@ int main(int argc, char** argv) {
                                               : hm::NgramSpecDrafter::Proposal{};
                         if (prop.count >= 2u) {
                             int32_t acc[5];
-                            const uint32_t n_em = eng.forward_verify_speculative(
+                            const uint32_t n_em = eng->forward_verify_speculative(
                                 tok, std::span<const int32_t>(prop.tokens, prop.count), acc);
                             ++spec_calls;
                             total_drafted += prop.count;
@@ -253,7 +268,7 @@ int main(int argc, char** argv) {
                             if (stop) break;
                             tok = acc[n_em - 1u];
                         } else {
-                            eng.forward(&tok, 1u, nullptr, nullptr, &tok);
+                            eng->forward(&tok, 1u, nullptr, nullptr, &tok);
                             if (tok == eos_id || tok == pad_id) break;
                             spec_ids.push_back(tok);
                             hist.push_back(tok);
@@ -269,7 +284,7 @@ int main(int argc, char** argv) {
                 sp_code.temperature = 0.0f;
                 sp_code.max_tokens = MAX_SPEC_GEN;
                 std::vector<int32_t> gen_ids;
-                auto st_code = eng.generate(pids, sp_code, gen_ids);
+                auto st_code = eng->generate(pids, sp_code, gen_ids);
                 const double gen_tps = 1000.0 * double(gen_ids.size()) / std::max(st_code.decode_ms, 1e-6);
 
                 const bool spec_exact = (spec_ids == ref_ids);
@@ -303,7 +318,6 @@ int main(int argc, char** argv) {
                     return 3;
                 }
             }
-            std::filesystem::remove_all(opts.prefix_cache_cfg.cache_dir);
         }
 
         // --------------------------------------------------------------------
@@ -322,55 +336,40 @@ int main(int argc, char** argv) {
             hm::BailingBatchEngine batch_eng;
             batch_eng.init(scfg);
 
-            // Seed all 32 slots with 64-token prefill
+            // Restart each sweep at the same context length. Reusing the
+            // previous sweep's position would leave holes in new slots' KV.
             std::vector<int32_t> p64(64);
-            for (int i = 0; i < 64; ++i) p64[i] = 200 + i;
-            std::vector<std::vector<uint32_t>> slot_pages(32);
-            std::vector<int32_t> cur_toks(32, 200);
-            for (uint32_t s = 0; s < 32; ++s) {
-                batch_eng.reset_slot(s);
-                slot_pages[s] = {s * 8u, s * 8u + 1u, s * 8u + 2u, s * 8u + 3u,
-                                 s * 8u + 4u, s * 8u + 5u, s * 8u + 6u, s * 8u + 7u};
-                hm::PrefillChunkRequest pr;
-                pr.slot_id = s;
-                pr.past_len = 0;
-                pr.tokens = p64;
-                pr.kv_page_ids = slot_pages[s];
-                pr.need_last_logits = true;
-                auto po = batch_eng.prefill_slot(pr);
-                cur_toks[s] = po.last_argmax;
-            }
+            std::iota(p64.begin(), p64.end(), 200);
 
             std::printf("------------------------------------------------------------------\n");
-            std::printf("Continuous Batching Decode Scaling (ctx ~ 64..256, C=1..32):\n");
-            uint32_t pos = 64;
+            std::printf("Continuous Batching Decode Scaling (past_len=68..99, C=1..32):\n");
             for (uint32_t C : {1u, 2u, 4u, 8u, 16u, 32u}) {
+                std::vector<std::vector<uint32_t>> slot_pages(C, std::vector<uint32_t>(2));
                 std::vector<hm::DecodeVerifySlotInput> in(C);
                 for (uint32_t i = 0; i < C; ++i) {
+                    batch_eng.reset_slot(i);
+                    std::iota(slot_pages[i].begin(), slot_pages[i].end(), 2u * i);
+                    hm::PrefillChunkRequest pr;
+                    pr.slot_id = i;
+                    pr.tokens = p64;
+                    pr.kv_page_ids = slot_pages[i];
+                    pr.need_last_logits = true;
                     in[i].slot_id = i;
                     in[i].kv_page_ids = slot_pages[i];
+                    in[i].past_len = static_cast<uint32_t>(p64.size());
+                    in[i].committed_token = batch_eng.prefill_slot(pr).last_argmax;
                 }
-                // Warmup 4 steps
-                for (int w = 0; w < 4; ++w) {
-                    for (uint32_t i = 0; i < C; ++i) {
-                        in[i].past_len = pos;
-                        in[i].committed_token = cur_toks[i];
-                    }
+                auto decode_step = [&] {
                     auto out = batch_eng.decode_verify_batch(in);
-                    for (uint32_t i = 0; i < C; ++i) cur_toks[i] = out[i].target_argmax[0];
-                    ++pos;
-                }
+                    for (uint32_t i = 0; i < C; ++i) {
+                        in[i].committed_token = out[i].target_argmax[0];
+                        ++in[i].past_len;
+                    }
+                };
+                for (int w = 0; w < 4; ++w) decode_step();
                 constexpr int STEPS = 32;
                 const auto t0 = std::chrono::steady_clock::now();
-                for (int st = 0; st < STEPS; ++st) {
-                    for (uint32_t i = 0; i < C; ++i) {
-                        in[i].past_len = pos;
-                        in[i].committed_token = cur_toks[i];
-                    }
-                    auto out = batch_eng.decode_verify_batch(in);
-                    for (uint32_t i = 0; i < C; ++i) cur_toks[i] = out[i].target_argmax[0];
-                    ++pos;
-                }
+                for (int st = 0; st < STEPS; ++st) decode_step();
                 const double ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0).count();
                 const double ms_step = ms / STEPS;

@@ -186,6 +186,7 @@ struct PrefillChunkRequest {
     int32_t gpu_top_k = 0;                  // When in [1, 64], extract sorted top-K (ids, raw_logits) on GPU
     float gpu_inv_temp = 0.0f;              // When > 0 and !has_penalties, extract sorted top-64 + exact exp_sum on GPU
     bool allow_compact_shortlist = false;   // True when caller supports compact Lite shortlist view + id_map (skips 248K scatter!)
+    bool prepare_mtp = true;                // Maintain draft KV on every chunk, including non-final ones.
 };
 
 struct PrefillChunkOutput {
@@ -274,6 +275,10 @@ public:
     virtual ~BatchStepBackend() = default;
 
     virtual size_t vocab_size() const noexcept = 0;
+
+    // Backends with fixed per-slot KV partitions can bound uncached requests
+    // before prefill. Other backends keep the scheduler's configured limit.
+    virtual uint32_t uncached_context_limit() const noexcept { return UINT32_MAX; }
 
     // Initialize or clear a slot's KV/GDN/PLE/MTP state on admission.
     virtual void reset_slot(uint32_t slot_id) = 0;
@@ -410,6 +415,7 @@ private:
         std::vector<uint32_t> kv_pages;
         std::vector<uint32_t> uncommitted_pages;
         uint32_t committed_prefix_tokens = 0;
+        bool private_kv_suffix = false;
         Hash256 last_committed_page_hash{};
         uint32_t last_anchor_seq_len = 0;
 

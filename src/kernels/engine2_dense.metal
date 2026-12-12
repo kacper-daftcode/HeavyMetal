@@ -2647,7 +2647,7 @@ kernel void hm_affine4_prog_gemv_m8(
 
 // Indexed Lite 4-bit Base-Only Progressive GEMV M=1..8 -> FP32
 // Reads ONLY lm_head.W_base + W_sb (ZERO W_delta reads!) for prompt-unique dynamic shortlist rows.
-// Writes to Y_f32[m * eff_stride + col_offset + u], eff_stride = y_stride ? y_stride : (col_offset + N).
+// Writes to Y_f32[m * eff_stride + col_offset + u], eff_stride = out_stride ? out_stride : (col_offset + N).
 // Grid: ((N+3)/4, 1, 1), TG: (128, 1, 1) (4 simdgroups, 1 row/SG)
 kernel void hm_affine4_prog_indexed_gemv_f32(
     const device bfloat* X [[buffer(0)]],
@@ -2655,7 +2655,7 @@ kernel void hm_affine4_prog_indexed_gemv_f32(
     const device HmScaleBias* W_sb [[buffer(2)]],
     const device int* row_ids [[buffer(3)]],
     device float* Y_f32 [[buffer(4)]],
-    constant DenseProgLiteArgs& a [[buffer(5)]],
+    constant DenseStridedArgs& a [[buffer(5)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
@@ -2664,7 +2664,7 @@ kernel void hm_affine4_prog_indexed_gemv_f32(
     if (u >= a.N || a.M == 0u) return;
 
     const int raw_id = row_ids[u];
-    const uint src_row = (raw_id >= 0) ? uint(raw_id) : 0u;
+    const uint src_row = (raw_id >= 0 && uint(raw_id) < a.max_src_rows) ? uint(raw_id) : 0u;
 
     const uint K = a.K;
     const uint n_grp = K >> 6u;
@@ -2681,7 +2681,8 @@ kernel void hm_affine4_prog_indexed_gemv_f32(
         if (k0 < K) {
             const uint2 raw = w_row[k0 >> 4u];
             const float2 sb = hm_unpack_sb_u32(sb_row[k0 >> 6u]);
-            const HmA4Reg16 w = hm_affine4_unpack_16(raw, sb.x * a.s_mult, fma(a.b_shift, sb.x, sb.y));
+            // AFFINE8 Lite reconstructs each high nibble at the midpoint of its 16 codes.
+            const HmA4Reg16 w = hm_affine4_unpack_16(raw, sb.x * 16.0f, fma(7.5f, sb.x, sb.y));
             const device bfloat* xp = X + k0;
             a0 += hm_affine4_dot_bf16_16(*(const device uint4*)(xp), *(const device uint4*)(xp + 8u), w);
             if (1u < a.M) { const device bfloat* xm = xp + stride_x * 1u; a1 += hm_affine4_dot_bf16_16(*(const device uint4*)(xm), *(const device uint4*)(xm + 8u), w); }
@@ -2694,7 +2695,7 @@ kernel void hm_affine4_prog_indexed_gemv_f32(
         }
     }
 
-    const uint out_stride = (a.y_stride != 0u) ? a.y_stride : (a.col_offset + a.N);
+    const uint out_stride = (a.out_stride != 0u) ? a.out_stride : (a.col_offset + a.N);
     const size_t col = size_t(a.col_offset) + size_t(u);
     { const float s = simd_sum(a0); if (lane == 0u) Y_f32[col] = s; }
     if (1u < a.M) { const float s = simd_sum(a1); if (lane == 0u) Y_f32[size_t(1u) * size_t(out_stride) + col] = s; }

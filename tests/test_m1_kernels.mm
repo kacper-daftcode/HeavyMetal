@@ -14,7 +14,9 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // Host-side argument structs matching Metal kernel constant structs bit-for-bit
@@ -2090,391 +2092,191 @@ static void test_engine3_gdn_wy_prefill(const hm::MetalContext& ctx) {
     }
 }
 
-// ============================================================================
-// Real-Model Apple M5 Max Cold-DRAM Benchmarks on Qwen4-35B-A3B-HeavyMetal-6b8b!
-// ============================================================================
+// Real-weight, fixed-input microbenchmarks. Report logical weight bytes, not DRAM counters.
 static void run_m5max_benchmarks(const hm::MetalContext& ctx, const std::string& model_dir) {
-    std::printf("\n====================================================================\n");
-    std::printf("  HeavyMetal M1 Real-Model Silicon Benchmark on Apple M5 Max\n");
-    std::printf("====================================================================\n");
-
+    if (model_dir.empty()) throw std::invalid_argument("--bench requires --model or HM_TEST_QWEN4_DIR");
     hm::HmqModelLoader loader;
     loader.load(ctx, model_dir, false);
+    const auto& manifest = loader.manifest();
+    const auto& cfg = manifest.config;
+    constexpr uint32_t H = 2048, I = 512, E = 256, TOPK = 8;
+    if (manifest.is_bailing() || cfg.num_hidden_layers != 40 || cfg.hidden_size != H ||
+        cfg.moe_intermediate_size != I || cfg.shared_expert_intermediate_size != I ||
+        cfg.num_experts != E || cfg.num_experts_per_tok != TOPK) {
+        throw std::invalid_argument("--bench requires Qwen4-35B-A3B weights");
+    }
     id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
     id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)ctx.mtl_queue_raw();
+    hm::KernelDispatcher kd(ctx);
+    std::printf("\nHeavyMetal Qwen4 benchmark on %s, HMQ v%u %s Full\n",
+                [[dev name] UTF8String], manifest.format_version, hm::quant_mode_name(manifest.quant_mode).data());
+    std::printf("  Median per pass after warmup. GB/s = logical weight MB / GPU ms unless noted.\n");
 
-    // 1. Engine 2 Cold-DRAM Affine 8b across 30 real GDN in_proj_qkvz [12288, 2048] tensors (~802 MB!)
-    std::vector<hm::LoadedTensor> qkvz_layers;
-    for (int l = 0; l < 40; ++l) {
-        std::string name = "model.language_model.layers." + std::to_string(l) + ".linear_attn.in_proj_qkvz.weight";
-        if (loader.manifest().find(name)) qkvz_layers.push_back(loader.get_tensor(name));
-    }
-    const size_t bytes_per_qkvz = qkvz_layers[0].entry->data_bytes + qkvz_layers[0].entry->sb_bytes;
-    const size_t total_qkvz_bytes = bytes_per_qkvz * qkvz_layers.size();
-
-    auto bench_dense = [&](uint32_t M, const char* kname, int iters) {
-        const uint32_t N = 12288, K = 2048;
-        id<MTLBuffer> bX = make_buf(dev, nullptr, size_t(M) * K * 2);
-        id<MTLBuffer> bYbf = make_buf(dev, nullptr, size_t(M) * N * 2);
-        id<MTLBuffer> bYf = make_buf(dev, nullptr, 64);
-        id<MTLBuffer> bXi8 = make_buf(dev, nullptr, size_t(M) * K);
-        id<MTLBuffer> bSa = make_buf(dev, nullptr, size_t(M) * (K / 64) * 4);
-        id<MTLBuffer> bSuma = make_buf(dev, nullptr, size_t(M) * (K / 64) * 4);
-        std::memset([bX contents], 0x3C, size_t(M) * K * 2);
-        DenseArgs args{M, N, K, 0u};
-        id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw(kname);
-        id<MTLComputePipelineState> pQuant = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_quantize_act_i8_g64");
-        const bool is_i8 = (std::string(kname).find("nax_i8") != std::string::npos);
-
-        auto run_pass = [&]() {
-            id<MTLCommandBuffer> cb = [q commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            if (is_i8) {
-                [enc setComputePipelineState:pQuant];
-                [enc setBuffer:bX offset:0 atIndex:0];
-                [enc setBuffer:bXi8 offset:0 atIndex:1];
-                [enc setBuffer:bSa offset:0 atIndex:2];
-                [enc setBuffer:bSuma offset:0 atIndex:3];
-                [enc setBytes:&args length:sizeof(args) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(K / 64, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            }
-            [enc setComputePipelineState:pso];
-            for (const auto& lt : qkvz_layers) {
-                id<MTLBuffer> wb = (__bridge id<MTLBuffer>)lt.mtl_buffer_raw;
-                if (is_i8) {
-                    [enc setBuffer:bXi8 offset:0 atIndex:0];
-                    [enc setBuffer:bSa offset:0 atIndex:1];
-                    [enc setBuffer:bSuma offset:0 atIndex:2];
-                    [enc setBuffer:wb offset:lt.data_offset atIndex:3];
-                    [enc setBuffer:wb offset:lt.sb_offset atIndex:4];
-                    [enc setBuffer:bYbf offset:0 atIndex:5];
-                    [enc setBuffer:bYf offset:0 atIndex:6];
-                    [enc setBytes:&args length:sizeof(args) atIndex:7];
-                    [enc dispatchThreadgroups:MTLSizeMake(N / 64, (M + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                } else {
-                    [enc setBuffer:bX offset:0 atIndex:0];
-                    [enc setBuffer:wb offset:lt.data_offset atIndex:1];
-                    [enc setBuffer:wb offset:lt.sb_offset atIndex:2];
-                    [enc setBuffer:bYbf offset:0 atIndex:3];
-                    [enc setBuffer:bYf offset:0 atIndex:4];
-                    [enc setBytes:&args length:sizeof(args) atIndex:5];
-                    if (std::string(kname).find("gemv") != std::string::npos)
-                        [enc dispatchThreadgroups:MTLSizeMake((N + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    else if (std::string(kname).find("m16") != std::string::npos)
-                        [enc dispatchThreadgroups:MTLSizeMake(N / 64, (M + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                    else
-                        [enc dispatchThreadgroups:MTLSizeMake(N / 64, (M + 63) / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    struct Timing { double wall_ms, gpu_ms; };
+    auto measure = [&](auto&& encode, int iters, MTLDispatchType dispatch = MTLDispatchTypeConcurrent) {
+        std::vector<double> wall, gpu;
+        for (int it = -3; it < iters; ++it) {
+            @autoreleasepool {
+                const auto t0 = std::chrono::steady_clock::now();
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                id<MTLComputeCommandEncoder> enc =
+                    [cb computeCommandEncoderWithDispatchType:dispatch];
+                encode(enc);
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                const auto t1 = std::chrono::steady_clock::now();
+                if ([cb status] != MTLCommandBufferStatusCompleted) {
+                    const char* error = [[[cb error] localizedDescription] UTF8String];
+                    throw std::runtime_error(error ? error : "Benchmark Metal command failed");
+                }
+                if (it >= 0) {
+                    wall.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+                    gpu.push_back(([cb GPUEndTime] - [cb GPUStartTime]) * 1000.0);
                 }
             }
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
+        }
+        auto median = [](std::vector<double>& v) {
+            std::sort(v.begin(), v.end());
+            return (v[(v.size() - 1) / 2] + v[v.size() / 2]) * 0.5;
         };
-
-        // 4 warmup passes to ensure all mmap pages are resident and GPU clocks are at peak DVFS
-        for (int it = 0; it < 4; ++it) run_pass();
-
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int it = 0; it < iters; ++it) run_pass();
-        const auto t1 = std::chrono::steady_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
-        double gbps = (double(total_qkvz_bytes) / 1e9) / (ms / 1e3);
-        double tops = (2.0 * double(M) * N * K * qkvz_layers.size() / 1e12) / (ms / 1e3);
-        std::printf("  [Engine 2] 30L in_proj_qkvz %-24s M=%-4u : %6.2f ms | %6.1f GB/s | %5.1f TOPS\n",
-                    kname, M, ms, gbps, tops);
+        Timing t{median(wall), median(gpu)};
+        if (!(t.gpu_ms > 0.0)) throw std::runtime_error("Missing Metal GPU timestamps");
+        return t;
+    };
+    auto weight_bytes = [](const hm::LoadedTensor& w) {
+        return w.entry->data_bytes + w.entry->sb_bytes + w.entry->delta_bytes;
     };
 
-    bench_dense(1, "hm_affine8_gemv_m1", 10);
-    bench_dense(4, "hm_affine8_gemv_m4", 10);
-    {
-        hm::KernelDispatcher kd(ctx);
-        const uint32_t M = 8u, N = 12288u, K = 2048u;
-        id<MTLBuffer> bX = make_buf(dev, nullptr, size_t(M) * K * 2);
-        id<MTLBuffer> bYbf = make_buf(dev, nullptr, size_t(M) * N * 2);
-        std::memset([bX contents], 0x3C, size_t(M) * K * 2);
-        auto run_m8 = [&]() {
-            id<MTLCommandBuffer> cb = [q commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            for (const auto& lt : qkvz_layers) {
-                kd.encode_affine8_linear(
-                    (__bridge void*)enc,
-                    (__bridge void*)bX, 0,
-                    lt,
-                    (__bridge void*)bYbf, 0,
-                    nullptr, 0,
-                    M, false
-                );
-            }
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-        };
-        for (int it = 0; it < 4; ++it) run_m8();
-        const int iters = 10;
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int it = 0; it < iters; ++it) run_m8();
-        const auto t1 = std::chrono::steady_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
-        double gbps = (double(total_qkvz_bytes) / 1e9) / (ms / 1e3);
-        double tops = (2.0 * double(M) * N * K * qkvz_layers.size() / 1e12) / (ms / 1e3);
-        std::printf("  [Engine 2] 30L in_proj_qkvz %-24s M=%-4u : %6.2f ms | %6.1f GB/s | %5.1f TOPS\n",
-                    "hm_affine8_gemv_m8", M, ms, gbps, tops);
+    // 1. Dense projection with the same dispatch thresholds and scratch as the runtime.
+    std::vector<hm::LoadedTensor> qkvz_layers;
+    uint64_t total_qkvz_bytes = 0;
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        const std::string name = "model.language_model.layers." + std::to_string(l) + ".linear_attn.in_proj_qkvz.weight";
+        if (!manifest.find(name)) continue;
+        const auto w = loader.get_tensor(name);
+        if (w.entry->shape != std::vector<int64_t>{12288, H}) throw std::runtime_error("Unexpected shape: " + name);
+        qkvz_layers.push_back(w);
+        total_qkvz_bytes += weight_bytes(w);
     }
-    bench_dense(8, "hm_affine8_nax_bf16_m16", 6);
-    bench_dense(16, "hm_affine8_nax_bf16_m16", 6);
-    bench_dense(32, "hm_affine8_nax_bf16_m16", 6);
+    if (qkvz_layers.size() != 30) throw std::runtime_error("Expected 30 Qwen4 GDN projections");
 
-    // Benchmark full-K dynamic_extent prefill paths (lossless BF16 ~60 TFLOPS & INT8 ~110 TOPS!)
-    {
-        const uint32_t M = 2048, N = 12288, K = 2048;
-        const uint32_t ng = N * (K / 64);
-        DenseArgs args{M, N, K, 0u};
-        id<MTLBuffer> bX = make_buf(dev, nullptr, size_t(M) * K * 2);
-        id<MTLBuffer> bWbf = make_buf(dev, nullptr, size_t(N) * K * 2);
-        id<MTLBuffer> bXi8 = make_buf(dev, nullptr, size_t(M) * K);
-        id<MTLBuffer> bWi8 = make_buf(dev, nullptr, size_t(N) * K);
-        id<MTLBuffer> bSa = make_buf(dev, nullptr, size_t(M) * 4);
-        id<MTLBuffer> bSw = make_buf(dev, nullptr, size_t(N) * 4);
-        id<MTLBuffer> bYbf = make_buf(dev, nullptr, size_t(M) * N * 2);
-        id<MTLBuffer> bYf = make_buf(dev, nullptr, 64);
-        std::memset([bX contents], 0x3C, size_t(M) * K * 2);
+    auto bench_dense = [&](uint32_t M, bool fast_i8, int iters) {
+        constexpr uint32_t N = 12288;
+        id<MTLBuffer> bX = make_buf(dev, nullptr, size_t(M) * H * 2);
+        id<MTLBuffer> bY = make_buf(dev, nullptr, size_t(M) * N * 2);
+        id<MTLBuffer> bWbf = make_buf(dev, nullptr, size_t(N) * H * 2);
+        id<MTLBuffer> bXi8 = make_buf(dev, nullptr, size_t(M) * H);
+        id<MTLBuffer> bSa = make_buf(dev, nullptr, size_t(M) * (H / 64) * 4);
+        id<MTLBuffer> bSum = make_buf(dev, nullptr, size_t(M) * (H / 64) * 4);
+        std::memset([bX contents], 0x3C, size_t(M) * H * 2);
 
-        // 4A: Lossless dequant -> hm_nax_bf16_dynamic
-        auto run_bf16_dyn = [&]() {
-            id<MTLCommandBuffer> cb = [q commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            id<MTLComputePipelineState> pDeq = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_dequant_affine8_g64");
-            id<MTLComputePipelineState> pMat = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_nax_bf16_dynamic");
-            for (const auto& lt : qkvz_layers) {
-                id<MTLBuffer> wb = (__bridge id<MTLBuffer>)lt.mtl_buffer_raw;
-                [enc setComputePipelineState:pDeq];
-                [enc setBuffer:wb offset:lt.data_offset atIndex:0];
-                [enc setBuffer:wb offset:lt.sb_offset atIndex:1];
-                [enc setBuffer:bWbf offset:0 atIndex:2];
-                [enc setBytes:&ng length:sizeof(ng) atIndex:3];
-                [enc dispatchThreads:MTLSizeMake(((ng + 255) / 256) * 256, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                [enc setComputePipelineState:pMat];
-                [enc setBuffer:bX offset:0 atIndex:0];
-                [enc setBuffer:bWbf offset:0 atIndex:1];
-                [enc setBuffer:bYbf offset:0 atIndex:2];
-                [enc setBuffer:bYf offset:0 atIndex:3];
-                [enc setBytes:&args length:sizeof(args) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(N / 64, M / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        auto pass = [&](id<MTLComputeCommandEncoder> enc) {
+            hm::PrefillScratchBuffers scratch{
+                (__bridge void*)bWbf, (__bridge void*)bXi8, nullptr,
+                (__bridge void*)bSa, nullptr, (__bridge void*)bSum
+            };
+            for (const auto& w : qkvz_layers) {
+                kd.encode_affine8_linear((__bridge void*)enc, (__bridge void*)bX, 0, w,
+                                         (__bridge void*)bY, 0, nullptr, 0, M, false, &scratch, fast_i8);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
         };
-        run_bf16_dyn();
-        auto t0 = std::chrono::steady_clock::now();
-        run_bf16_dyn(); run_bf16_dyn();
-        auto t1 = std::chrono::steady_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / 2.0;
-        double tflops = (2.0 * double(M) * N * K * qkvz_layers.size() / 1e12) / (ms / 1e3);
-        std::printf("  [Engine 2] 30L in_proj_qkvz %-24s M=%-4u : %6.2f ms | lossless | %5.1f TFLOPS\n",
-                    "deq+hm_nax_bf16_dynamic", M, ms, tflops);
+        const auto t = measure(pass, iters);
+        const double mb = double(total_qkvz_bytes) / 1e6;
+        const double tops = 2.0 * M * N * H * qkvz_layers.size() / (t.gpu_ms * 1e9);
+        std::printf("  [Engine 2] %zuL in_proj_qkvz %-16s %-7s M=%-4u | GPU %7.3f ms | wall %7.3f ms | %6.1f GB/s (%.1f MB) | %5.1f TOPS\n",
+                    qkvz_layers.size(), hm::dtype_name(qkvz_layers.front().entry->dtype).data(),
+                    fast_i8 ? "fast-i8" : "default", M, t.gpu_ms, t.wall_ms, mb / t.gpu_ms, mb, tops);
+    };
+    for (uint32_t M : {1u, 4u, 8u, 16u, 32u}) bench_dense(M, false, 11);
+    bench_dense(2048, false, 5);
+    bench_dense(2048, true, 5);
 
-        // 4B: Per-row int8 -> hm_nax_i8_dynamic (122-TOPS peak!)
-        auto run_i8_dyn = [&]() {
-            id<MTLCommandBuffer> cb = [q commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            id<MTLComputePipelineState> pQx = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_quantize_rows_sym_i8");
-            id<MTLComputePipelineState> pQw = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_dequant_affine8_to_row_i8");
-            id<MTLComputePipelineState> pMat = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_nax_i8_dynamic");
-            [enc setComputePipelineState:pQx];
-            [enc setBuffer:bX offset:0 atIndex:0];
-            [enc setBuffer:bXi8 offset:0 atIndex:1];
-            [enc setBuffer:bSa offset:0 atIndex:2];
-            [enc setBytes:&args length:sizeof(args) atIndex:3];
-            [enc dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            for (const auto& lt : qkvz_layers) {
-                id<MTLBuffer> wb = (__bridge id<MTLBuffer>)lt.mtl_buffer_raw;
-                [enc setComputePipelineState:pQw];
-                [enc setBuffer:wb offset:lt.data_offset atIndex:0];
-                [enc setBuffer:wb offset:lt.sb_offset atIndex:1];
-                [enc setBuffer:bWi8 offset:0 atIndex:2];
-                [enc setBuffer:bSw offset:0 atIndex:3];
-                [enc setBytes:&args length:sizeof(args) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-                [enc setComputePipelineState:pMat];
-                [enc setBuffer:bXi8 offset:0 atIndex:0];
-                [enc setBuffer:bWi8 offset:0 atIndex:1];
-                [enc setBuffer:bSa offset:0 atIndex:2];
-                [enc setBuffer:bSw offset:0 atIndex:3];
-                [enc setBuffer:bYbf offset:0 atIndex:4];
-                [enc setBuffer:bYf offset:0 atIndex:5];
-                [enc setBytes:&args length:sizeof(args) atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(N / 64, M / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-            }
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-        };
-        run_i8_dyn();
-        t0 = std::chrono::steady_clock::now();
-        run_i8_dyn(); run_i8_dyn();
-        t1 = std::chrono::steady_clock::now();
-        ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / 2.0;
-        double tops = (2.0 * double(M) * N * K * qkvz_layers.size() / 1e12) / (ms / 1e3);
-        std::printf("  [Engine 2] 30L in_proj_qkvz %-24s M=%-4u : %6.2f ms | int8x8   | %5.1f TOPS\n",
-                    "row_i8+hm_nax_i8_dynamic", M, ms, tops);
-    }
-
-    // 2. Engine 1 Real-Model 40-Layer Affine 6b MoE (M=1, M=4 MTP3, M=16 C=4, M=32 C=8)
+    // 2. Full concurrent MoE including the shared expert, router and routed projections.
     struct MoeLayerTensors {
-        hm::LoadedTensor gate, sg, gu, dn;
+        hm::LoadedTensor gate, sg, gu, dn, shared_gu, shared_dn;
     };
     std::vector<MoeLayerTensors> moe_layers;
-    for (int l = 0; l < 40; ++l) {
-        std::string p = "model.language_model.layers." + std::to_string(l) + ".mlp.";
+    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
+        const std::string p = "model.language_model.layers." + std::to_string(l) + ".mlp.";
         moe_layers.push_back({
             loader.get_tensor(p + "gate.weight"),
             loader.get_tensor(p + "shared_expert_gate.weight"),
             loader.get_tensor(p + "experts.gate_up_proj"),
             loader.get_tensor(p + "experts.down_proj"),
+            loader.get_tensor(p + "shared_expert.gate_up_proj.weight"),
+            loader.get_tensor(p + "shared_expert.down_proj.weight"),
         });
     }
 
-    auto bench_moe = [&](uint32_t M, uint32_t nax_thresh, int iters) {
-        const uint32_t H = 2048, I = 512, E = 256, TOPK = 8;
+    auto bench_moe = [&](uint32_t M, int iters) {
         std::mt19937 rng(777 + M);
         std::normal_distribution<float> nd(0.0f, 0.5f);
         std::vector<hm::bf16_t> x_init(size_t(M) * H);
         for (auto& v : x_init) v = hm::float_to_bf16_rne(nd(rng));
 
         id<MTLBuffer> bX = make_buf(dev, x_init.data(), x_init.size() * 2);
-        id<MTLBuffer> bShOut = make_buf(dev, x_init.data(), x_init.size() * 2);
+        id<MTLBuffer> bShGu = make_buf(dev, nullptr, size_t(M) * 2 * I * 2);
+        id<MTLBuffer> bShMid = make_buf(dev, nullptr, size_t(M) * I * 2);
+        id<MTLBuffer> bShOut = make_buf(dev, nullptr, size_t(M) * H * 2);
         id<MTLBuffer> bRouterLogits = make_buf(dev, nullptr, size_t(M) * E * 4);
         id<MTLBuffer> bTopkIds = make_buf(dev, nullptr, size_t(M) * TOPK * 2);
         id<MTLBuffer> bTopkW = make_buf(dev, nullptr, size_t(M) * TOPK * 4);
         id<MTLBuffer> bSgOut = make_buf(dev, nullptr, size_t(M) * 4);
-        id<MTLBuffer> bOffsets = make_buf(dev, nullptr, 257 * 4);
         id<MTLBuffer> bSortedSlot = make_buf(dev, nullptr, size_t(M) * TOPK * 4);
         id<MTLBuffer> bSortedW = make_buf(dev, nullptr, size_t(M) * TOPK * 4);
-        id<MTLBuffer> bActGemv = make_buf(dev, nullptr, 256 * 4);
-        id<MTLBuffer> bActNax = make_buf(dev, nullptr, 256 * 4);
+        id<MTLBuffer> bActGemv = make_buf(dev, nullptr, E * 4);
+        id<MTLBuffer> bActNax = make_buf(dev, nullptr, E * 4);
         id<MTLBuffer> bIndirect = make_buf(dev, nullptr, 12 * 4);
         id<MTLBuffer> bMid = make_buf(dev, nullptr, size_t(M) * TOPK * I * 2);
         id<MTLBuffer> bSlotOut = make_buf(dev, nullptr, size_t(M) * TOPK * H * 2);
         id<MTLBuffer> bY = make_buf(dev, nullptr, size_t(M) * H * 2);
+        id<MTLBuffer> bWbf = make_buf(dev, nullptr, 2ull * I * H * 2);
+        // Keep per-layer offsets so counting the distinct experts needs no timed CPU readback.
+        std::vector<id<MTLBuffer>> offsets(moe_layers.size());
+        for (auto& buf : offsets) buf = make_buf(dev, nullptr, (E + 1) * 4);
 
-        id<MTLComputePipelineState> pRouter = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_moe_router_logits");
-        id<MTLComputePipelineState> pSort = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_moe_topk8_dedup_sort");
-        id<MTLComputePipelineState> pGuGemv = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_moe_gate_up_silu_affine6_gemv");
-        id<MTLComputePipelineState> pGuNax = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_moe_gate_up_silu_affine6_nax_i8");
-        id<MTLComputePipelineState> pDnGemv = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_moe_down_affine6_gemv");
-        id<MTLComputePipelineState> pDnNax = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_moe_down_affine6_nax_i8");
-        id<MTLComputePipelineState> pGather = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_moe_gather_add_shared");
-
-        MoeRouterArgs ra{M, H, E, 1u};
-        MoeSortArgs sa{M, E, TOPK, nax_thresh, H, I, 0u, 0u};
-        MoeExpertArgs ea{H, I, E, nax_thresh};
-        MoeGatherArgs ga{M, H, TOPK, 1u};
-
-        auto run_once = [&](size_t& out_unique_experts) {
-            id<MTLCommandBuffer> cb = [q commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-            for (const auto& ml : moe_layers) {
-                id<MTLBuffer> wb = (__bridge id<MTLBuffer>)ml.gu.mtl_buffer_raw;
-                [enc setComputePipelineState:pRouter];
-                [enc setBuffer:bX offset:0 atIndex:0];
-                [enc setBuffer:wb offset:ml.gate.data_offset atIndex:1];
-                [enc setBuffer:wb offset:ml.sg.data_offset atIndex:2];
-                [enc setBuffer:bRouterLogits offset:0 atIndex:3];
-                [enc setBuffer:bSgOut offset:0 atIndex:4];
-                [enc setBytes:&ra length:sizeof(ra) atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(E / 16, M, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-                [enc setComputePipelineState:pSort];
-                [enc setBuffer:bRouterLogits offset:0 atIndex:0];
-                [enc setBuffer:bTopkIds offset:0 atIndex:1];
-                [enc setBuffer:bTopkW offset:0 atIndex:2];
-                [enc setBuffer:bOffsets offset:0 atIndex:3];
-                [enc setBuffer:bSortedSlot offset:0 atIndex:4];
-                [enc setBuffer:bSortedW offset:0 atIndex:5];
-                [enc setBuffer:bActGemv offset:0 atIndex:6];
-                [enc setBuffer:bActNax offset:0 atIndex:7];
-                [enc setBuffer:bIndirect offset:0 atIndex:8];
-                [enc setBytes:&sa length:sizeof(sa) atIndex:9];
-                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-
-                [enc setComputePipelineState:pGuGemv];
-                [enc setBuffer:bX offset:0 atIndex:0];
-                [enc setBuffer:wb offset:ml.gu.data_offset atIndex:1];
-                [enc setBuffer:wb offset:ml.gu.sb_offset atIndex:2];
-                [enc setBuffer:bOffsets offset:0 atIndex:3];
-                [enc setBuffer:bSortedSlot offset:0 atIndex:4];
-                [enc setBuffer:bActGemv offset:0 atIndex:5];
-                [enc setBuffer:bMid offset:0 atIndex:6];
-                [enc setBytes:&ea length:sizeof(ea) atIndex:7];
-                [enc dispatchThreadgroupsWithIndirectBuffer:bIndirect indirectBufferOffset:0
-                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-                if (M >= nax_thresh) {
-                    [enc setComputePipelineState:pGuNax];
-                    [enc setBuffer:bActNax offset:0 atIndex:5];
-                    [enc dispatchThreadgroupsWithIndirectBuffer:bIndirect indirectBufferOffset:6 * 4
-                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                }
-
-                [enc setComputePipelineState:pDnGemv];
-                [enc setBuffer:bMid offset:0 atIndex:0];
-                [enc setBuffer:wb offset:ml.dn.data_offset atIndex:1];
-                [enc setBuffer:wb offset:ml.dn.sb_offset atIndex:2];
-                [enc setBuffer:bOffsets offset:0 atIndex:3];
-                [enc setBuffer:bSortedSlot offset:0 atIndex:4];
-                [enc setBuffer:bSortedW offset:0 atIndex:5];
-                [enc setBuffer:bActGemv offset:0 atIndex:6];
-                [enc setBuffer:bSlotOut offset:0 atIndex:7];
-                [enc setBytes:&ea length:sizeof(ea) atIndex:8];
-                [enc dispatchThreadgroupsWithIndirectBuffer:bIndirect indirectBufferOffset:3 * 4
-                                      threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-
-                if (M >= nax_thresh) {
-                    [enc setComputePipelineState:pDnNax];
-                    [enc setBuffer:bActNax offset:0 atIndex:6];
-                    [enc dispatchThreadgroupsWithIndirectBuffer:bIndirect indirectBufferOffset:9 * 4
-                                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-                }
-
-                const uint32_t g_vecs = (H + 7u) >> 3u;
-                const uint32_t g_tg = std::min<uint32_t>(64u, std::max<uint32_t>(1u, g_vecs));
-                [enc setComputePipelineState:pGather];
-                [enc setBuffer:bSlotOut offset:0 atIndex:0];
-                [enc setBuffer:bShOut offset:0 atIndex:1];
-                [enc setBuffer:bSgOut offset:0 atIndex:2];
-                [enc setBuffer:bY offset:0 atIndex:3];
-                [enc setBytes:&ga length:sizeof(ga) atIndex:4];
-                [enc dispatchThreads:MTLSizeMake(g_vecs, M, 1) threadsPerThreadgroup:MTLSizeMake(g_tg, 1, 1)];
+        auto pass = [&](id<MTLComputeCommandEncoder> enc) {
+            hm::MoeScratchBuffers sc{
+                (__bridge void*)bRouterLogits, (__bridge void*)bTopkIds, (__bridge void*)bTopkW,
+                (__bridge void*)bSgOut, nullptr, (__bridge void*)bSortedSlot, (__bridge void*)bSortedW,
+                (__bridge void*)bActGemv, (__bridge void*)bActNax, (__bridge void*)bIndirect,
+                (__bridge void*)bMid, (__bridge void*)bSlotOut
+            };
+            hm::PrefillScratchBuffers pf{(__bridge void*)bWbf};
+            for (size_t i = 0; i < moe_layers.size(); ++i) {
+                const auto& ml = moe_layers[i];
+                sc.expert_offsets = (__bridge void*)offsets[i];
+                kd.encode_moe_with_shared_concurrent(
+                    (__bridge void*)enc, (__bridge void*)bX, 0, ml.shared_gu, ml.shared_dn,
+                    (__bridge void*)bShGu, 0, (__bridge void*)bShMid, 0, (__bridge void*)bShOut, 0,
+                    ml.gate, ml.sg, ml.gu, ml.dn, (__bridge void*)bY, 0,
+                    sc, &pf, false, M, H, I, E, TOPK, 8, hm::ModelProfile::Full);
+                [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             }
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
-            const uint32_t* offs = static_cast<const uint32_t*>([bOffsets contents]);
-            out_unique_experts = 0;
-            for (uint32_t e = 0; e < 256; ++e) if (offs[e + 1] > offs[e]) ++out_unique_experts;
         };
-
-        size_t sample_uniq = 0;
-        for (int w = 0; w < 3; ++w) run_once(sample_uniq); // warmup + fault pages into RAM
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int it = 0; it < iters; ++it) run_once(sample_uniq);
-        const auto t1 = std::chrono::steady_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
-
-        const double bytes_per_expert = double(1024 * 2048 + 2048 * 512) * (52.0 / 64.0);
-        double est_bytes = double(sample_uniq) * bytes_per_expert * 40.0;
-        double eff_gbps = (est_bytes / 1e9) / (ms / 1e3);
-        std::printf("  [Engine 1] 40L MoE Affine6 (M=%-3u, ~%3zu uniq exp/L) : %6.2f ms | ~%5.1f GB/s\n",
-                    M, sample_uniq, ms, eff_gbps);
+        const auto t = measure(pass, iters);
+        uint64_t bytes = 0;
+        size_t active = 0;
+        for (size_t i = 0; i < moe_layers.size(); ++i) {
+            const auto& ml = moe_layers[i];
+            uint32_t unique = TOPK; // Single-token dispatch can skip counting sort.
+            if (M > 1) {
+                const auto* off = static_cast<const uint32_t*>([offsets[i] contents]);
+                if (off[E] != M * TOPK) throw std::runtime_error("Incomplete MoE routing");
+                unique = 0;
+                for (uint32_t e = 0; e < E; ++e) unique += (off[e + 1] > off[e]);
+            }
+            active += unique;
+            bytes += (weight_bytes(ml.gu) + weight_bytes(ml.dn)) * unique / E;
+            bytes += weight_bytes(ml.gate) + weight_bytes(ml.sg) + weight_bytes(ml.shared_gu) + weight_bytes(ml.shared_dn);
+        }
+        const double mb = double(bytes) / 1e6;
+        std::printf("  [Engine 1] %zuL MoE+shared M=%-3u (%5.1f unique experts/layer) | GPU %7.3f ms | wall %7.3f ms | %6.1f GB/s (%.1f MB)\n",
+                    moe_layers.size(), M, double(active) / moe_layers.size(), t.gpu_ms, t.wall_ms, mb / t.gpu_ms, mb);
     };
-
-    bench_moe(1, 999, 6);
-    bench_moe(4, 999, 6);
-    bench_moe(16, 8, 4);
-    bench_moe(32, 8, 4);
+    for (uint32_t M : {1u, 4u, 16u, 32u}) bench_moe(M, M <= 4 ? 11 : 5);
 
     // 3. Engine 3 Real-Model 30-Layer GDN (conv1d + delta + rmsnorm_gated) at M=1, M=4, and M=512 (seq vs WY)
     auto bench_gdn = [&](uint32_t M, bool use_wy, int iters) -> double {
@@ -2487,7 +2289,7 @@ static void run_m5max_benchmarks(const hm::MetalContext& ctx, const std::string&
         // Fill with valid non-zero BF16 (~0.008) so math paths execute realistic non-denormal ops
         std::memset([bQkvz contents], 0x3C, size_t(M) * QKVZ_DIM * 2);
         std::memset([bAB contents], 0x3C, size_t(M) * 64 * 2);
-        // 30 distinct layer states (60 MiB FP32 + 1.4 MiB conv states) so every layer hits cold DRAM!
+        // 30 distinct layer states (60 MiB FP32 + 1.4 MiB conv states) for separate recurrent histories.
         id<MTLBuffer> bS30 = make_buf(dev, nullptr, 30ull * NV * HD * HD * 4);
         id<MTLBuffer> bCst30 = make_buf(dev, nullptr, 30ull * CONV_DIM * 3 * 2);
         std::memset([bS30 contents], 0, 30ull * NV * HD * HD * 4);
@@ -2506,6 +2308,7 @@ static void run_m5max_benchmarks(const hm::MetalContext& ctx, const std::string&
             });
         }
 
+        if (gw.size() != qkvz_layers.size()) throw std::runtime_error("Mismatched GDN layer count");
         id<MTLComputePipelineState> pConv = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw("hm_gdn_conv1d_silu");
         id<MTLComputePipelineState> pDelta = (__bridge id<MTLComputePipelineState>)ctx.mtl_pipeline_raw(
             use_wy ? "hm_gdn_delta_wy_prefill" : "hm_gdn_delta_recurrent");
@@ -2515,14 +2318,11 @@ static void run_m5max_benchmarks(const hm::MetalContext& ctx, const std::string&
         GdnStepArgs sa{M, NK, NV, HD, CONV_DIM, 64u, 1e-6f, 0u};
         GdnNormGateArgs nga{M, NV, HD, QKVZ_DIM, CONV_DIM, 1e-6f, 0u, 0u};
 
-        auto run_once = [&]() {
-            id<MTLCommandBuffer> cb = [q commandBuffer];
-            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        auto pass = [&](id<MTLComputeCommandEncoder> enc) {
             for (size_t i = 0; i < gw.size(); ++i) {
-                id<MTLBuffer> wb = (__bridge id<MTLBuffer>)gw[i].cw.mtl_buffer_raw;
                 [enc setComputePipelineState:pConv];
                 [enc setBuffer:bQkvz offset:0 atIndex:0];
-                [enc setBuffer:wb offset:gw[i].cw.data_offset atIndex:1];
+                [enc setBuffer:(__bridge id<MTLBuffer>)gw[i].cw.mtl_buffer_raw offset:gw[i].cw.data_offset atIndex:1];
                 [enc setBuffer:bCst30 offset:i * CONV_DIM * 3 * 2 atIndex:2];
                 [enc setBuffer:bQkvC offset:0 atIndex:3];
                 [enc setBytes:&ca length:sizeof(ca) atIndex:4];
@@ -2531,8 +2331,8 @@ static void run_m5max_benchmarks(const hm::MetalContext& ctx, const std::string&
                 [enc setComputePipelineState:pDelta];
                 [enc setBuffer:bQkvC offset:0 atIndex:0];
                 [enc setBuffer:bAB offset:0 atIndex:1];
-                [enc setBuffer:wb offset:gw[i].alog.data_offset atIndex:2];
-                [enc setBuffer:wb offset:gw[i].dtb.data_offset atIndex:3];
+                [enc setBuffer:(__bridge id<MTLBuffer>)gw[i].alog.mtl_buffer_raw offset:gw[i].alog.data_offset atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)gw[i].dtb.mtl_buffer_raw offset:gw[i].dtb.data_offset atIndex:3];
                 [enc setBuffer:bS30 offset:i * NV * HD * HD * 4 atIndex:4];
                 [enc setBuffer:bCore offset:0 atIndex:5];
                 [enc setBytes:&sa length:sizeof(sa) atIndex:6];
@@ -2541,27 +2341,17 @@ static void run_m5max_benchmarks(const hm::MetalContext& ctx, const std::string&
                 [enc setComputePipelineState:pNorm];
                 [enc setBuffer:bCore offset:0 atIndex:0];
                 [enc setBuffer:bQkvz offset:0 atIndex:1];
-                [enc setBuffer:wb offset:gw[i].nw.data_offset atIndex:2];
+                [enc setBuffer:(__bridge id<MTLBuffer>)gw[i].nw.mtl_buffer_raw offset:gw[i].nw.data_offset atIndex:2];
                 [enc setBuffer:bOut offset:0 atIndex:3];
                 [enc setBytes:&nga length:sizeof(nga) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(NV, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             }
-            [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
         };
-
-        run_once();
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int it = 0; it < iters; ++it) run_once();
-        const auto t1 = std::chrono::steady_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
-        // 30 layers * 2 MiB state * 2 (R+W) = 120 MiB
-        double gbps = (30.0 * 2.0 * 2.0 * 1024.0 * 1024.0 / 1e9) / (ms / 1e3);
-        const char* mode = use_wy ? "WY-NAX" : "seq   ";
-        std::printf("  [Engine 3] 30L GDN (conv+delta+norm) %-6s M=%-3u   : %6.2f ms | %5.1f GB/s state R+W\n",
-                    mode, M, ms, gbps);
-        return ms;
+        const auto t = measure(pass, iters, MTLDispatchTypeSerial);
+        const double gbps = 2.0 * [bS30 length] / (t.gpu_ms * 1e6);
+        std::printf("  [Engine 3] %zuL GDN (conv+delta+norm) %-6s M=%-3u | GPU %7.3f ms | wall %7.3f ms | %5.1f GB/s state R+W\n",
+                    gw.size(), use_wy ? "WY" : "seq", M, t.gpu_ms, t.wall_ms, gbps);
+        return t.gpu_ms;
     };
 
     bench_gdn(1, false, 10);
@@ -2600,14 +2390,13 @@ static void run_m5max_benchmarks(const hm::MetalContext& ctx, const std::string&
         }
 
         if (!hc_blocks.empty()) {
-            hm::KernelDispatcher kd(ctx);
             size_t total_di_bytes = 0, total_up_bytes = 0;
             for (const auto& b : hc_blocks) {
                 total_di_bytes += b.di.entry->data_bytes;
                 total_up_bytes += b.up.entry->data_bytes;
             }
             const size_t total_hc_bytes = total_di_bytes + total_up_bytes;
-            const uint32_t H = 2048u, HC = 4u, LR = 256u, H_ALL = H * HC;
+            const uint32_t HC = 4u, LR = 256u, H_ALL = H * HC;
 
             auto bench_hc = [&](uint32_t M, int iters) {
                 id<MTLBuffer> bHnorm = make_buf(dev, nullptr, size_t(M) * H_ALL * 2u);
@@ -2617,9 +2406,7 @@ static void run_m5max_benchmarks(const hm::MetalContext& ctx, const std::string&
                 std::memset([bHnorm contents], 0x3C, size_t(M) * H_ALL * 2u);
                 std::memset([bDownAct contents], 0x3C, size_t(M) * LR * 2u);
 
-                auto run_phase = [&](int phase) {
-                    id<MTLCommandBuffer> cb = [q commandBuffer];
-                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                auto run_phase = [&](id<MTLComputeCommandEncoder> enc, int phase) {
                     for (const auto& blk : hc_blocks) {
                         if (phase == 0 || phase == 2) {
                             kd.encode_hc_down_inject_fused(
@@ -2642,31 +2429,18 @@ static void run_m5max_benchmarks(const hm::MetalContext& ctx, const std::string&
                             );
                         }
                     }
-                    [enc endEncoding];
-                    [cb commit];
-                    [cb waitUntilCompleted];
                 };
-
-                auto time_phase = [&](int phase) -> double {
-                    for (int w = 0; w < 4; ++w) run_phase(phase);
-                    const auto t0 = std::chrono::steady_clock::now();
-                    for (int it = 0; it < iters; ++it) run_phase(phase);
-                    const auto t1 = std::chrono::steady_clock::now();
-                    return std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+                auto time_phase = [&](int phase, const char* name, size_t bytes) {
+                    const auto t = measure([&](id<MTLComputeCommandEncoder> enc) {
+                        run_phase(enc, phase);
+                    }, iters, MTLDispatchTypeSerial);
+                    const double mb = double(bytes) / 1e6;
+                    std::printf("  [Engine 3] %zuL BF16 HC %-19s M=%-3u | GPU %7.3f ms | wall %7.3f ms | %6.1f GB/s (%.1f MB)\n",
+                                hc_blocks.size(), name, M, t.gpu_ms, t.wall_ms, mb / t.gpu_ms, mb);
                 };
-
-                const double ms_di = time_phase(0);
-                const double ms_up = time_phase(1);
-                const double ms_all = time_phase(2);
-                const double gbps_di = (double(total_di_bytes) / 1e9) / (ms_di / 1e3);
-                const double gbps_up = (double(total_up_bytes) / 1e9) / (ms_up / 1e3);
-                const double gbps_all = (double(total_hc_bytes) / 1e9) / (ms_all / 1e3);
-                std::printf("  [Engine 3] %zuL BF16 HC down_inject            M=%-3u   : %6.2f ms | %6.1f GB/s (%.0f MB)\n",
-                            hc_blocks.size(), M, ms_di, gbps_di, double(total_di_bytes) / 1e6);
-                std::printf("  [Engine 3] %zuL BF16 HC up_mix                 M=%-3u   : %6.2f ms | %6.1f GB/s (%.0f MB)\n",
-                            hc_blocks.size(), M, ms_up, gbps_up, double(total_up_bytes) / 1e6);
-                std::printf("  [Engine 3] %zuL BF16 HC down_inject+up_mix     M=%-3u   : %6.2f ms | %6.1f GB/s (%.0f MB)\n",
-                            hc_blocks.size(), M, ms_all, gbps_all, double(total_hc_bytes) / 1e6);
+                time_phase(0, "down_inject", total_di_bytes);
+                time_phase(1, "up_mix", total_up_bytes);
+                time_phase(2, "down_inject+up_mix", total_hc_bytes);
             };
 
             bench_hc(1u, 10);
@@ -2687,6 +2461,36 @@ static void test_progressive_v2_kernels(const hm::MetalContext& ctx) {
     hm::KernelDispatcher kd(ctx);
     std::mt19937 rng(2026);
     std::normal_distribution<float> nd(0.0f, 0.25f);
+
+    // Callers can supply tensors directly, bypassing manifest validation.
+    // Reject split 8-bit experts before touching the Metal encoder.
+    const auto reject_prog8 = [&](hm::DType gu_dtype, hm::DType dn_dtype) {
+        hm::HmqTensorEntry gu_entry{}, dn_entry{};
+        gu_entry.dtype = gu_dtype;
+        dn_entry.dtype = dn_dtype;
+        const hm::LoadedTensor gu{&gu_entry}, dn{&dn_entry};
+        for (auto profile : {hm::ModelProfile::Full, hm::ModelProfile::Lite}) {
+            for (bool concurrent : {false, true}) {
+                try {
+                    if (concurrent) {
+                        kd.encode_moe_with_shared_concurrent(
+                            nullptr, nullptr, 0, {}, {}, nullptr, 0, nullptr, 0, nullptr, 0,
+                            {}, {}, gu, dn, nullptr, 0, {}, nullptr, false, 48, 2048, 512, 256, 8, 8, profile);
+                    } else {
+                        kd.encode_moe_block(nullptr, nullptr, 0, {}, {}, gu, dn, nullptr, 0,
+                                            nullptr, 0, {}, 1, 2048, 512, 256, 8, 8, profile);
+                    }
+                } catch (const std::invalid_argument& e) {
+                    if (std::string_view(e.what()).find("affine8_prog_g64") != std::string_view::npos) continue;
+                    throw;
+                }
+                throw std::runtime_error("Accepted progressive 8-bit routed experts");
+            }
+        }
+    };
+    reject_prog8(hm::DType::AFFINE8_PROG_G64, hm::DType::AFFINE8_PROG_G64);
+    reject_prog8(hm::DType::AFFINE8_PROG_G64, hm::DType::AFFINE8_G64);
+    reject_prog8(hm::DType::AFFINE8_G64, hm::DType::AFFINE8_PROG_G64);
 
     // ---- 4A. Progressive AFFINE8_PROG_G64 Dense (M=1,4,8,16,64 + fast_i8 + indexed + requant) ----
     {
@@ -2893,6 +2697,41 @@ static void test_progressive_v2_kernels(const hm::MetalContext& ctx) {
             }
             std::printf("  %-44s 0 bit diffs (EXACT)\n", "Prog8 indexed requant->A4 vs v1");
         }
+
+        // Lite indexed GEMV must map invalid IDs to row 0 even across the 8-row dispatch boundary.
+        {
+            constexpr uint32_t M = 9, U = 5, stride = 8, col = 2;
+            const int32_t ids[U] = {0, -1, int32_t(N), INT32_MAX, int32_t(N - 1)};
+            constexpr float guard = -98765.0f;
+            std::vector<float> output(M * stride, guard);
+            id<MTLBuffer> bX = make_buf(dev, W_bf.data(), M * K * sizeof(hm::bf16_t));
+            id<MTLBuffer> bIds = make_buf(dev, ids, sizeof(ids));
+            id<MTLBuffer> bY = make_buf(dev, output.data(), output.size() * sizeof(float));
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            kd.encode_affine8_indexed_gemv_f32((__bridge void*)enc, (__bridge void*)bX, 0, t_v2_lite,
+                                              (__bridge void*)bIds, 0, (__bridge void*)bY, 0,
+                                              M, U, stride, col, hm::ModelProfile::Lite);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                std::fprintf(stderr, "FAILED Prog8 Lite indexed bounds dispatch!\n");
+                std::exit(1);
+            }
+            const auto* y = static_cast<const float*>([bY contents]);
+            for (uint32_t m = 0; m < M; ++m) {
+                const float* row = y + m * stride;
+                const float* scores = row + col;
+                if (row[0] != guard || row[1] != guard || row[7] != guard ||
+                    !std::isfinite(scores[0]) || scores[0] == guard ||
+                    scores[1] != scores[0] || scores[2] != scores[0] || scores[3] != scores[0] ||
+                    !std::isfinite(scores[4]) || scores[4] == guard || scores[4] == scores[0]) {
+                    std::fprintf(stderr, "FAILED Prog8 Lite indexed bounds/stride at row %u!\n", m);
+                    std::exit(1);
+                }
+            }
+        }
     }
 
     // ---- 4B. Progressive AFFINE6_PROG_G64 MoE (Full 0-ULP vs v1 + Lite 4-bit Base-Only + top_k=8,6,4) ----
@@ -2950,6 +2789,17 @@ static void test_progressive_v2_kernels(const hm::MetalContext& ctx) {
         uint64_t gu_v1_sbo = 0, dn_v1_sbo = 0, gu_v2_sbo = 0, dn_v2_sbo = 0;
         id<MTLBuffer> bGuV1 = pack_buf(gu_v1_q, gu_sb, gu_v1_sbo);
         id<MTLBuffer> bDnV1 = pack_buf(dn_v1_q, dn_sb, dn_v1_sbo);
+        // Widen the same codes without requantizing to check contiguous 8-bit dispatch.
+        auto widen = [](const std::vector<uint8_t>& q6) {
+            std::vector<uint8_t> q8(q6.size() / 48u * 64u);
+            for (size_t g = 0; g < q6.size() / 48u; ++g) {
+                hm::unpack_affine6_group(q6.data() + g * 48u, q8.data() + g * 64u);
+            }
+            return q8;
+        };
+        uint64_t gu_a8_sbo = 0, dn_a8_sbo = 0;
+        id<MTLBuffer> bGuA8 = pack_buf(widen(gu_v1_q), gu_sb, gu_a8_sbo);
+        id<MTLBuffer> bDnA8 = pack_buf(widen(dn_v1_q), dn_sb, dn_a8_sbo);
         id<MTLBuffer> bGuV2B = pack_buf(gu_base, gu_sb, gu_v2_sbo);
         id<MTLBuffer> bDnV2B = pack_buf(dn_base, dn_sb, dn_v2_sbo);
         id<MTLBuffer> bGuV2D = make_buf(dev, gu_delta.data(), gu_delta.size());
@@ -2977,6 +2827,10 @@ static void test_progressive_v2_kernels(const hm::MetalContext& ctx) {
         hm::LoadedTensor t_sg      = make_lt(&esg, bWsg, 0);
         hm::LoadedTensor t_gu_v1   = make_lt(&e_gu_v1, bGuV1, gu_v1_sbo);
         hm::LoadedTensor t_dn_v1   = make_lt(&e_dn_v1, bDnV1, dn_v1_sbo);
+        auto e_gu_a8 = e_gu_v1, e_dn_a8 = e_dn_v1;
+        e_gu_a8.dtype = e_dn_a8.dtype = hm::DType::AFFINE8_G64;
+        const auto t_gu_a8 = make_lt(&e_gu_a8, bGuA8, gu_a8_sbo);
+        const auto t_dn_a8 = make_lt(&e_dn_a8, bDnA8, dn_a8_sbo);
         hm::LoadedTensor t_gu_v2_f = make_lt(&e_gu_v2, bGuV2B, gu_v2_sbo, bGuV2D);
         hm::LoadedTensor t_dn_v2_f = make_lt(&e_dn_v2, bDnV2B, dn_v2_sbo, bDnV2D);
         // NULL delta buffer for Lite proves ZERO W_delta reads!
@@ -3093,8 +2947,12 @@ static void test_progressive_v2_kernels(const hm::MetalContext& ctx) {
             for (auto& v : Sh) v = hm::float_to_bf16_rne(nd(rng));
 
             auto y_v1 = run_moe(M, 8u, X, Sh, t_gu_v1, t_dn_v1, hm::ModelProfile::Full);
+            auto y_a8 = run_moe(M, 8u, X, Sh, t_gu_a8, t_dn_a8, hm::ModelProfile::Full);
             auto y_v2f = run_moe(M, 8u, X, Sh, t_gu_v2_f, t_dn_v2_f, hm::ModelProfile::Full);
             char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "Contiguous 8b MoE vs 6b (M=%u, top_k=8)", M);
+            CHECK_COS(lbl, y_v1, y_a8, 0.99999);
+            if (M <= 4u && y_v1 != y_a8) throw std::runtime_error(lbl);
             std::snprintf(lbl, sizeof(lbl), "Prog6 MoE Full vs v1 (M=%u, top_k=8)", M);
             CHECK_COS(lbl, y_v1, y_v2f, 0.99999);
             if (M <= 4u) {
@@ -3158,12 +3016,12 @@ static void test_rht_lloydmax_moe_kernels(hm::MetalContext& ctx) {
         [enc setBuffer:bSrc offset:0 atIndex:0];
         [enc setBuffer:bDst offset:0 atIndex:1];
         [enc setBytes:&a length:sizeof(a) atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(K >> 6u, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(K >> 6u, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
         [enc setBuffer:bInplace offset:0 atIndex:0];
         [enc setBuffer:bInplace offset:0 atIndex:1];
         [enc setBytes:&a length:sizeof(a) atIndex:2];
-        [enc dispatchThreadgroups:MTLSizeMake(K >> 6u, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(K >> 6u, M, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];

@@ -1,3 +1,4 @@
+#include "hm/converter.hpp"
 #include "hm/hmq_format.hpp"
 #include "hm/json.hpp"
 #include "hm/quant_spec.hpp"
@@ -5,7 +6,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 #include <random>
+#include <unistd.h>
 #include <vector>
 
 #define HM_ASSERT(cond)                                                                      \
@@ -210,6 +214,124 @@ static void test_progressive_v2_roundtrip() {
     HM_ASSERT(f->delta_bytes == 1024);
 }
 
+static void test_repack_routed_8b() {
+    namespace fs = std::filesystem;
+    std::string tmp = (fs::temp_directory_path() / "hm_repack_XXXXXX").string();
+    HM_ASSERT(::mkdtemp(tmp.data()) != nullptr);
+    const fs::path src(tmp), dst = src / "v2";
+    hm::HmqManifest m;
+    m.quant_mode = hm::QuantMode::Affine8bAll;
+    m.weights_file_bytes = hm::kPageSize;
+    std::vector<uint8_t> weights(m.weights_file_bytes);
+    uint64_t cursor = hm::kTensorAlign;
+    auto add = [&](std::string name, std::string role, std::vector<int64_t> shape) {
+        hm::HmqTensorEntry t;
+        t.name = name;
+        t.role = role;
+        t.file = "weights.hmq";
+        t.dtype = hm::DType::AFFINE8_G64;
+        t.shape = shape;
+        t.group_size = hm::kGroupSize;
+        t.data_offset = cursor;
+        t.data_bytes = t.numel();
+        t.sb_offset = hm::align_up(cursor + t.data_bytes, hm::kTensorAlign);
+        t.sb_bytes = t.data_bytes / t.group_size * sizeof(hm::AffineScaleBias);
+        cursor = hm::align_up(t.sb_offset + t.sb_bytes, hm::kTensorAlign);
+        HM_ASSERT(cursor <= weights.size());
+        for (size_t j = t.data_offset; j < cursor; ++j) weights[j] = uint8_t(13 * j + j / 256);
+        m.tensors.push_back(t);
+    };
+    add("model.language_model.layers.0.mlp.experts.gate_up_proj", "routed", {2, 2, 64});
+    add("model.language_model.layers.0.mlp.experts.down_proj", "routed", {2, 1, 64});
+    add("mtp.layers.0.mlp.experts.gate_up_proj", "mtp_routed", {2, 2, 64});
+    add("mtp.layers.0.mlp.experts.down_proj", "mtp_routed", {2, 1, 64});
+    add("lm_head.weight", "head", {2, 64});
+    hm::HmqTensorEntry embed;
+    embed.name = "model.language_model.embed_tokens.weight";
+    embed.file = "embed.bin";
+    embed.dtype = hm::DType::BF16;
+    embed.shape = {2, 64};
+    embed.data_bytes = 2 * 64 * sizeof(hm::bf16_t);
+    m.embed_file_bytes = hm::kPageSize;
+    m.tensors.push_back(embed);
+    const std::vector<uint8_t> embeddings(m.embed_file_bytes, 0xA7);
+    {
+        std::ofstream out(src / "embed.bin", std::ios::binary);
+        HM_ASSERT(out.write(reinterpret_cast<const char*>(embeddings.data()), embeddings.size()));
+    }
+    hm::HmqFileHeader header{};
+    std::memcpy(header.magic, hm::kHmqMagic, sizeof(header.magic));
+    header.version = hm::kHmqFormatVersion;
+    header.group_size = hm::kGroupSize;
+    header.quant_mode = static_cast<uint32_t>(m.quant_mode);
+    header.tensor_align = hm::kTensorAlign;
+    header.tensor_count = m.tensors.size();
+    header.payload_bytes = weights.size();
+    std::memcpy(weights.data(), &header, sizeof(header));
+    {
+        std::ofstream out(src / "weights.hmq", std::ios::binary);
+        HM_ASSERT(out.write(reinterpret_cast<const char*>(weights.data()), weights.size()));
+    }
+    m.save_to_file(src / "manifest.json");
+    hm::repack_hmq_v1_to_v2({src, dst, true, 2, false});
+    const auto manifest = dst / "manifest.json";
+    auto v2 = hm::HmqManifest::load_from_file(manifest);
+    HM_ASSERT(v2.is_progressive_v2() && v2.tensors.size() == m.tensors.size());
+    auto read = [](const fs::path& path) {
+        std::vector<uint8_t> bytes(fs::file_size(path));
+        std::ifstream in(path, std::ios::binary);
+        HM_ASSERT(in.read(reinterpret_cast<char*>(bytes.data()), bytes.size()));
+        return bytes;
+    };
+    const auto base = read(dst / "weights_base.hmq");
+    const auto delta = read(dst / "weights_delta.hmq");
+    HM_ASSERT(read(dst / "embed.bin") == embeddings);
+    for (const auto& t : m.tensors) {
+        const auto* w = v2.find(t.name);
+        if (t.file == "embed.bin") {
+            HM_ASSERT(w && w->file == t.file && w->data_offset == t.data_offset && w->data_bytes == t.data_bytes);
+            continue;
+        }
+        HM_ASSERT(w && w->file == "weights_base.hmq");
+        HM_ASSERT(w->sb_bytes == t.sb_bytes && w->sb_offset + w->sb_bytes <= base.size());
+        HM_ASSERT(std::memcmp(&base[w->sb_offset], &weights[t.sb_offset], t.sb_bytes) == 0);
+        HM_ASSERT(w->data_offset + w->data_bytes <= base.size());
+        if (t.role == "head") {
+            HM_ASSERT(w->dtype == hm::DType::AFFINE8_PROG_G64 && w->data_bytes == 64 && w->delta_bytes == 64);
+            HM_ASSERT(w->delta_offset + w->delta_bytes <= delta.size());
+            for (size_t j = 0; j < t.data_bytes; ++j) {
+                const unsigned shift = 4 * (j % 2);
+                const auto hi = (base[w->data_offset + j / 2] >> shift) & 15;
+                const auto lo = (delta[w->delta_offset + j / 2] >> shift) & 15;
+                HM_ASSERT(((hi << 4) | lo) == weights[t.data_offset + j]);
+            }
+        } else {
+            HM_ASSERT(w->dtype == hm::DType::AFFINE8_G64 && w->data_bytes == t.data_bytes);
+            HM_ASSERT(w->delta_bytes == 0 && w->delta_file.empty());
+            HM_ASSERT(std::memcmp(&base[w->data_offset], &weights[t.data_offset], t.data_bytes) == 0);
+        }
+    }
+
+    auto rejected = [&](const char* reason) {
+        v2.save_to_file(manifest);
+        try {
+            (void)hm::HmqManifest::load_from_file(manifest);
+        } catch (const std::runtime_error& e) {
+            return std::string_view(e.what()).find(reason) != std::string_view::npos;
+        }
+        return false;
+    };
+    v2.tensors[0].dtype = hm::DType::AFFINE8_PROG_G64;
+    HM_ASSERT(rejected("Unsupported Qwen4 routed format"));
+    v2.tensors[0].dtype = hm::DType::AFFINE6_G64;
+    HM_ASSERT(rejected("Incompatible Qwen4 routed formats"));
+    v2.tensors[0].dtype = hm::DType::RHT_LM2_G64;
+    v2.tensors[1].dtype = hm::DType::RHT_LM3_G64;
+    v2.save_to_file(manifest);
+    HM_ASSERT(hm::HmqManifest::load_from_file(manifest).tensors.size() == m.tensors.size());
+    fs::remove_all(src);
+}
+
 void test_rht_lloydmax_and_ple4b() {
     std::mt19937 rng(20260405);
     std::normal_distribution<float> nd(0.0f, 0.08f);
@@ -380,6 +502,7 @@ int main() {
     test_quant_edge_cases();
     test_json_roundtrip();
     test_progressive_v2_roundtrip();
+    test_repack_routed_8b();
     test_rht_lloydmax_and_ple4b();
     std::printf("[test_quant] ALL PASSED\n");
     return 0;

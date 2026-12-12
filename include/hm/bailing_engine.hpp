@@ -39,7 +39,8 @@ public:
 
     uint32_t seq_len() const noexcept;
 
-    // Paged MLA KV page table management (logical_page -> physical pool page_id)
+    // Each logical MLA page maps to a distinct physical page in the pool.
+    // Short tables limit forward calls to 64 tokens per mapped page.
     void set_page_table(const std::vector<int32_t>& pages);
     const std::vector<int32_t>& page_table() const noexcept;
 

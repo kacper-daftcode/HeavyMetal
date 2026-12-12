@@ -20,7 +20,7 @@ struct MoeScratchBuffers {
     void* expert_offsets = nullptr;  // [257] uint32
     void* sorted_tok_slot = nullptr; // [M * 8] uint32
     void* sorted_weights = nullptr;  // [M * 8] float
-    void* active_gemv_ids = nullptr; // [256] uint32
+    void* active_gemv_ids = nullptr; // [256] uint32 packed GEMV work (expert, offset, count)
     void* active_nax_ids = nullptr;  // [256] uint32
     void* indirect_args = nullptr;   // [12] uint32
     void* mid_out = nullptr;         // [M * 8, 512] bf16
@@ -117,7 +117,7 @@ public:
         ModelProfile profile = ModelProfile::Full
     ) const;
 
-    // Engine 1: Full 5-stage deduplicated fused MoE (Affine 6b/8b v1 or progressive v2) + optional shared expert add
+    // Engine 1: Routed MoE (contiguous 6b/8b, progressive 6b or RHT 2b/3b) + optional shared expert add
     void encode_moe_block(
         void* mtl_encoder_raw,
         void* x_buf, uint64_t x_off,
@@ -346,6 +346,17 @@ public:
     ) const;
 
 private:
+    struct MoePipelines {
+        void* gu_gemv;
+        void* gu_nax;
+        void* dn_gemv;
+        void* dn_nax;
+        bool rht = false;
+        bool use_delta = false;
+    };
+    MoePipelines select_moe_pipelines(const HmqTensorEntry& gate_up, const HmqTensorEntry& down,
+                                      ModelProfile profile, bool m16) const;
+
     struct PsoCache {
         void* affine8_gemv_m1 = nullptr;
         void* affine8_gemv_m4 = nullptr;

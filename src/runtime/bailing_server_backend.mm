@@ -191,6 +191,7 @@ struct BailingBatchEngine::Impl {
     // Persistent multi-slot GPU pools
     id<MTLBuffer> kv_pool_buf = nil;       // [kv_pool_pages, 6, 64, 576] BF16
     id<MTLBuffer> page_tables_buf = nil;   // [max_slots, max_pages] int32
+    std::vector<uint32_t> disjoint_pages_written;
     id<MTLBuffer> kda_conv_pool[2] = {nil, nil}; // Double-buffered ping-pong [max_slots, 18, 6144, 3] BF16
     std::vector<uint8_t> slot_conv_bank;
     id<MTLBuffer> kda_state_pool = nil;    // [max_slots, 18, 16, 128, 128] FP32
@@ -340,6 +341,7 @@ struct BailingBatchEngine::Impl {
 
         kv_pool_buf       = alloc_shared(dev, size_t(kv_pool_pages) * kBailingKvPageBytes);
         page_tables_buf   = alloc_shared(dev, size_t(max_slots) * size_t(max_pages) * sizeof(int32_t));
+        disjoint_pages_written.assign(max_slots, 0u);
         kda_conv_pool[0]  = alloc_shared(dev, size_t(max_slots) * kKdaConvSlotBytes);
         kda_conv_pool[1]  = alloc_shared(dev, size_t(max_slots) * kKdaConvSlotBytes);
         slot_conv_bank.assign(max_slots, 0u);
@@ -434,10 +436,31 @@ struct BailingBatchEngine::Impl {
         sc.sh_out          = (__bridge void*)sc_sh_out;
     }
 
-    void write_slot_page_table(uint32_t slot_id, std::span<const uint32_t> pages) {
+    void write_slot_page_table(uint32_t slot_id, uint64_t needed_tokens, std::span<const uint32_t> pages) {
+        if (slot_id >= max_slots || needed_tokens > max_seq_len) {
+            throw std::out_of_range("Edge0 KV request exceeds slot capacity");
+        }
         auto* dst = static_cast<int32_t*>(page_tables_buf.contents) + size_t(slot_id) * size_t(max_pages);
+        auto& written = disjoint_pages_written[slot_id];
+        if (pages.empty()) {
+            const uint32_t base = cfg.uncached_page_base(slot_id, needed_tokens);
+            const uint32_t count = static_cast<uint32_t>((needed_tokens + kBailingKvPageTokens - 1u) / kBailingKvPageTokens);
+            // The mapping survives slot reuse until an explicit page list replaces it.
+            while (written < count) {
+                dst[written] = static_cast<int32_t>(base + written);
+                ++written;
+            }
+            return;
+        }
+        if (needed_tokens > uint64_t(pages.size()) * kBailingKvPageTokens) {
+            throw std::out_of_range("Incomplete Edge0 KV page table");
+        }
+        written = 0;
         const size_t n = std::min(pages.size(), size_t(max_pages));
-        for (size_t i = 0; i < n; ++i) dst[i] = static_cast<int32_t>(pages[i]);
+        for (size_t i = 0; i < n; ++i) {
+            if (pages[i] >= kv_pool_pages) throw std::out_of_range("Edge0 KV page outside pool");
+            dst[i] = static_cast<int32_t>(pages[i]);
+        }
     }
 
     void cancel_pending_rollback(uint32_t slot_id) {
@@ -498,9 +521,14 @@ void BailingBatchEngine::init(const ServerEngineConfig& cfg) {
     impl_->max_slots = std::clamp<uint32_t>(cfg.max_slots, 1u, 32u);
     impl_->cfg.max_slots = impl_->max_slots;
     impl_->max_seq_len = std::max<uint32_t>(cfg.max_seq_len, 256u);
+    impl_->cfg.max_seq_len = impl_->max_seq_len;
     impl_->max_m = std::max<uint32_t>(cfg.prefill_chunk, 512u);
     impl_->max_pages = (impl_->max_seq_len + kBailingKvPageTokens - 1u) / kBailingKvPageTokens;
     impl_->kv_pool_pages = std::max<uint32_t>(cfg.kv_pool_pages, impl_->max_pages);
+    if (!cfg.enable_prefix_cache) {
+        impl_->kv_pool_pages = std::max(impl_->kv_pool_pages, impl_->max_slots);
+    }
+    impl_->cfg.kv_pool_pages = impl_->kv_pool_pages;
 
     impl_->ctx = std::make_unique<MetalContext>(cfg.metallib_path);
     impl_->loader.load(*impl_->ctx, cfg.model_dir, false, false);
@@ -595,7 +623,7 @@ PrefillChunkOutput BailingBatchEngine::prefill_slot(const PrefillChunkRequest& r
         throw std::runtime_error("BailingBatchEngine::prefill_slot: chunk exceeds max_m");
     }
 
-    impl_->write_slot_page_table(req.slot_id, req.kv_page_ids);
+    impl_->write_slot_page_table(req.slot_id, uint64_t(req.past_len) + M, req.kv_page_ids);
 
     std::memcpy(impl_->tok_ids_buf.contents, req.tokens.data(), size_t(M) * sizeof(int32_t));
     auto* pos_ptr = static_cast<int32_t*>(impl_->pos_buf.contents);
@@ -949,8 +977,8 @@ std::vector<DecodeVerifySlotOutput> BailingBatchEngine::decode_verify_batch(
     uint32_t max_seq_in_batch = 1u;
     for (uint32_t i = 0; i < C; ++i) {
         const auto& sl = slots[i];
-        impl_->write_slot_page_table(sl.slot_id, sl.kv_page_ids);
         const uint32_t m_i = slice_len[i];
+        impl_->write_slot_page_table(sl.slot_id, uint64_t(sl.past_len) + m_i, sl.kv_page_ids);
         const uint32_t off = slice_off[i];
         tok_ptr[off] = sl.committed_token;
         pos_ptr[off] = static_cast<int32_t>(sl.past_len);
@@ -1329,7 +1357,7 @@ DecodeBurstResult BailingBatchEngine::decode_burst_single(const DecodeBurstInput
     const uint32_t K = std::min<uint32_t>(req.burst_k, 16u);
     if (K == 0u || req.slot_id >= impl_->max_slots) return res;
 
-    impl_->write_slot_page_table(req.slot_id, req.kv_page_ids);
+    impl_->write_slot_page_table(req.slot_id, uint64_t(req.past_len) + K, req.kv_page_ids);
     static_cast<int32_t*>(impl_->tok_ids_buf.contents)[0] = req.committed_token;
     static_cast<int32_t*>(impl_->pos_buf.contents)[0] = static_cast<int32_t>(req.past_len);
     static_cast<int32_t*>(impl_->slot_ids_buf.contents)[0] = static_cast<int32_t>(req.slot_id);
@@ -1639,7 +1667,6 @@ bool BailingBatchEngine::restore_gdn_anchor(
     std::span<const uint32_t> kv_page_ids,
     const std::vector<uint8_t>& anchor_blob
 ) {
-    (void)seq_len;
     if (slot_id >= impl_->max_slots) return false;
     if (anchor_blob.size() < sizeof(KdaAnchorHeader) + kKdaConvSlotBytes + kKdaStateSlotBytes) {
         return false;
@@ -1656,7 +1683,7 @@ bool BailingBatchEngine::restore_gdn_anchor(
     std::memcpy(static_cast<uint8_t*>(impl_->kda_state_pool.contents) + size_t(slot_id) * kKdaStateSlotBytes,
                 anchor_blob.data() + sizeof(hdr) + kKdaConvSlotBytes,
                 kKdaStateSlotBytes);
-    impl_->write_slot_page_table(slot_id, kv_page_ids);
+    impl_->write_slot_page_table(slot_id, seq_len, kv_page_ids);
     return true;
 }
 

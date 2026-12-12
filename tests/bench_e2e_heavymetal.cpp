@@ -1,4 +1,5 @@
 #include "hm/server_backend.hpp"
+#include "benchmark_cache_dir.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -93,7 +94,6 @@ int main(int argc, char** argv) {
     cfg.kv_pool_pages = 512;
     cfg.mtp3_enabled = true;
     cfg.enable_prefix_cache = true;
-    cfg.cache_dir = std::filesystem::temp_directory_path() / "hm_e2e_bench_l2";
     cfg.anchor_interval = 512; // align GDN anchors with 512-tok prefill chunks (zero chunk-size mismatch!)
     cfg.warmup = true;
 
@@ -127,10 +127,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::error_code ec;
-    std::filesystem::remove_all(cfg.cache_dir, ec);
-
     try {
+        const BenchmarkCacheDir cache_dir;
+        cfg.cache_dir = cache_dir.path;
         std::printf("=== HeavyMetal End-to-End M5 Max Silicon Verification & Benchmark ===\n");
         hm::HeavyMetalBatchEngine engine;
         engine.init(cfg);
@@ -147,9 +146,9 @@ int main(int argc, char** argv) {
         hm::ContinuousBatchScheduler sched(&engine, engine.prefix_cache(), scfg);
 
         // --------------------------------------------------------------------
-        // [1] Bit-Exact Greedy MTP3 (K=3) vs M=1 Parity + C=1 Speedup
+        // [1] Greedy MTP3 (K=3) vs M=1 Parity + C=1 Speedup
         // --------------------------------------------------------------------
-        std::printf("\n[1] Greedy Bit-Exact MTP3 (K=3) vs M=1 Parity & Single-User Decode Speedup\n");
+        std::printf("\n[1] Greedy MTP3 (K=3) vs M=1 Parity & Single-User Decode Speedup\n");
         const std::string p_text =
             "<|im_start|>user\nWrite a clean, concise C++20 implementation of a ring buffer with push and pop methods, "
             "followed by a brief explanation of its time complexity.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
@@ -178,7 +177,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < min_len; ++i) {
             if (r_m1_nc.tokens[i] != r_mtp3.tokens[i]) {
                 if (diffs < 5) {
-                    std::printf("  Note: 1-ULP tie-break diff at tok %zu: M=1=%d ('%.*s') vs MTP3=%d ('%.*s')\n",
+                    std::printf("  Token mismatch at tok %zu: M=1=%d ('%.*s') vs MTP3=%d ('%.*s')\n",
                                 i,
                                 r_m1_nc.tokens[i],
                                 int(engine.tokenizer().token_bytes(r_m1_nc.tokens[i]).size()),
@@ -201,7 +200,7 @@ int main(int argc, char** argv) {
                     accept_rate, mtp_tok_s / m1_tok_s);
         std::printf("  Greedy parity: %zu / %zu exact matches (%.2f%%)\n",
                     min_len - diffs, min_len, 100.0 * double(min_len - diffs) / double(min_len));
-        // Note: M=1 vs M=4 BF16 GEMV reduction order can produce <= 1-ULP tie-breaks on near-equal logits
+        // This check compares token IDs only. It cannot measure logit errors in ULPs.
         if (diffs > 2 || r_m1_nc.tokens.size() != r_mtp3.tokens.size()) {
             std::fprintf(stderr, "FAILED: MTP3 greedy output diverged from M=1 (%zu diffs)!\n", diffs);
             return 1;
@@ -365,6 +364,22 @@ int main(int argc, char** argv) {
         auto t1_ids = engine.tokenizer().encode(turn1, true);
         auto t2_ids = engine.tokenizer().encode(turn2, true);
 
+        // Run both references before giving the physical KV pool to the L2-backed
+        // scheduler. A fresh metadata-only cache forces the same anchor boundaries
+        // as a hit, without restoring any previous KV pages or recurrent state.
+        engine.prefix_cache()->flush();
+        engine.prefix_cache()->clear_l1();
+        auto r_t2_ref = run_single(engine, sched_nocache, t2_ids, 24, /*mtp_enabled=*/false);
+        RunResult aligned;
+        {
+            auto cold_cfg = engine.prefix_cache()->config();
+            cold_cfg.enable_l2 = false;
+            cold_cfg.cache_dir.clear();
+            hm::PrefixCache cold(cold_cfg);
+            hm::ContinuousBatchScheduler sched_cold(&engine, &cold, scfg);
+            aligned = run_single(engine, sched_cold, t2_ids, 24, /*mtp_enabled=*/false);
+        }
+
         // Cold Turn 1 populates L1 + L2 NVMe
         auto r_t1 = run_single(engine, sched, t1_ids, 24, /*mtp_enabled=*/true);
         engine.prefix_cache()->flush(); // drain L2 NVMe write-through!
@@ -377,8 +392,8 @@ int main(int argc, char** argv) {
         engine.prefix_cache()->clear_l1();
         auto r_t2_l2 = run_single(engine, sched, t2_ids, 24, /*mtp_enabled=*/false);
 
-        // Reference Uncached Turn 2 (no prefix cache)
-        auto r_t2_ref = run_single(engine, sched_nocache, t2_ids, 24, /*mtp_enabled=*/false);
+        engine.prefix_cache()->flush();
+        engine.prefix_cache()->clear_l1();
 
         size_t l1_l2_diffs = (r_t2_l1.tokens.size() > r_t2_l2.tokens.size())
             ? (r_t2_l1.tokens.size() - r_t2_l2.tokens.size())
@@ -403,6 +418,8 @@ int main(int argc, char** argv) {
                     double(ps1.l2_bytes_used) / (1024.0 * 1024.0));
         std::printf("  Turn 2 (uncached ref)   : TTFT=%6.1f ms | %zu tok\n",
                     r_t2_ref.ttft_ms, r_t2_ref.tokens.size());
+        std::printf("  Turn 2 (aligned cold)   : TTFT=%6.1f ms | cached=%u | matches L1=%s\n",
+                    aligned.ttft_ms, aligned.cached_tokens, aligned.tokens == r_t2_l1.tokens ? "yes" : "no");
         std::printf("  Turn 2 (L1 RAM hit)     : TTFT=%6.1f ms | cached=%u/%zu tok | L1<->ref diffs=%zu | speedup=%.1fx\n",
                     r_t2_l1.ttft_ms, r_t2_l1.cached_tokens, t2_ids.size(), l1_ref_diffs,
                     r_t2_ref.ttft_ms / std::max(0.1, r_t2_l1.ttft_ms));
@@ -411,10 +428,10 @@ int main(int argc, char** argv) {
                     r_t2_ref.ttft_ms / std::max(0.1, r_t2_l2.ttft_ms));
         std::printf("  Turn 2 answer: %s\n", ans_l2.c_str());
 
-        // Strict 0-diff L1<->L2 bit-exact parity + accuracy verification on both cached (L1/L2) and uncached (ref)
-        // Note: Turn 1 chunks at anchor_interval=512 while uncached ref uses prefill_chunk=4096 (honest TTFT speedup),
-        // which can legitimately differ by 1-ULP tie-breaks between GEMV vs NAX chunking paths.
+        // Check exact token parity at matching boundaries. The unconstrained
+        // prefill uses different GEMV/NAX shapes and remains a throughput reference.
         if (r_t2_l1.cached_tokens == 0 || r_t2_l2.cached_tokens == 0 ||
+            aligned.cached_tokens != 0 || aligned.tokens != r_t2_l1.tokens ||
             r_t2_l1.tokens.empty() || r_t2_ref.tokens.empty() ||
             l1_l2_diffs != 0 ||
             ans_l1.find("546") == std::string::npos ||
@@ -622,12 +639,10 @@ int main(int argc, char** argv) {
         }
 
         engine.flush_cache();
-        std::filesystem::remove_all(cfg.cache_dir, ec);
         std::printf("\n=== ALL HEAVYMETAL E2E SILICON VERIFICATIONS PASSED! ===\n");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[bench_e2e_heavymetal] ERROR: %s\n", e.what());
-        std::filesystem::remove_all(cfg.cache_dir, ec);
         return 1;
     }
 }

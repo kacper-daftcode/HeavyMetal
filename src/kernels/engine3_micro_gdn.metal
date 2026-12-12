@@ -1538,9 +1538,8 @@ kernel void hm_gdn_delta_recurrent(
             const float out_v = red_out[0][lane] + red_out[1][lane] + red_out[2][lane] + red_out[3][lane];
             core_out[size_t(t) * (a.num_v_heads * 128u) + size_t(hv) * 128u + v_col] = bfloat(out_v);
         }
-        if (t + 1u < a.M) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
+        // The next step's norm barrier precedes any reuse of red_out.
+        // Its norm scratch is disjoint from the values read by SG 0.
     }
 
     // Coalesced 128-bit float4 store of updated 32x32 state slice ONCE back to Unified RAM (8 back-to-back float4 stores!)
@@ -1556,7 +1555,7 @@ kernel void hm_gdn_delta_recurrent(
 
 // ----------------------------------------------------------------------------
 // 4b. Chunked WY-Transform Gated DeltaNet Prefill (C = 32, Pure FP32 Register-Resident S!)
-//     Fixes real-Qwen4 KL regression (0.0419 -> exact baseline) AND accelerates M=512 prefill:
+//     FP32 path for Qwen4 prefill:
 //       1) Pure IEEE-754 FP32 simdgroup_float8x8 matmuls with pre-normalized FP32 K & Q
 //          (eliminates mixed bfloat x float matmul2d precision loss & unnormalized outlier amplification!)
 //       2) Exact 32.32 fixed-point cumulative log-decay G_fix[32] with g_i clamped to [-104, 0]
@@ -1708,18 +1707,12 @@ __attribute__((always_inline)) inline void hm_wy_store_lower_tg(HmSgRow4 acc, th
     if (sgid >= 3u) simdgroup_store(acc.c3, dst_row + 24u, ulong(HM_WY_STRIDE), ulong2(0ul, 0ul), false);
 }
 
-kernel void hm_gdn_delta_wy_prefill(
-    device bfloat* qkv_conv [[buffer(0)]],        // [M, 8192] (Q:0..2047, K:2048..4095, V:4096..8191)
-    const device bfloat* ab_in [[buffer(1)]],     // [M, 64]   (a:0..31, b:32..63)
-    const device bfloat* A_log [[buffer(2)]],     // [32]
-    const device bfloat* dt_bias [[buffer(3)]],   // [32]
-    device float* S_state [[buffer(4)]],          // [32, 128, 128] FP32 (in-place updated!)
-    device bfloat* core_out [[buffer(5)]],        // [M, 4096]
-    constant GdnStepArgs& a [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint sgid [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]
+template <bool FullTiles>
+__attribute__((always_inline)) inline void hm_gdn_wy_impl(
+    const device bfloat* qkv_conv, const device bfloat* ab_in,
+    const device bfloat* A_log, const device bfloat* dt_bias,
+    device float* S_state, device bfloat* core_out, constant GdnStepArgs& a,
+    uint2 tgid, uint sgid, uint lane, threadgroup GdnWySmem& sm
 ) {
     const uint v_block = tgid.x; // 0..3
     const uint hv = tgid.y;      // 0..num_v_heads-1
@@ -1746,10 +1739,8 @@ kernel void hm_gdn_delta_wy_prefill(
     hm_sg4_load_dev(S2, s_head + size_t(k_sg + 16u) * 128u + size_t(v_base), 128ul);
     hm_sg4_load_dev(S3, s_head + size_t(k_sg + 24u) * 128u + size_t(v_base), 128ul);
 
-    threadgroup GdnWySmem sm;
-
     for (uint t0 = 0u; t0 < a.M; t0 += 32u) {
-        const uint c_len = min(32u, a.M - t0);
+        const uint c_len = FullTiles ? 32u : min(32u, a.M - t0);
 
         // Step 1: Exact 32.32 fixed-point G_fix[0..31], beta_s[0..31], plus Q & K L2-norms
         if (sgid == 0u) {
@@ -2178,6 +2169,30 @@ kernel void hm_gdn_delta_wy_prefill(
     hm_sg4_store_dev(S1, s_head + size_t(k_sg +  8u) * 128u + size_t(v_base), 128ul);
     hm_sg4_store_dev(S2, s_head + size_t(k_sg + 16u) * 128u + size_t(v_base), 128ul);
     hm_sg4_store_dev(S3, s_head + size_t(k_sg + 24u) * 128u + size_t(v_base), 128ul);
+}
+
+kernel void hm_gdn_delta_wy_prefill(
+    const device bfloat* qkv_conv [[buffer(0)]],  // [M, 8192]
+    const device bfloat* ab_in [[buffer(1)]],     // [M, 64]
+    const device bfloat* A_log [[buffer(2)]],     // [32]
+    const device bfloat* dt_bias [[buffer(3)]],   // [32]
+    device float* S_state [[buffer(4)]],          // [32, 128, 128] FP32 in-place
+    device bfloat* core_out [[buffer(5)]],        // [M, 4096]
+    constant GdnStepArgs& a [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup GdnWySmem sm;
+    // All four SIMD groups take the same branch. Bounding the group index
+    // lets the compiler eliminate row checks in complete 32-token tiles.
+    if ((a.M & 31u) == 0u) {
+        hm_gdn_wy_impl<true>(qkv_conv, ab_in, A_log, dt_bias, S_state, core_out, a,
+                             tgid, sgid & 3u, lane, sm);
+    } else {
+        hm_gdn_wy_impl<false>(qkv_conv, ab_in, A_log, dt_bias, S_state, core_out, a,
+                              tgid, sgid, lane, sm);
+    }
 }
 
 // ----------------------------------------------------------------------------

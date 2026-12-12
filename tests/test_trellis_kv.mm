@@ -323,6 +323,16 @@ int main(int argc, char** argv) {
             pool.encode_store((__bridge void*)enc, 0,
                               (__bridge void*)bK, 0, (__bridge void*)bV, 0,
                               (__bridge void*)bPT, 0, nullptr, 0, M_test, 0);
+            // Repeat identical inputs through the small-M kernel in the
+            // other half of the scrambled pool. Compare encoded bytes,
+            // including the initial state, before checking decoder parity.
+            constexpr uint32_t chunk = 16;
+            for (uint32_t m = 0; m < M_test; m += chunk) {
+                const uint64_t off = uint64_t(m) * H_kv * D * sizeof(hm::bf16_t);
+                pool.encode_store((__bridge void*)enc, 0,
+                                  (__bridge void*)bK, off, (__bridge void*)bV, off,
+                                  (__bridge void*)bPT, 0, nullptr, 0, chunk, M_test + m);
+            }
             pool.encode_decode_debug((__bridge void*)enc, 0, false,
                                      (__bridge void*)bPT, 0, nullptr, 0,
                                      (__bridge void*)bDecK_f32, 0, M_test, 0, true, true);
@@ -354,6 +364,12 @@ int main(int argc, char** argv) {
                                          + size_t(h) * 64u * 33u + size_t(slot) * 33u;
                     const uint32_t* pv = pool_u32 + (pool.v_byte_offset(0, pp) / 4u)
                                          + size_t(h) * 64u * 33u + size_t(slot) * 33u;
+                    const auto small_pp = page_table[lp + M_test / 64u];
+                    const auto offset = (size_t(h) * 64u + slot) * 33u;
+                    if (std::memcmp(pk, pool_u32 + pool.k_byte_offset(0, small_pp) / 4u + offset, 132) ||
+                        std::memcmp(pv, pool_u32 + pool.v_byte_offset(0, small_pp) / 4u + offset, 132)) {
+                        fail("Small-M and prefill Viterbi encodings differ");
+                    }
                     float cpu_k[256], cpu_v[256];
                     hm::trellis_decode_vector_cpu(pk, lut_ptr, cpu_k, true);
                     hm::trellis_decode_vector_cpu(pv, lut_ptr, cpu_v, true);

@@ -1259,6 +1259,7 @@ void test_topk_sample(const hm::MetalContext& ctx, const hm::QsaPleDispatcher& d
         CHECK_TRUE(g_keep[1] == K, "Row 1 keep != K");
         CHECK_TRUE(g_keep[2] == 5u, "Row 2 finite-only keep != 5");
         CHECK_TRUE(g_keep[3] == 0u, "Row 3 >1024 tie overflow must return keep==0");
+        CHECK_TRUE(g_samp[3] == 0, "Overflow greedy tie-break wrong");
         CHECK_TRUE(g_ids[0 * stride + 0] == 1000 && g_ids[0 * stride + 1] == 50000, "Row 0 tie-break wrong");
         CHECK_TRUE(g_samp[0] == 1000 && g_samp[2] == 123456, "argmax output wrong");
 
@@ -1275,6 +1276,46 @@ void test_topk_sample(const hm::MetalContext& ctx, const hm::QsaPleDispatcher& d
             }
         }
         std::printf("  topk_sample_f32 (M=4, V=248320, K=20, ties+NaN+overflow) EXACT BIT-PARITY!\n");
+    }
+
+    // A flat tail overflowing candidate SRAM must not displace the winner
+    // or change the ordering of ties after mapping to the original vocabulary.
+    {
+        constexpr uint32_t V = 4097, K = 20;
+        std::vector<float> logits(V, 2.0f);
+        std::vector<int32_t> map(V);
+        for (uint32_t i = 0; i < V; ++i) map[i] = int32_t(V - i);
+        logits[V - 101] = 3.0f;
+        const float u = 0.0f;
+        auto bLogits = make_buf(dev, logits.data(), V * 4);
+        auto bMap = make_buf(dev, map.data(), V * 4);
+        auto bRand = make_buf(dev, &u, 4);
+        auto bIds = make_buf(dev, nullptr, K * 4);
+        auto bVals = make_buf(dev, nullptr, K * 4);
+        auto bKeep = make_buf(dev, nullptr, 4);
+        auto bSamp = make_buf(dev, nullptr, 4);
+        for (bool sample : {false, true}) {
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            disp.encode_topk_sample_f32(
+                (__bridge void*)enc, (__bridge void*)bLogits, 0, (__bridge void*)bMap, 0,
+                (__bridge void*)bRand, 0, nullptr, 0, (__bridge void*)bIds, 0,
+                (__bridge void*)bVals, 0, (__bridge void*)bKeep, 0, (__bridge void*)bSamp, 0,
+                1, V, V, K, K, sample, 1.0f, 1.0f);
+            [enc endEncoding];
+            commit_and_wait(cb, "topk_overflow");
+            CHECK_TRUE(*static_cast<const int32_t*>([bSamp contents]) == 101, "Overflow lost winner");
+            CHECK_TRUE(*static_cast<const uint32_t*>([bKeep contents]) == (sample ? K : 0u), "Overflow keep");
+            if (sample) {
+                const auto* ids = static_cast<const int32_t*>([bIds contents]);
+                const auto* p = static_cast<const float*>([bVals contents]);
+                for (uint32_t i = 0; i < K; ++i) {
+                    CHECK_TRUE(ids[i] == (i ? int32_t(i) : 101), "Overflow mapped ID order");
+                    const double ref = (i ? 1.0 : std::exp(1.0)) / (K - 1 + std::exp(1.0));
+                    CHECK_TRUE(std::abs(p[i] - ref) < 1e-6, "Overflow sampling probability");
+                }
+            }
+        }
     }
 
     // Case 2: Mapped Lite shortlist (98304 + 137 = 98441), do_sample=true, per-row params!
@@ -1365,9 +1406,48 @@ void test_topk_sample(const hm::MetalContext& ctx, const hm::QsaPleDispatcher& d
     }
 }
 
+// Time many serial launches per command buffer to amortize queue overhead.
+void bench_topk(const hm::MetalContext& ctx, const hm::QsaPleDispatcher& disp) {
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
+    id<MTLCommandQueue> q = (__bridge id<MTLCommandQueue>)ctx.mtl_queue_raw();
+    constexpr uint32_t V = 248320, S = 64, repeats = 64;
+    std::mt19937 rng(37);
+    std::normal_distribution<float> nd(0.0f, 4.0f);
+    std::vector<float> logits(4u * V);
+    for (auto& v : logits) v = nd(rng);
+    auto scores = make_buf(dev, logits.data(), logits.size() * sizeof(float));
+    auto ids = make_buf(dev, nullptr, 4 * S * sizeof(int32_t));
+    auto values = make_buf(dev, nullptr, 4 * S * sizeof(float));
+    auto counts = make_buf(dev, nullptr, 4 * sizeof(uint32_t));
+    auto argmax = make_buf(dev, nullptr, 4 * sizeof(int32_t));
+    for (uint32_t m : {1u, 4u}) {
+        for (uint32_t k : {20u, 64u}) {
+            std::vector<double> times;
+            for (int it = -3; it < 9; ++it) {
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    for (uint32_t i = 0; i < repeats; ++i) {
+                        disp.encode_topk_sample_f32(
+                            (__bridge void*)enc, (__bridge void*)scores, 0, nullptr, 0, nullptr, 0, nullptr, 0,
+                            (__bridge void*)ids, 0, (__bridge void*)values, 0,
+                            (__bridge void*)counts, 0, (__bridge void*)argmax, 0, m, V, V, S, k, false);
+                    }
+                    [enc endEncoding];
+                    commit_and_wait(cb, "bench_topk");
+                    if (it >= 0) times.push_back(([cb GPUEndTime] - [cb GPUStartTime]) * 1e6 / repeats);
+                }
+            }
+            std::sort(times.begin(), times.end());
+            std::printf("  Top-K M=%u V=%u K=%u GPU %.2f us\n", m, V, k, times[times.size() / 2]);
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    bool bench = false;
     std::string metallib_path;
     std::string model_dir;
     if (const char* env_dir = std::getenv("HM_TEST_QWEN4_DIR"); env_dir && env_dir[0] != '\0') {
@@ -1377,11 +1457,16 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         if (a == "--metallib" && i + 1 < argc) metallib_path = argv[++i];
         else if (a == "--model" && i + 1 < argc) model_dir = argv[++i];
+        else if (a == "--bench-topk") bench = true;
     }
 
     try {
         hm::MetalContext ctx(metallib_path);
         hm::QsaPleDispatcher disp(ctx);
+        if (bench) {
+            bench_topk(ctx, disp);
+            return 0;
+        }
         std::printf("[test_qsa_ple] Device: %s (unified=%s, maxTGMem=%llu B)\n",
                     ctx.device_info().name.c_str(),
                     ctx.device_info().has_unified_memory ? "YES" : "NO",

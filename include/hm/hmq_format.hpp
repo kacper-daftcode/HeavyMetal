@@ -63,6 +63,11 @@ struct HmqTensorEntry {
         return dtype == DType::RHT_LM3_G64 || dtype == DType::RHT_LM2_G64;
     }
 
+    bool is_routed_expert() const noexcept {
+        return role == "routed" || role == "mtp_routed" ||
+               name.ends_with(".mlp.experts.gate_up_proj") || name.ends_with(".mlp.experts.down_proj");
+    }
+
     bool is_quantized() const noexcept {
         return dtype == DType::AFFINE4_G64 || dtype == DType::AFFINE6_G64 ||
                dtype == DType::AFFINE8_G64 || is_progressive() || is_rht_lloydmax();

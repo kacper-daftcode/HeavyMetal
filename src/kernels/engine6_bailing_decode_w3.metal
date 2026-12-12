@@ -671,7 +671,8 @@ static inline __attribute__((always_inline)) uint hm_w3_route_sg32_m1(
     }
 
     if (!write_all) {
-        uint target_e = 0u;
+        // k_slot is uniform across the SIMD group. Only the writer needs
+        // the remaining winners to normalize all eight routing weights.
         #pragma unroll
         for (uint k = 0u; k < 8u; ++k) {
             float lv = sb0; uint li = e_base + 0u;
@@ -680,13 +681,13 @@ static inline __attribute__((always_inline)) uint hm_w3_route_sg32_m1(
             if (sb3 > lv) { lv = sb3; li = e_base + 3u; }
             const float best_v = simd_max(lv);
             const uint win_e = simd_min((lv == best_v) ? li : 128u);
-            if (k == k_slot) target_e = win_e;
+            if (k == k_slot) return win_e;
             if (win_e == e_base + 0u) sb0 = -INFINITY;
             else if (win_e == e_base + 1u) sb1 = -INFINITY;
             else if (win_e == e_base + 2u) sb2 = -INFINITY;
             else if (win_e == e_base + 3u) sb3 = -INFINITY;
         }
-        return target_e;
+        return 0u;
     }
 
     uint my_id = 0u;

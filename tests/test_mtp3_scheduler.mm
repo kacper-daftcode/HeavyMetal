@@ -6,6 +6,7 @@
 #include "hm/mtp3.hpp"
 #include "hm/prefix_cache.hpp"
 #include "hm/scheduler.hpp"
+#include "hm/server_backend.hpp"
 #include "hm/tokenizer.hpp"
 #include "hm/types.hpp"
 
@@ -1418,6 +1419,7 @@ public:
         auto& s = slots_[req.slot_id];
         CHECK_TRUE(req.past_len == s.seq_len, "MockBackend prefill past_len mismatch!");
         prefill_chunk_sizes.push_back(static_cast<uint32_t>(req.tokens.size()));
+        if (req.prepare_mtp) ++mtp_prefill_chunks;
         prefill_slot_ids.push_back(req.slot_id);
 
         for (size_t i = 0; i < req.tokens.size(); ++i) {
@@ -1536,6 +1538,7 @@ public:
     std::vector<SlotSim> slots_;
     std::array<uint32_t, 8> forced_draft_match_by_slot = {3, 2, 1, 0, 3, 2, 1, 3};
     std::vector<uint32_t> prefill_chunk_sizes;
+    uint32_t mtp_prefill_chunks = 0;
     std::vector<uint32_t> prefill_slot_ids;
     uint32_t max_seen_batch_slots = 0;
     uint32_t max_seen_batch_tokens = 0;
@@ -1921,7 +1924,7 @@ static void test_continuous_batch_scheduler() {
 
         // Finish r2 cleanly
         backend.sleep_ms.store(0, std::memory_order_release);
-        (void)id2;
+        CHECK_TRUE(sched.get_slot_snapshot(id2).has_value(), "Mid-step submission missed admission after cancel");
         sched.run_until_idle();
         CHECK_TRUE(sched.metrics().active_slots == 0, "Expected 0 active slots after draining");
         CHECK_TRUE(pcache->stats().l1_pages_in_use == 0, "Leaked L1 pages after mid-step cancel!");
@@ -2022,6 +2025,82 @@ static void test_continuous_batch_scheduler() {
                    "Leaked L1 KV pages after KV exhaustion recovery!");
         std::printf("  KV exhaustion / Interactive prefill non-starvation: fallthroughs=%u, total_steps=%u: PASS\n",
                     kv_exhausted_fallthroughs, steps);
+    }
+
+    // 4F-b. A permanent page shortage must terminate the request, while a
+    // temporary external allocation must allow retry on the next step.
+    {
+        auto pcache = make_prefix_cache(1, 4096);
+        MockHeavyMetalBackend backend(1);
+        hm::SchedulerConfig cfg{};
+        cfg.max_slots = 1;
+        hm::ContinuousBatchScheduler sched(&backend, pcache.get(), cfg);
+        hm::InferenceRequest req{};
+        req.prompt_ids = make_prompt(65, 811);
+        req.sampling_params.max_tokens = 1;
+        std::vector<hm::FinishReason> finished;
+        req.on_delta = [&](int32_t, bool fin, hm::FinishReason reason) {
+            if (fin) finished.push_back(reason);
+        };
+        sched.submit(req);
+        CHECK_TRUE(sched.step().prefill_tokens == 64, "Expected the first KV page to fit");
+        CHECK_TRUE(sched.step().requests_completed == 1 && !sched.has_work(),
+                   "Oversized prompt stalled on its own KV page");
+        CHECK_TRUE(finished.size() == 1 && finished.back() == hm::FinishReason::Error,
+                   "Oversized prompt did not report a single error");
+        CHECK_TRUE(pcache->stats().l1_pages_in_use == 0, "Failed prefill leaked a KV page");
+
+        const auto reserved = pcache->allocate_page();
+        CHECK_TRUE(reserved.has_value(), "Expected an evictable page after prefill failure");
+        req.prompt_ids = make_prompt(64, 812);
+        req.pin_prefix_on_commit = true;
+        sched.submit(req);
+        CHECK_TRUE(!sched.step().did_work && sched.has_work() && finished.size() == 1,
+                   "Transient KV pressure failed the request");
+        pcache->free_uncommitted_page(*reserved);
+        CHECK_TRUE(sched.step().ran_prefill && !sched.has_work() && finished.size() == 2 &&
+                       finished.back() == hm::FinishReason::Length, "Retry after KV release failed");
+
+        req.prompt_ids = make_prompt(16, 813);
+        sched.submit(req);
+        CHECK_TRUE(sched.step().requests_completed == 1 && !sched.has_work() && finished.size() == 3 &&
+                       finished.back() == hm::FinishReason::Error, "Pinned KV pool caused an infinite retry");
+        CHECK_TRUE(pcache->stats().l1_pages_pinned == 1, "Scheduler evicted a pinned prefix");
+    }
+
+    // 4F-c. Both decoders grow beyond their reserved page. Free the lower-priority
+    // slot and let the interactive one finish without changing its output.
+    {
+        auto pcache = make_prefix_cache(4, 4096);
+        MockHeavyMetalBackend backend(2);
+        hm::SchedulerConfig cfg{};
+        cfg.max_slots = 2;
+        hm::ContinuousBatchScheduler sched(&backend, pcache.get(), cfg);
+        hm::InferenceRequest hi{};
+        hi.priority = hm::RequestPriority::Interactive;
+        hi.prompt_ids = make_prompt(63, 814);
+        hi.sampling_params.max_tokens = 67;
+        hi.mtp_enabled = false;
+        auto lo = hi;
+        lo.priority = hm::RequestPriority::Background;
+        lo.prompt_ids = make_prompt(63, 815);
+        std::vector<int32_t> generated;
+        hm::FinishReason hi_reason = hm::FinishReason::None, lo_reason = hm::FinishReason::None;
+        hi.on_delta = [&](int32_t tok, bool fin, hm::FinishReason reason) {
+            if (tok >= 0) generated.push_back(tok);
+            if (fin) hi_reason = reason;
+        };
+        lo.on_delta = [&](int32_t, bool fin, hm::FinishReason reason) {
+            if (fin) lo_reason = reason;
+        };
+        sched.submit(hi);
+        sched.submit(lo);
+        for (int i = 0; i < 80 && sched.has_work(); ++i) sched.step();
+        CHECK_TRUE(!sched.has_work() && hi_reason == hm::FinishReason::Length &&
+                       lo_reason == hm::FinishReason::Error, "Mutually blocked decoders failed to drain");
+        CHECK_TRUE(generated == MockHeavyMetalBackend::reference_generate(hi.prompt_ids, 67),
+                   "Interactive output changed during KV recovery");
+        CHECK_TRUE(pcache->stats().l1_pages_in_use == 0, "KV recovery leaked pages");
     }
 
     // 4G. RequestCompletionStats / InferenceRequest::on_complete ordering & exact MTP telemetry
@@ -2483,12 +2562,152 @@ static void test_continuous_batch_scheduler() {
         sched.run_until_idle();
 
         CHECK_TRUE(generated.size() == 4u, "4I masked decode token count mismatch");
+        CHECK_TRUE(mock.mtp_prefill_chunks == 0, "4I decision or masked request prepared draft KV");
         for (int32_t t : generated) {
             CHECK_TRUE(t == kForcedTok, "4I apply_logit_mask bypassed during prefill/decode!");
         }
         CHECK_TRUE(accepted_cb == generated, "4I on_token_accepted mismatch");
         CHECK_TRUE(pcache->stats().l1_pages_in_use == 0u, "4I masked decode leaked L1 pages");
         std::printf("  Jev decision callback ordering + apply_logit_mask + pin_prefix_on_commit: PASS\n");
+    }
+
+    // 4J. Sampling hints are per slot, even in a mixed batch of masked and ordinary requests.
+    {
+        struct SamplingBackend final : MockHeavyMetalBackend {
+            bool saw_mixed_batch = false;
+            std::vector<hm::DecodeVerifySlotOutput> decode_verify_batch(
+                std::span<const hm::DecodeVerifySlotInput> batch
+            ) override {
+                if (batch.size() == 2) saw_mixed_batch = true;
+                for (const auto& in : batch) {
+                    if (in.slot_id == 0) {
+                        CHECK_TRUE(in.gpu_top_k == 0 && in.gpu_inv_temp == 0.0f,
+                                   "Masked decode requested unused GPU sampling");
+                    } else {
+                        CHECK_TRUE(in.gpu_top_k == 32 && in.gpu_inv_temp == 2.0f,
+                                   "Ordinary decode lost GPU sampling in mixed batch");
+                    }
+                }
+                return MockHeavyMetalBackend::decode_verify_batch(batch);
+            }
+        } backend;
+
+        auto pcache = make_prefix_cache(16, 4096);
+        hm::SchedulerConfig cfg{};
+        cfg.max_slots = 2;
+        hm::ContinuousBatchScheduler sched(&backend, pcache.get(), cfg);
+        hm::InferenceRequest req{};
+        req.prompt_ids = make_prompt(16, 3003);
+        req.sampling_params.temperature = 0.5f;
+        req.sampling_params.top_k = 32;
+        req.sampling_params.max_tokens = 4;
+        req.mtp_enabled = false;
+        auto masked = req;
+        masked.apply_logit_mask = [](float* logits, size_t n, const int32_t*) {
+            std::fill_n(logits, n, -std::numeric_limits<float>::infinity());
+            logits[77] = 0.0f;
+        };
+        std::vector<int32_t> generated;
+        masked.on_delta = [&](int32_t tok, bool, hm::FinishReason) {
+            if (tok >= 0) generated.push_back(tok);
+        };
+        sched.submit(std::move(masked));
+        sched.submit(std::move(req));
+        sched.run_until_idle();
+        CHECK_TRUE(backend.saw_mixed_batch, "Expected both sampling modes in one batch");
+        CHECK_TRUE(generated == std::vector<int32_t>(4, 77), "Stochastic decode ignored mask");
+    }
+
+    // 4K. Without a prefix cache, each slot has a disjoint fixed KV range.
+    {
+        struct PartitionBackend final : MockHeavyMetalBackend {
+            hm::ServerEngineConfig config;
+            uint32_t uncached_context_limit() const noexcept override {
+                return config.uncached_context_limit();
+            }
+        } backend;
+        auto& engine = backend.config;
+        engine.max_seq_len = 4096;
+        engine.kv_pool_pages = 512;
+        for (uint32_t count : {1u, 2u, 4u, 8u, 16u, 32u}) {
+            engine.max_slots = count;
+            const uint32_t width = engine.kv_pool_pages / count;
+            CHECK_TRUE(engine.uncached_context_limit() == std::min(4096u, width * hm::kKvPageTokens),
+                       "Wrong per-slot context limit");
+            for (uint32_t i = 0; i < count; ++i) {
+                CHECK_TRUE(engine.uncached_page_base(i, 65) == i * width,
+                           "Overlapping uncached KV ranges");
+            }
+        }
+
+        engine.max_slots = 2;
+        engine.kv_pool_pages = 7; // Three whole pages per slot, one unused.
+        bool rejected = false;
+        try {
+            (void)engine.uncached_page_base(0, 193);
+        } catch (const std::out_of_range&) {
+            rejected = true;
+        }
+        CHECK_TRUE(rejected, "Direct uncached request crossed into the next slot");
+        hm::SchedulerConfig cfg{};
+        cfg.max_slots = 2;
+        cfg.max_seq_len = 256;
+        hm::ContinuousBatchScheduler sched(&backend, nullptr, cfg);
+        CHECK_TRUE(sched.config().max_seq_len == 192, "Scheduler ignored per-slot KV limit");
+        hm::InferenceRequest req{};
+        req.prompt_ids = make_prompt(193, 4010);
+        hm::FinishReason status = hm::FinishReason::None;
+        req.on_delta = [&](int32_t, bool fin, hm::FinishReason reason) { if (fin) status = reason; };
+        sched.submit(req);
+        sched.run_until_idle();
+        CHECK_TRUE(status == hm::FinishReason::Error && backend.prefill_chunk_sizes.empty(),
+                   "Oversized uncached prompt reached the backend");
+
+        req.prompt_ids.resize(189);
+        req.sampling_params.max_tokens = 20;
+        sched.submit(req);
+        sched.run_until_idle();
+        CHECK_TRUE(status == hm::FinishReason::Length && sched.metrics().total_gen_tokens == 3,
+                   "Uncached decode exceeded the physical partition");
+        auto cache = make_prefix_cache(8, 4096);
+        hm::ContinuousBatchScheduler cached(&backend, cache.get(), cfg);
+        CHECK_TRUE(cached.config().max_seq_len == cfg.max_seq_len, "Shared page pool was unnecessarily capped");
+    }
+
+    // 4L. The fifth decoder may join while four earlier slots still have
+    // pending drafts. Only batches without drafts can use all five slots.
+    {
+        struct SpecCapacityBackend final : MockHeavyMetalBackend {
+            bool five_prefilled = false;
+            bool verified_pending = false;
+            bool full_batch = false;
+            std::vector<hm::DecodeVerifySlotOutput> decode_verify_batch(
+                std::span<const hm::DecodeVerifySlotInput> batch
+            ) override {
+                const bool speculative = std::any_of(batch.begin(), batch.end(),
+                    [](const auto& in) { return !in.draft_tokens.empty(); });
+                CHECK_TRUE(!speculative || batch.size() <= 4, "Speculative batch exceeded backend slot cap");
+                if (prefill_slot_ids.size() == 5 && !five_prefilled) {
+                    five_prefilled = true;
+                    verified_pending = speculative;
+                }
+                if (batch.size() == 5) full_batch = true;
+                return MockHeavyMetalBackend::decode_verify_batch(batch);
+            }
+        } backend;
+        hm::SchedulerConfig cfg{};
+        cfg.max_slots = 5;
+        cfg.mtp_max_active_slots = 4;
+        hm::ContinuousBatchScheduler sched(&backend, nullptr, cfg);
+        for (uint32_t i = 0; i < 5; ++i) {
+            hm::InferenceRequest req{};
+            req.prompt_ids = make_prompt(16, 4020 + i);
+            req.sampling_params.max_tokens = 64;
+            sched.submit(std::move(req));
+        }
+        sched.run_until_idle();
+        CHECK_TRUE(backend.verified_pending && backend.full_batch, "Speculative transition dropped drafts or slots");
+        CHECK_TRUE(sched.metrics().total_gen_tokens == 5 * 64, "Speculative transition lost generated tokens");
     }
 }
 

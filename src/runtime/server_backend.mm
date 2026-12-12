@@ -288,6 +288,7 @@ struct BatchSlotState {
     uint32_t max_slot_pages = 0;
     std::vector<uint32_t> page_ids;
     std::vector<uint32_t> synced_pages;
+    bool synced_disjoint_range = false;
     id<MTLBuffer> b_page_table = nil;
     uint32_t saved_idx_pages = 0;
 
@@ -612,6 +613,7 @@ struct HeavyMetalBatchEngine::Impl {
     }
 
     void sync_slot_page_table(BatchSlotState& sl, std::span<const uint32_t> pages) {
+        sl.synced_disjoint_range = false;
         if (pages.size() > sl.max_slot_pages) {
             throw std::out_of_range("sync_slot_page_table: page count (" + std::to_string(pages.size()) +
                                     ") exceeds max_slot_pages (" + std::to_string(sl.max_slot_pages) + ")");
@@ -625,6 +627,9 @@ struct HeavyMetalBatchEngine::Impl {
             start_idx = old_n;
         }
         if (start_idx < pages.size()) {
+            for (size_t i = start_idx; i < pages.size(); ++i) {
+                if (pages[i] >= cfg.kv_pool_pages) throw std::out_of_range("Qwen KV page outside pool");
+            }
             auto* dst = static_cast<int32_t*>([sl.b_page_table contents]);
             for (size_t i = start_idx; i < pages.size(); ++i) {
                 dst[i] = static_cast<int32_t>(pages[i]);
@@ -646,32 +651,26 @@ struct HeavyMetalBatchEngine::Impl {
     void sync_or_build_slot_pages(
         BatchSlotState& sl,
         uint32_t slot_id,
-        uint32_t needed_tokens,
+        uint64_t needed_tokens,
         std::span<const uint32_t> kv_page_ids
     ) {
         if (!kv_page_ids.empty()) {
+            if (needed_tokens > uint64_t(kv_page_ids.size()) * kTrellisPageSize) {
+                throw std::out_of_range("Incomplete Qwen KV page table");
+            }
             sync_slot_page_table(sl, kv_page_ids);
             return;
         }
         // PrefixCache disabled: partition physical KV pages disjointly per slot so multi-slot batches never collide!
-        const uint32_t pool_pages = trellis_pool ? trellis_pool->config().max_pages : cfg.kv_pool_pages;
-        const uint32_t pages_per_slot = pool_pages / cfg.max_slots;
-        const uint32_t np = (needed_tokens + kTrellisPageSize - 1u) / kTrellisPageSize;
-        if (pages_per_slot == 0u || np > pages_per_slot) {
-            throw std::runtime_error(
-                "Slot " + std::to_string(slot_id) + " requires " + std::to_string(np) +
-                " KV pages, exceeding disjoint per-slot partition of " + std::to_string(pages_per_slot) +
-                " pages (pool_pages=" + std::to_string(pool_pages) + ", max_slots=" + std::to_string(cfg.max_slots) +
-                " with prefix cache disabled)");
-        }
-        const uint32_t base_page = slot_id * pages_per_slot;
-        if (np > 0u && sl.synced_pages.size() == np &&
-            sl.synced_pages[0] == base_page && sl.synced_pages.back() == base_page + np - 1u) {
+        const uint32_t base_page = cfg.uncached_page_base(slot_id, needed_tokens);
+        const size_t np = (needed_tokens + kTrellisPageSize - 1u) / kTrellisPageSize;
+        if (sl.synced_disjoint_range && sl.synced_pages.size() == np) {
             return; // Fast path: identical contiguous partition already synced
         }
         std::vector<uint32_t> id_pages(np);
         std::iota(id_pages.begin(), id_pages.end(), base_page);
         sync_slot_page_table(sl, id_pages);
+        sl.synced_disjoint_range = true;
     }
 
     void ensure_slot_idx_capacity(BatchSlotState& sl, uint32_t needed_tokens) {
@@ -1239,6 +1238,7 @@ struct HeavyMetalBatchEngine::Impl {
                             qsa_sc.k_idx_raw_off = kidx_off;
                             qsa_sc.topk_blocks = (__bridge void*)b_qsa_topk;
                             qsa_sc.topk_blocks_off = topk_off;
+                            qsa_sc.compress_only = !sparse;
                             qsa_sc.idx_scores = (sparse && slc.M_s <= 8u) ? (__bridge void*)b_qsa_idx_scores : nullptr;
                             qsa_sc.idx_scores_off = uint64_t(slc.tok_off) * uint64_t(idx_score_stride_blocks) * 4ull;
 
@@ -1357,6 +1357,7 @@ struct HeavyMetalBatchEngine::Impl {
                             qsa_sc.k_idx_raw_off = kidx_off;
                             qsa_sc.topk_blocks = (__bridge void*)b_qsa_topk;
                             qsa_sc.topk_blocks_off = topk_off;
+                            qsa_sc.compress_only = !sparse;
                             qsa_sc.idx_scores = (sparse && slc.M_s <= 8u) ? (__bridge void*)b_qsa_idx_scores : nullptr;
 
                             const auto tmp_view = qst.view(b_qsa_k_tmp, b_qsa_v_tmp, kv_tmp_off, kv_tmp_off);
@@ -1684,6 +1685,7 @@ void HeavyMetalBatchEngine::init(const ServerEngineConfig& cfg) {
     const uint32_t min_pages = std::max<uint32_t>(
         (impl_->cfg.max_seq_len + kTrellisPageSize - 1u) / kTrellisPageSize, 256u);
     const uint32_t pool_pages = std::max(impl_->cfg.kv_pool_pages, min_pages);
+    impl_->cfg.kv_pool_pages = pool_pages;
     TrellisKvPoolConfig tcfg;
     tcfg.num_layers = impl_->num_qsa_layers; // 10 trunk QSA layers (Mtp3Drafter owns its own layer-0 KV)
     tcfg.max_pages = pool_pages;
@@ -1983,6 +1985,7 @@ void HeavyMetalBatchEngine::reset_slot(uint32_t slot_id) {
     sl.verify_tokens.clear();
     sl.page_ids.clear();
     sl.synced_pages.clear();
+    sl.synced_disjoint_range = false;
     sl.has_multimodal = false;
     sl.bound_request_id = 0;
     sl.mm = SlotMultimodalInput{};
@@ -2057,7 +2060,7 @@ PrefillChunkOutput HeavyMetalBatchEngine::prefill_slot(const PrefillChunkRequest
     }
 
     // Bind active page table (or disjoint per-slot partition when PrefixCache is disabled)
-    impl_->sync_or_build_slot_pages(sl, sid, req.past_len + total_toks, req.kv_page_ids);
+    impl_->sync_or_build_slot_pages(sl, sid, uint64_t(req.past_len) + total_toks, req.kv_page_ids);
 
     impl_->ensure_slot_idx_capacity(sl, req.past_len + total_toks);
     const uint32_t sub_chunk = impl_->cfg.prefill_chunk;
@@ -2149,7 +2152,7 @@ PrefillChunkOutput HeavyMetalBatchEngine::prefill_slot(const PrefillChunkRequest
         // Sync MTP3 QSA KV cache with trunk 4-stream hidden states across all prompt transitions,
         // skipping wasted prefill outside the final mtp_cap window and using zero-copy GPU buffers!
         const auto* h4_out = static_cast<const bf16_t*>([impl_->b_h_streams contents]);
-        if (impl_->mtp_drafter) {
+        if (req.prepare_mtp && impl_->mtp_drafter) {
             const uint32_t mtp_cap = impl_->mtp_drafter->config().max_seq_len;
             const bool skip_mtp_for_window =
                 !is_last_sub && (total_toks + 8u > mtp_cap) && (off + mtp_cap <= total_toks + 8u);
@@ -2199,8 +2202,10 @@ PrefillChunkOutput HeavyMetalBatchEngine::prefill_slot(const PrefillChunkRequest
             }
         }
 
-        std::memcpy(sl.last_h4.data(), h4_out + size_t(c - 1u) * 8192u, 8192u * sizeof(bf16_t));
-        sl.has_last_h4 = true;
+        sl.has_last_h4 = (req.prepare_mtp && impl_->mtp_drafter) || (is_last_sub && req.need_last_hidden);
+        if (sl.has_last_h4) {
+            std::memcpy(sl.last_h4.data(), h4_out + size_t(c - 1u) * 8192u, 8192u * sizeof(bf16_t));
+        }
         sl.seq_len = past + c;
 
         if (want_logits) {
@@ -2276,7 +2281,7 @@ std::vector<DecodeVerifySlotOutput> HeavyMetalBatchEngine::decode_verify_batch(
         impl_->ensure_slot_idx_capacity(sl, in.past_len + M_s);
         if (M_s > 1u) any_speculative = true;
 
-        impl_->sync_or_build_slot_pages(sl, in.slot_id, in.past_len + M_s, in.kv_page_ids);
+        impl_->sync_or_build_slot_pages(sl, in.slot_id, uint64_t(in.past_len) + M_s, in.kv_page_ids);
 
         // Snapshot PLE & QSA tail BEFORE verify if M_s > 1 (154 KiB total = ~3 us!)
         sl.verify_past_len = in.past_len;

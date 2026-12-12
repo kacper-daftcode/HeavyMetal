@@ -7,6 +7,7 @@
 #include "hm/trellis_kv.hpp"
 #include "hm/vision.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <filesystem>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -72,6 +74,20 @@ struct ServerEngineConfig {
     // Vision Tower
     bool load_vision_on_start = false; // false = lazy-load on first image request
     std::filesystem::path vision_cache_dir;
+
+    // Engines normalize kv_pool_pages to the physical pool size at init.
+    // Only requests without explicit page IDs use these disjoint ranges.
+    uint32_t uncached_context_limit() const noexcept {
+        const uint64_t pages = max_slots ? kv_pool_pages / max_slots : 0u;
+        return static_cast<uint32_t>(std::min<uint64_t>(max_seq_len, pages * kKvPageTokens));
+    }
+
+    uint32_t uncached_page_base(uint32_t slot_id, uint64_t needed_tokens) const {
+        if (slot_id >= max_slots || needed_tokens > uncached_context_limit()) {
+            throw std::out_of_range("Request exceeds disjoint KV slot partition");
+        }
+        return slot_id * (kv_pool_pages / max_slots);
+    }
 };
 
 // Full multi-slot (C=1..8) GPU implementation of BatchStepBackend for ContinuousBatchScheduler:
@@ -109,6 +125,7 @@ public:
 
     // BatchStepBackend interface
     size_t vocab_size() const noexcept override;
+    uint32_t uncached_context_limit() const noexcept override { return config().uncached_context_limit(); }
     void reset_slot(uint32_t slot_id) override;
     void release_slot(uint32_t slot_id) override;
     PrefillChunkOutput prefill_slot(const PrefillChunkRequest& req) override;

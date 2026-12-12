@@ -432,6 +432,8 @@ void QsaPleDispatcher::encode_qsa_indexer_compress_and_score(
     [enc dispatchThreadgroups:MTLSizeMake(std::max(1u, new_blocks), 1, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
+    if (sc.compress_only) return;
+
     // Concurrent-safe barrier: indexer scoring reads cache.idx_k_comp written by compress.
     [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
 

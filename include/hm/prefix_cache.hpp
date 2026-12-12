@@ -182,6 +182,9 @@ struct CommitPagesResult {
     uint32_t deduplicated_count = 0;
     uint32_t enqueued_l2_count = 0;
     double commit_ms = 0.0;
+    // On conflict no pages were committed or recycled. The caller still owns
+    // every input page and must keep the suffix private until release.
+    bool payload_conflict = false;
 };
 
 struct PrefixCacheStats {
@@ -270,13 +273,16 @@ public:
     // Commit newly populated 64-token KV pages into L1 Radix tree and asynchronously enqueue
     // non-blocking L2 write-through (< 0.1 ms).
     // `tokens` must cover `page_ids.size() * kKvPageTokens` tokens starting at `start_token_offset`.
+    // With verify_duplicates, check overlapping pages before publishing any
+    // part of the batch. L1 compares bytes and L2 uses the stored CRC32C.
     CommitPagesResult commit_pages(const Hash256& parent_hash,
                                    uint32_t start_token_offset,
                                    std::span<const int32_t> tokens,
                                    std::span<const uint32_t> page_ids,
                                    std::span<const VisionSpan> vision_spans = {},
                                    bool keep_ref = false,
-                                   bool pin = false);
+                                   bool pin = false,
+                                   bool verify_duplicates = false);
 
     // Convenience overload for committing a single 64-token page.
     Hash256 commit_page(const Hash256& parent_hash,

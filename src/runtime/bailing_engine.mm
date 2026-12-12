@@ -13,6 +13,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace hm {
 namespace {
@@ -404,6 +405,17 @@ struct BailingEngine::Impl {
         if (n > 0) std::memcpy(dst, host_page_table.data(), n * sizeof(int32_t));
     }
 
+    void require_capacity(uint32_t additional) const {
+        const uint64_t end = uint64_t(seq_len) + additional;
+        if (end > max_seq_len) {
+            throw std::runtime_error("BailingEngine: sequence length exceeds max_seq_len (" +
+                                     std::to_string(max_seq_len) + ")");
+        }
+        if (end > host_page_table.size() * kBailingKvPageTokens) {
+            throw std::runtime_error("BailingEngine: insufficient mapped KV pages");
+        }
+    }
+
     void reset_state_internal() {
         release_owned_cache_pages();
         seq_len = 0;
@@ -411,9 +423,9 @@ struct BailingEngine::Impl {
         std::memset(kda_conv_buf[0].contents, 0, size_t(kBailingNumKdaLayers) * kKdaConvLayerBytes);
         std::memset(kda_conv_buf[1].contents, 0, size_t(kBailingNumKdaLayers) * kKdaConvLayerBytes);
         std::memset(kda_state_buf.contents, 0, size_t(kBailingNumKdaLayers) * kKdaStateLayerBytes);
-        host_page_table.resize(max_pages);
-        for (uint32_t p = 0; p < max_pages; ++p) {
-            host_page_table[p] = static_cast<int32_t>(p % kv_pool_pages);
+        host_page_table.resize(std::min(max_pages, kv_pool_pages));
+        for (uint32_t p = 0; p < host_page_table.size(); ++p) {
+            host_page_table[p] = static_cast<int32_t>(p);
         }
         sync_page_table_to_gpu();
     }
@@ -744,10 +756,7 @@ struct BailingEngine::Impl {
         if (M > max_m) {
             throw std::runtime_error("BailingEngine::run_forward_chunk: M exceeds prefill_chunk");
         }
-        if (seq_len + M > max_seq_len) {
-            throw std::runtime_error("BailingEngine: sequence length exceeds max_seq_len (" +
-                                     std::to_string(max_seq_len) + ")");
-        }
+        require_capacity(M);
 
         const uint32_t V = cfg.vocab_size;
 
@@ -835,10 +844,7 @@ struct BailingEngine::Impl {
 
     void run_greedy_steps(int32_t first_token, uint32_t K, int32_t* out_tokens) {
         if (K == 0u) return;
-        if (seq_len + K > max_seq_len) {
-            throw std::runtime_error("BailingEngine::forward_greedy_steps: exceeds max_seq_len (" +
-                                     std::to_string(max_seq_len) + ")");
-        }
+        require_capacity(K);
         id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx->mtl_queue_raw();
         uint32_t done = 0u;
         int32_t cur_tok = first_token;
@@ -902,10 +908,7 @@ struct BailingEngine::Impl {
             return 1u;
         }
         const uint32_t M = 1u + K;
-        if (seq_len + M > max_seq_len) {
-            throw std::runtime_error("BailingEngine::forward_verify_speculative: exceeds max_seq_len (" +
-                                     std::to_string(max_seq_len) + ")");
-        }
+        require_capacity(M);
 
         const uint32_t V = cfg.vocab_size;
         id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->mtl_device_raw();
@@ -1016,7 +1019,7 @@ void BailingEngine::init(const EngineOptions& opts) {
 
     impl_->max_seq_len = std::max<uint32_t>(opts.max_seq_len, 256u);
     impl_->max_m = std::max<uint32_t>(opts.prefill_chunk, 64u);
-    impl_->max_pages = (impl_->max_seq_len + kBailingKvPageTokens - 1u) / kBailingKvPageTokens;
+    impl_->max_pages = 1u + (impl_->max_seq_len - 1u) / kBailingKvPageTokens;
     impl_->kv_pool_pages = (opts.kv_pool_pages > 0u)
                                ? opts.kv_pool_pages
                                : std::max<uint32_t>(impl_->max_pages, 512u);
@@ -1059,10 +1062,16 @@ uint32_t BailingEngine::seq_len() const noexcept {
 }
 
 void BailingEngine::set_page_table(const std::vector<int32_t>& pages) {
-    impl_->host_page_table = pages;
-    if (impl_->host_page_table.size() < impl_->max_pages) {
-        impl_->host_page_table.resize(impl_->max_pages, 0);
+    if (pages.size() > impl_->max_pages || pages.size() * kBailingKvPageTokens < impl_->seq_len) {
+        throw std::invalid_argument("BailingEngine: invalid KV page table length");
     }
+    std::unordered_set<int32_t> used;
+    for (int32_t page : pages) {
+        if (page < 0 || uint32_t(page) >= impl_->kv_pool_pages || !used.insert(page).second) {
+            throw std::invalid_argument("BailingEngine: invalid or duplicate KV page");
+        }
+    }
+    impl_->host_page_table = pages;
     impl_->sync_page_table_to_gpu();
 }
 
@@ -1089,7 +1098,8 @@ void BailingEngine::restore_kda_state(std::span<const uint8_t> blob) {
     }
     KdaAnchorHeader hdr{};
     std::memcpy(&hdr, blob.data(), sizeof(hdr));
-    if (hdr.magic != kKdaAnchorMagic || hdr.num_layers != kBailingNumKdaLayers) {
+    if (hdr.magic != kKdaAnchorMagic || hdr.version != 1u || hdr.num_layers != kBailingNumKdaLayers ||
+        hdr.seq_len > impl_->max_seq_len || hdr.seq_len > impl_->host_page_table.size() * kBailingKvPageTokens) {
         throw std::runtime_error("BailingEngine::restore_kda_state: invalid anchor header");
     }
     impl_->kda_conv_bank = 0;
@@ -1106,6 +1116,7 @@ void BailingEngine::forward(
     int32_t* out_argmax_last
 ) {
     if (M == 0u) return;
+    impl_->require_capacity(M); // Reject the whole request before submitting the first chunk.
     const uint32_t chunk_cap = impl_->max_m;
     uint32_t off = 0;
     while (off < M) {
@@ -1152,7 +1163,14 @@ GenerateStats BailingEngine::generate(
     GenerateStats stats{};
     out_generated_ids.clear();
     if (prompt_ids.empty()) return stats;
+    if (prompt_ids.size() > impl_->max_seq_len) {
+        throw std::runtime_error("BailingEngine::generate: prompt exceeds max_seq_len");
+    }
     stats.prompt_tokens = static_cast<uint32_t>(prompt_ids.size());
+    // Clip before adding so even UINT32_MAX requested tokens cannot overflow
+    // the page count or reserve more logical pages than the table holds.
+    const uint32_t max_tokens = std::min(params.max_tokens, impl_->max_seq_len - stats.prompt_tokens);
+    const uint32_t total_budget = stats.prompt_tokens + max_tokens;
 
     reset_state();
 
@@ -1195,18 +1213,24 @@ GenerateStats BailingEngine::generate(
             }
         }
         // Allocate fresh physical pages for remaining prompt + generation budget
-        const uint32_t total_pages_needed =
-            (static_cast<uint32_t>(prompt_ids.size()) + params.max_tokens + kBailingKvPageTokens - 1u) /
-            kBailingKvPageTokens;
+        const uint32_t total_pages_needed = 1u + (total_budget - 1u) / kBailingKvPageTokens;
         if (total_pages_needed > matched_pages) {
-            impl_->allocated_fresh_pages =
-                impl_->prefix_cache->allocate_pages(total_pages_needed - matched_pages);
+            const uint32_t fresh_pages = total_pages_needed - matched_pages;
+            impl_->allocated_fresh_pages = impl_->prefix_cache->allocate_pages(fresh_pages);
+            if (impl_->allocated_fresh_pages.size() != fresh_pages) {
+                impl_->release_owned_cache_pages();
+                throw std::runtime_error("BailingEngine::generate: insufficient free KV pages");
+            }
             for (size_t i = 0; i < impl_->allocated_fresh_pages.size(); ++i) {
                 impl_->host_page_table[matched_pages + i] =
                     static_cast<int32_t>(impl_->allocated_fresh_pages[i]);
             }
         }
+        // Only pages acquired above may be used, including subsequent raw forward calls.
+        impl_->host_page_table.resize(total_pages_needed);
         impl_->sync_page_table_to_gpu();
+    } else {
+        impl_->require_capacity(total_budget);
     }
 
     // 2. Chunked Prefill (split cleanly at full 64-token page boundary for exact KDA anchor!)
@@ -1253,19 +1277,22 @@ GenerateStats BailingEngine::generate(
             new_pids,
             {},
             /*keep_ref=*/true,
-            /*pin=*/false);
+            /*pin=*/false,
+            /*verify_duplicates=*/true);
 
-        for (uint32_t i = 0; i < n_new; ++i) {
-            impl_->held_cached_pages.push_back(cres.page_ids[i]);
-            impl_->host_page_table[matched_pages + i] = static_cast<int32_t>(cres.page_ids[i]);
+        if (!cres.payload_conflict) {
+            for (uint32_t i = 0; i < n_new; ++i) {
+                impl_->held_cached_pages.push_back(cres.page_ids[i]);
+                impl_->host_page_table[matched_pages + i] = static_cast<int32_t>(cres.page_ids[i]);
+            }
+            impl_->sync_page_table_to_gpu();
+            impl_->allocated_fresh_pages.erase(
+                impl_->allocated_fresh_pages.begin(),
+                impl_->allocated_fresh_pages.begin() + static_cast<ptrdiff_t>(n_new));
+
+            auto blob = capture_kda_state();
+            impl_->prefix_cache->save_anchor(cres.last_page_hash, anchor_boundary, std::move(blob));
         }
-        impl_->sync_page_table_to_gpu();
-        impl_->allocated_fresh_pages.erase(
-            impl_->allocated_fresh_pages.begin(),
-            impl_->allocated_fresh_pages.begin() + static_cast<ptrdiff_t>(n_new));
-
-        auto blob = capture_kda_state();
-        impl_->prefix_cache->save_anchor(cres.last_page_hash, anchor_boundary, std::move(blob));
 
         if (has_tail) {
             run_prompt_slice(anchor_boundary, total_prompt - anchor_boundary, true);
@@ -1288,7 +1315,7 @@ GenerateStats BailingEngine::generate(
         // - On prose (no N-gram match): keeps 2x 4-step sub-CBs pipelined with ZERO GPU idle gaps (~480+ tok/s).
         // - On code/RAG/structured edits (>= 3-token suffix match in prompt/history): switches seamlessly to
         //   5-token single-CB NAX speculative verification with exact KDA snapshots (0-copy on full accept!).
-        if (params.max_tokens > 0u && !is_stop(next_tok)) {
+        if (max_tokens > 0u && !is_stop(next_tok)) {
             out_generated_ids.push_back(next_tok);
             stats.generated_tokens = 1u;
             if (on_token) {
@@ -1296,17 +1323,13 @@ GenerateStats BailingEngine::generate(
             }
 
             std::vector<int32_t> history;
-            history.reserve(prompt_ids.size() + params.max_tokens);
+            history.reserve(total_budget);
             history.assign(prompt_ids.begin(), prompt_ids.end());
             history.push_back(next_tok);
 
             uint32_t spec_miss_streak = 0u;
-            while (out_generated_ids.size() < params.max_tokens &&
-                   impl_->seq_len + 1u < impl_->max_seq_len) {
-                const uint32_t rem = params.max_tokens - static_cast<uint32_t>(out_generated_ids.size());
-                const uint32_t cap = impl_->max_seq_len - 1u - impl_->seq_len;
-                const uint32_t budget = std::min(rem, cap);
-                if (budget == 0u) break;
+            while (out_generated_ids.size() < max_tokens) {
+                const uint32_t budget = max_tokens - static_cast<uint32_t>(out_generated_ids.size());
 
                 // 1. Try Prompt-Lookup N-gram Speculative Overdrive (when not cooling down after misses)
                 const uint32_t max_k = (budget > 1u && spec_miss_streak < 2u)
@@ -1435,7 +1458,7 @@ GenerateStats BailingEngine::generate(
             }
         }
     } else {
-        for (uint32_t step = 0; step < params.max_tokens; ++step) {
+        for (uint32_t step = 0; step < max_tokens; ++step) {
             if (is_stop(next_tok)) break;
 
             out_generated_ids.push_back(next_tok);
@@ -1446,8 +1469,7 @@ GenerateStats BailingEngine::generate(
                 on_token(next_tok, impl_->tokenizer.token_bytes(next_tok));
             }
 
-            if (step + 1u >= params.max_tokens) break;
-            if (impl_->seq_len + 1u >= impl_->max_seq_len) break;
+            if (step + 1u >= max_tokens) break;
 
             int32_t cur_tok = next_tok;
             impl_->run_forward_chunk(

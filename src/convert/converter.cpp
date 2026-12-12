@@ -621,12 +621,16 @@ ConvertStats repack_hmq_v1_to_v2(const RepackV2Options& opts) {
 
     for (const auto& e1 : v1.tensors) {
         HmqTensorEntry e2 = e1;
-        if (e1.file == "ple.bin") {
+        // CPU-only tables have offsets relative to their own backing file.
+        if (e1.file == "ple.bin" || e1.file == "embed.bin") {
             v2.tensors.push_back(std::move(e2));
             continue;
         }
         e2.file = "weights_base.hmq";
-        if (e1.dtype == DType::AFFINE6_G64 || e1.dtype == DType::AFFINE8_G64) {
+        // The 8-bit MoE kernels consume contiguous bytes. Only dense 8-bit
+        // projections and 6-bit experts have progressive Metal implementations.
+        if (e1.dtype == DType::AFFINE6_G64 ||
+            (e1.dtype == DType::AFFINE8_G64 && !e1.is_routed_expert())) {
             const uint64_t K = static_cast<uint64_t>(e1.shape.back());
             const uint64_t rows = static_cast<uint64_t>(e1.numel()) / K;
             const uint64_t groups = rows * (K / kGroupSize);
@@ -655,7 +659,11 @@ ConvertStats repack_hmq_v1_to_v2(const RepackV2Options& opts) {
             e2.data_offset = base_cursor;
             base_cursor += e2.data_bytes;
             e2.sb_offset = 0;
-            e2.sb_bytes = 0;
+            if (e2.sb_bytes > 0) {
+                base_cursor = align_up(base_cursor, kTensorAlign);
+                e2.sb_offset = base_cursor;
+                base_cursor += e2.sb_bytes;
+            }
             e2.delta_file.clear();
             e2.delta_offset = 0;
             e2.delta_bytes = 0;
@@ -670,6 +678,7 @@ ConvertStats repack_hmq_v1_to_v2(const RepackV2Options& opts) {
     stats.weights_bytes = total_base_bytes;
     stats.delta_bytes = total_delta_bytes;
     stats.ple_bytes = v2.ple_file_bytes;
+    stats.embed_bytes = v2.embed_file_bytes;
 
     const int nthreads = (opts.num_threads > 0)
                              ? opts.num_threads
@@ -700,8 +709,8 @@ ConvertStats repack_hmq_v1_to_v2(const RepackV2Options& opts) {
 
     for (size_t i = 0; i < v1.tensors.size(); ++i) {
         const auto& e1 = v1.tensors[i];
-        if (e1.file == "ple.bin") continue;
-        if (e1.dtype == DType::AFFINE6_G64 || e1.dtype == DType::AFFINE8_G64) {
+        if (e1.file == "ple.bin" || e1.file == "embed.bin") continue;
+        if (v2.tensors[i].is_progressive()) {
             const uint64_t K = static_cast<uint64_t>(e1.shape.back());
             const uint64_t rows = static_cast<uint64_t>(e1.numel()) / K;
             const uint64_t groups = rows * (K / kGroupSize);
@@ -737,7 +746,7 @@ ConvertStats repack_hmq_v1_to_v2(const RepackV2Options& opts) {
                 const auto& ch = chunks[ci];
                 const auto& e1 = v1.tensors[ch.tensor_idx];
                 const auto& e2 = v2.tensors[ch.tensor_idx];
-                if (e1.dtype == DType::AFFINE6_G64) {
+                if (e2.dtype == DType::AFFINE6_PROG_G64) {
                     const size_t base_nbytes = static_cast<size_t>(ch.group_count * kAffine4GroupBytes);
                     const size_t delta_nbytes = static_cast<size_t>(ch.group_count * kAffine2GroupBytes);
                     const size_t sb_nbytes = static_cast<size_t>(ch.group_count * sizeof(AffineScaleBias));
@@ -759,7 +768,7 @@ ConvertStats repack_hmq_v1_to_v2(const RepackV2Options& opts) {
                                e2.sb_offset + ch.group_begin * sizeof(AffineScaleBias));
                     pwrite_all(delta_fd, delta_buf.data(), delta_nbytes,
                                e2.delta_offset + ch.group_begin * kAffine2GroupBytes);
-                } else if (e1.dtype == DType::AFFINE8_G64) {
+                } else if (e2.dtype == DType::AFFINE8_PROG_G64) {
                     const size_t base_nbytes = static_cast<size_t>(ch.group_count * kAffine4GroupBytes);
                     const size_t delta_nbytes = static_cast<size_t>(ch.group_count * kAffine4GroupBytes);
                     const size_t sb_nbytes = static_cast<size_t>(ch.group_count * sizeof(AffineScaleBias));
@@ -784,6 +793,10 @@ ConvertStats repack_hmq_v1_to_v2(const RepackV2Options& opts) {
                 } else {
                     pwrite_all(base_fd, src_bytes + e1.data_offset, static_cast<size_t>(e1.data_bytes),
                                e2.data_offset);
+                    if (e2.sb_bytes > 0) {
+                        pwrite_all(base_fd, src_bytes + e1.sb_offset, static_cast<size_t>(e1.sb_bytes),
+                                   e2.sb_offset);
+                    }
                 }
 
                 const size_t d = done_chunks.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -851,6 +864,11 @@ ConvertStats repack_hmq_v1_to_v2(const RepackV2Options& opts) {
             std::filesystem::copy_file(src_ple, dst_ple,
                                        std::filesystem::copy_options::overwrite_existing);
         }
+    }
+
+    if (v1.embed_file_bytes > 0) {
+        std::filesystem::copy_file(opts.src_hmq_dir / "embed.bin", opts.dst_hmq_dir / "embed.bin",
+                                   std::filesystem::copy_options::overwrite_existing);
     }
 
     // Copy small metadata & tokenizer files so dst_dir is self-contained

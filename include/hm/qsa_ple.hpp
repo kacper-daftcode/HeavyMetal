@@ -52,6 +52,10 @@ struct QsaScratchBuffers {
     void* splitk_o = nullptr;      uint64_t splitk_o_off = 0;    // [max_splits, M, 16, 256] float
     void* splitk_ml = nullptr;     uint64_t splitk_ml_off = 0;   // [max_splits, M, 16, 2] float (m, l)
     uint32_t max_splits = 0;
+
+    // Keep compressed keys and the tail up to date, but omit the block list
+    // when the consumer uses full attention or only synchronizes draft state.
+    bool compress_only = false;
 };
 
 // Low-overhead encoder helpers for Engine 4 (Embeddings, PLE, QSA Indexer + Attention, Argmax)

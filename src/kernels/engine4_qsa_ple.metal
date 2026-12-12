@@ -1841,29 +1841,33 @@ kernel void hm_topk_sample_f32(
         }
     }
 
-    tg_cval[tid] = t_max;
     if (tid == 0u) atomic_store_explicit(&tg_count, 0u, memory_order_relaxed);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Parallel 512-element bitonic sort (descending) to find exact threshold T = K-th largest thread max
+    // Keep each lane's maximum in a register. Only the ten compare-exchange
+    // steps spanning SIMD groups need SRAM. Alternate halves so no thread
+    // overwrites a value a slower SIMD group is still reading.
+    uint bank = 0u;
+    #pragma unroll
     for (uint k = 2u; k <= 512u; k <<= 1u) {
+        #pragma unroll
         for (uint j = k >> 1u; j > 0u; j >>= 1u) {
-            const uint ixj = tid ^ j;
-            if (ixj > tid) {
-                const bool desc = ((tid & k) == 0u);
-                const float av = tg_cval[tid];
-                const float bv = tg_cval[ixj];
-                if (desc ? (av < bv) : (av > bv)) {
-                    tg_cval[tid] = bv;
-                    tg_cval[ixj] = av;
-                }
+            float peer;
+            if (j < 32u) {
+                peer = simd_shuffle_xor(t_max, ushort(j));
+            } else {
+                tg_cval[bank + tid] = t_max;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                peer = tg_cval[bank + (tid ^ j)];
+                bank ^= 512u;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const bool high = ((tid & k) == 0u) == ((tid & j) == 0u);
+            t_max = high ? max(t_max, peer) : min(t_max, peer);
         }
     }
-
-    const float row_max = tg_cval[0];
-    const float thresh = tg_cval[eff_k_top - 1u];
+    if (tid < 64u) tg_cval[bank + tid] = t_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float row_max = tg_cval[bank];
+    const float thresh = tg_cval[bank + eff_k_top - 1u];
     const bool finite_only = !isfinite(thresh);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1919,20 +1923,93 @@ kernel void hm_topk_sample_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint n_cand = atomic_load_explicit(&tg_count, memory_order_relaxed);
-    if (n_cand == 0u || (n_cand > 1024u && a.do_sample == 0u)) {
+    if (n_cand == 0u) {
         if (tid == 0u) {
-            out_keep[m] = 0u; // overflow (>1024 ties at threshold): trigger exact CPU fallback
+            out_keep[m] = 0u;
             out_sampled_ids[m] = (a.use_vocab_map != 0u) ? vocab_map[0] : 0;
         }
         return;
     }
-    if (n_cand > 1024u) n_cand = 1024u;
+
+    // Atomic insertion order is arbitrary. With more candidates than SRAM
+    // slots, truncation can lose even the unique maximum. The extraction
+    // API signals CPU fallback, but still needs a correct greedy ID for
+    // mixed batches. Draft sampling must produce the whole distribution.
+    const bool overflow = n_cand > 1024u;
+    if (overflow) {
+        const uint lane = tid & 31u;
+        const uint sg = tid >> 5u;
+        const uint ranks = a.do_sample != 0u ? eff_k_top : 1u;
+        float prev = INFINITY;
+        int prev_id = -1;
+        for (uint r = 0u; r < ranks; ++r) {
+            float best = -INFINITY;
+            int id = 0x7FFFFFFF;
+            for (uint i = tid; i < a.vocab_size; i += 512u) {
+                const float v = row[i];
+                if (!isfinite(v) || v < best || v > prev) continue;
+                const int orig = a.use_vocab_map != 0u ? vocab_map[i] : int(i);
+                if (v == prev && orig <= prev_id) continue;
+                if (hm_topk_better(v, orig, best, id)) {
+                    best = v;
+                    id = orig;
+                }
+            }
+            const float win = simd_max(best);
+            const int win_id = simd_min(best == win ? id : 0x7FFFFFFF);
+            if (lane == 0u) {
+                tg_cval[64u + sg] = win;
+                tg_cid[64u + sg] = win_id;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            best = lane < 16u ? tg_cval[64u + lane] : -INFINITY;
+            prev = simd_max(best);
+            prev_id = simd_min(lane < 16u && best == prev ? tg_cid[64u + lane] : 0x7FFFFFFF);
+            if (tid == 0u) {
+                tg_cval[r] = prev;
+                tg_cid[r] = prev_id;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (a.do_sample == 0u) {
+            if (tid == 0u) {
+                out_keep[m] = 0u;
+                out_sampled_ids[m] = tg_cid[0];
+            }
+            return;
+        }
+        n_cand = ranks;
+    }
 
     // Step 3: Exact parallel bitonic sort of n_cand candidates (val desc, orig_id asc)
     uint sort_n = 2u;
     while (sort_n < n_cand) sort_n <<= 1u;
 
-    if (sort_n <= 512u) {
+    if (overflow) {
+        // Already selected in rank order.
+    } else if (sort_n <= 32u) {
+        // A typical K=20 candidate set fits in one SIMD group.
+        if (tid < 32u) {
+            float v = tid < n_cand ? tg_cval[tid] : -INFINITY;
+            int id = tid < n_cand ? tg_cid[tid] : 0x7FFFFFFF;
+            #pragma unroll
+            for (uint k = 2u; k <= 32u; k <<= 1u) {
+                #pragma unroll
+                for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                    const float ov = simd_shuffle_xor(v, ushort(j));
+                    const int oid = simd_shuffle_xor(id, ushort(j));
+                    const bool high = ((tid & k) == 0u) == ((tid & j) == 0u);
+                    if (hm_topk_better(ov, oid, v, id) == high) {
+                        v = ov;
+                        id = oid;
+                    }
+                }
+            }
+            tg_cval[tid] = v;
+            tg_cid[tid] = id;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else if (sort_n <= 512u) {
         if (tid >= n_cand && tid < sort_n) {
             tg_cval[tid] = -INFINITY;
             tg_cid[tid] = 0x7FFFFFFF;

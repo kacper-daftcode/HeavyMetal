@@ -936,6 +936,8 @@ std::string compute_model_cache_fingerprint(
         << "|db=" << m.delta_file_bytes
         << "|pb=" << m.ple_file_bytes
         << "|eb=" << m.embed_file_bytes;
+    // Old Qwen anchors could mix KV pages from different prefill batches.
+    if (!m.is_bailing()) oss << "|kv=2";
     return oss.str();
 }
 

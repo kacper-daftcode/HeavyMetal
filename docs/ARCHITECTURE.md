@@ -45,7 +45,8 @@
 - `manifest.json` — model architecture metadata (`qwen4_moe` or `bailing_moe_v3`), tensor directory (offsets, shapes, dtypes, Shared-X `splits`), and per-file **BLAKE3-256 checksums**.
 - **HMQ v1 (`weights.hmq`):** Single contiguous 16 KiB-aligned weight container with 128 B per-tensor alignment (`29.44 GiB` for Qwen4-35B-A3B `6b8b`; `4.17 GiB` for Edge0-8B-A1B `4b`).
 - **HMQ v2 Progressive (`weights_base.hmq` + `weights_delta.hmq`):**
-  - Splits 6-bit/8-bit affine tensors into 4-bit MSB `weights_base.hmq` (`~20.8 GiB`) and low-bit refinement `weights_delta.hmq` (`~8.6 GiB`).
+  - Qwen4 `6b8b` splits 6-bit routed experts and 8-bit dense weights (including shared experts and the LM head) into a 4-bit base in `weights_base.hmq` (`~20.8 GiB`) and refinement bits in `weights_delta.hmq` (`~8.6 GiB`).
+  - When repacking an `8b` checkpoint, routed experts in both the trunk and MTP stay contiguous (`AFFINE8_G64`) in `weights_base.hmq`. Only dense weights use the split 8-bit layout.
   - Allows serving **both `qwen4-35b-a3b` (Full 6b/8b) and `qwen4-35b-a3b-lite` (4-bit base + Core 96K vocab shortlist)** from the **exact same weight buffer with `+0 B` RAM duplication**.
   - Supports `--lite-only` downloads (omitting `weights_delta.hmq` entirely on smaller-RAM Macs).
 - `ple.bin` (`38.15 GiB`, Qwen4 only) — lossless BF16 n-gram embedding table (`[160003584, 128]`), mapped via pure CPU `mmap(PROT_READ)` to keep `38.15 GiB` out of the GPU Working Set and eliminate 19 s IOAccelerator wire-in.

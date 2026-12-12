@@ -813,6 +813,7 @@ struct Qwen4Engine::Impl {
         const uint32_t total_kv_len = past_len + M;
         const bool qsa_sparse = (total_kv_len / static_cast<uint32_t>(cfg.indexer_compress_ratio)) >
                                 static_cast<uint32_t>(cfg.indexer_budget / cfg.indexer_compress_ratio);
+        qsa_sc.compress_only = !qsa_sparse;
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
 
         @autoreleasepool {
@@ -1794,19 +1795,22 @@ GenerateStats Qwen4Engine::generate_multimodal(
             new_pids,
             vis_spans,
             /*keep_ref=*/true,
-            /*pin=*/false);
+            /*pin=*/false,
+            /*verify_duplicates=*/true);
 
-        // Replace allocated_fresh_pages prefix with canonical committed pages (and keep refs for tail + decode!)
-        for (uint32_t i = 0; i < n_new; ++i) {
-            held_cached_pages.push_back(cres.page_ids[i]);
-            impl_->host_page_table[matched_pages + i] = static_cast<int32_t>(cres.page_ids[i]);
+        // On conflict keep the private allocations through decode and let
+        // the normal cleanup release them. No mixed KV/GDN state is saved.
+        if (!cres.payload_conflict) {
+            for (uint32_t i = 0; i < n_new; ++i) {
+                held_cached_pages.push_back(cres.page_ids[i]);
+                impl_->host_page_table[matched_pages + i] = static_cast<int32_t>(cres.page_ids[i]);
+            }
+            impl_->sync_page_table_to_gpu();
+            allocated_fresh_pages.erase(allocated_fresh_pages.begin(),
+                                        allocated_fresh_pages.begin() + static_cast<ptrdiff_t>(n_new));
+            auto snap = capture_recurrent_state();
+            impl_->prefix_cache->save_anchor(cres.last_page_hash, anchor_boundary, std::move(snap.blob));
         }
-        impl_->sync_page_table_to_gpu();
-        allocated_fresh_pages.erase(allocated_fresh_pages.begin(),
-                                    allocated_fresh_pages.begin() + static_cast<ptrdiff_t>(n_new));
-
-        auto snap = capture_recurrent_state();
-        impl_->prefix_cache->save_anchor(cres.last_page_hash, anchor_boundary, std::move(snap.blob));
 
         if (has_tail) {
             const auto tb0 = std::chrono::steady_clock::now();

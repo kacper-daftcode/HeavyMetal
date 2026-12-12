@@ -451,7 +451,7 @@ void BailingKernelDispatcher::encode_affine4_lora_linear(
     // ------------------------------------------------------------------------
     // Path 2: Prefill / Batch M >= 9 -> Wave 3 Fused BF16 NAX + NAX LoRA-B Epilogue!
     //   - 9 <= M < 48 : Zero-scratch a4_nax_bf16_m16{_lora} (also covers C=16..32!)
-    //   - 48 <= M <= 256 (with LoRA) or w_bf16_scratch == nullptr:
+    //   - 48 <= M <= 256 (with LoRA) or insufficient BF16 scratch:
     //       Zero-scratch pipelined a4_nax_bf16_m64{_lora} (ZERO w_bf16 & ZERO lora_b_add!)
     //   - M > 256 with LoRA & w_bf16_scratch:
     //       Wave 1: dequant_a4_bf16 || lora_a_nax_m64 -> Wave 2: nax_bf16_dynamic_lora (64 TF peak, ZERO lora_b_add!)
@@ -502,7 +502,12 @@ void BailingKernelDispatcher::encode_affine4_lora_linear(
         return;
     }
 
-    const bool use_zero_scratch_m64 = (w_bf16_scratch == nullptr) || (has_lora && M <= 256u);
+    // The full LM head can be much larger than the per-layer dequantization
+    // buffer. Use on-chip unpacking whenever the entire matrix won't fit.
+    const uint64_t scratch_bytes = [as_buf(w_bf16_scratch) length];
+    const bool use_zero_scratch_m64 = (has_lora && M <= 256u) ||
+        w_bf16_off > scratch_bytes ||
+        uint64_t(N) * K > (scratch_bytes - w_bf16_off) / sizeof(uint16_t);
     if (use_zero_scratch_m64) {
         if (has_lora && !lora_a_precomputed) {
             BailingLoraAArgs la{M, R_total, K, 0u};

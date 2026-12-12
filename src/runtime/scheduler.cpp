@@ -36,6 +36,7 @@ void ContinuousBatchScheduler::Slot::clear_for_reuse(uint32_t id) {
     kv_pages.clear();
     uncommitted_pages.clear();
     committed_prefix_tokens = 0;
+    private_kv_suffix = false;
     last_committed_page_hash = Hash256{};
     last_anchor_seq_len = 0;
     sampling_params = SamplingParams{};
@@ -100,6 +101,9 @@ ContinuousBatchScheduler::ContinuousBatchScheduler(
       config_(config) {
     if (!backend_) {
         throw std::invalid_argument("ContinuousBatchScheduler requires a non-null BatchStepBackend");
+    }
+    if (!prefix_cache_) {
+        config_.max_seq_len = std::min(config_.max_seq_len, backend_->uncached_context_limit());
     }
     config_.max_slots = std::clamp<uint32_t>(config_.max_slots, 1u, kMaxBatchSlots);
     config_.max_batch_tokens = std::max<uint32_t>(1u, config_.max_batch_tokens);
@@ -521,7 +525,7 @@ bool ContinuousBatchScheduler::ensure_slot_pages(Slot& slot, uint32_t target_seq
 }
 
 void ContinuousBatchScheduler::commit_completed_pages_and_anchors(Slot& slot, bool at_turn_boundary) {
-    if (!prefix_cache_) return;
+    if (!prefix_cache_ || slot.private_kv_suffix) return;
 
     const uint32_t completed_pages = slot.seq_len / kKvPageTokens;
     const uint32_t committed_pages = slot.committed_prefix_tokens / kKvPageTokens;
@@ -551,8 +555,15 @@ void ContinuousBatchScheduler::commit_completed_pages_and_anchors(Slot& slot, bo
             pages_to_commit,
             slot.vision_spans,
             /*keep_ref=*/true,
-            /*pin=*/false
+            /*pin=*/false,
+            /*verify_duplicates=*/true
         );
+        if (res.payload_conflict) {
+            // These allocations stay in uncommitted_pages for decode. Normal
+            // completion/cancellation releases them without publishing an anchor.
+            slot.private_kv_suffix = true;
+            return;
+        }
 
         slot.kv_pages.insert(slot.kv_pages.end(), res.page_ids.begin(), res.page_ids.end());
         slot.uncommitted_pages.erase(
@@ -586,13 +597,6 @@ void ContinuousBatchScheduler::admit_pending_locked(
     uint32_t free_slots = 0;
     uint32_t active_slots = 0;
     uint32_t reserved_pages = 0;
-    uint32_t avail_pages = UINT32_MAX;
-
-    if (prefix_cache_) {
-        const PrefixCacheStats ps = prefix_cache_->stats();
-        const uint32_t non_evictable = std::min(ps.l1_pages_cached, ps.l1_pages_in_use + ps.l1_pages_pinned);
-        avail_pages = ps.l1_pages_free + (ps.l1_pages_cached - non_evictable);
-    }
 
     for (const auto& sl : slots_) {
         if (sl.phase == SlotPhase::Empty) {
@@ -619,7 +623,19 @@ void ContinuousBatchScheduler::admit_pending_locked(
     // avoiding over-committing L1 KV pages into deadlock when active_slots >= 1.
     std::vector<PendingItem> to_admit;
     {
-        std::lock_guard<std::mutex> ctrl_lk(ctrl_mu_);
+        std::unique_lock<std::mutex> ctrl_lk(ctrl_mu_);
+        if (pending_queue_.empty()) return;
+
+        // stats() walks every cached page and anchor. Only competing requests
+        // need the headroom estimate. Keep submit/cancel responsive during it.
+        uint32_t avail_pages = UINT32_MAX;
+        if (prefix_cache_ && (active_slots > 0 || pending_queue_.size() > 1)) {
+            ctrl_lk.unlock();
+            const PrefixCacheStats ps = prefix_cache_->stats();
+            const uint32_t non_evictable = std::min(ps.l1_pages_cached, ps.l1_pages_in_use + ps.l1_pages_pinned);
+            avail_pages = ps.l1_pages_free + (ps.l1_pages_cached - non_evictable);
+            ctrl_lk.lock();
+        }
         while (free_slots > 0 && !pending_queue_.empty()) {
             const auto& front_req = pending_queue_.front().req;
             const bool valid_prompt =
@@ -845,6 +861,7 @@ void ContinuousBatchScheduler::run_prefill_step(
     req.kv_page_ids = pages;
     req.need_last_logits = is_final_chunk;
     req.need_last_hidden = is_final_chunk && slot.mtp_enabled && !is_decision_slot;
+    req.prepare_mtp = slot.mtp_enabled;
     req.gpu_top_k = can_gpu_topk_pf ? slot.sampling_params.top_k : 0;
     req.gpu_inv_temp = (is_final_chunk && slot.sampling_params.temperature > 0.0f && !has_penalties_pf)
                            ? (1.0f / slot.sampling_params.temperature)
@@ -877,7 +894,8 @@ void ContinuousBatchScheduler::run_prefill_step(
                                        (last_prompt_page > 0);
     commit_completed_pages_and_anchors(slot, at_turn_boundary_page);
 
-    if (is_final_chunk && slot.pin_prefix_on_commit && prefix_cache_ != nullptr && last_prompt_page > 0) {
+    if (is_final_chunk && slot.pin_prefix_on_commit && !slot.private_kv_suffix &&
+        prefix_cache_ != nullptr && last_prompt_page > 0) {
         const Hash256 profile_root = compute_profile_root_hash(slot.profile);
         (void)prefix_cache_->pin_prefix(
             std::span<const int32_t>(slot.prompt_ids).first(last_prompt_page),
@@ -1388,10 +1406,12 @@ void ContinuousBatchScheduler::run_decode_batch_step(
 
     for (size_t i = 0; i < active_ids.size(); ++i) {
         const Slot& sl = slots_[active_ids[i]];
-        const bool has_pen = (sl.sampling_params.presence_penalty != 0.0f ||
-                              sl.sampling_params.repetition_penalty != 1.0f);
-        const bool can_gpu_topk = (sl.sampling_params.temperature > 0.0f &&
-                                   !has_pen &&
+        // A CPU mask must run before top-k selection and softmax normalization.
+        const bool gpu_sampling = (sl.sampling_params.temperature > 0.0f &&
+                                   sl.sampling_params.presence_penalty == 0.0f &&
+                                   sl.sampling_params.repetition_penalty == 1.0f &&
+                                   !sl.apply_logit_mask);
+        const bool can_gpu_topk = (gpu_sampling &&
                                    sl.sampling_params.top_k > 0 &&
                                    sl.sampling_params.top_k <= 64);
         DecodeVerifySlotInput in{};
@@ -1402,9 +1422,7 @@ void ContinuousBatchScheduler::run_decode_batch_step(
         in.draft_tokens = sl.pending_draft_tokens;
         in.kv_page_ids = page_lists[i];
         in.gpu_top_k = can_gpu_topk ? sl.sampling_params.top_k : 0;
-        in.gpu_inv_temp = (sl.sampling_params.temperature > 0.0f && !has_pen)
-                              ? (1.0f / sl.sampling_params.temperature)
-                              : 0.0f;
+        in.gpu_inv_temp = gpu_sampling ? (1.0f / sl.sampling_params.temperature) : 0.0f;
         in.allow_compact_shortlist = true;
         inputs.push_back(in);
     }
@@ -1932,6 +1950,7 @@ StepSummary ContinuousBatchScheduler::step() {
                 std::vector<uint32_t> packed;
                 packed.reserve(decoding.size());
                 uint32_t budget_used = 0;
+                bool speculative = false;
                 uint32_t first_other_profile_sid = UINT32_MAX;
                 for (uint32_t sid : decoding) {
                     if (slots_[sid].profile != batch_profile) {
@@ -1944,8 +1963,15 @@ StepSummary ContinuousBatchScheduler::step() {
                     if (!packed.empty() && budget_used + need > config_.max_batch_tokens) {
                         continue;
                     }
+                    // New decoders can join after drafts have been generated.
+                    // Verify outstanding drafts within the backend's slot cap,
+                    // then allow full-width batches again once they drain.
+                    if ((speculative || need > 1u) && packed.size() >= config_.mtp_max_active_slots) {
+                        break;
+                    }
                     packed.push_back(sid);
                     budget_used += need;
+                    speculative |= need > 1u;
                 }
                 if (first_other_profile_sid != UINT32_MAX) {
                     // Alternate fairly between Full and Lite profiles on the next decode tick!
@@ -1957,6 +1983,67 @@ StepSummary ContinuousBatchScheduler::step() {
 
                 const bool allow_burst = prefilling.empty() && decoding.size() == 1u && !slots_[packed[0]].apply_logit_mask;
                 run_decode_batch_step(packed, allow_burst, summary, callbacks, complete_callbacks);
+            }
+
+            // A full KV pool can block every slot indefinitely. Count only pages
+            // held by this scheduler and pins. External users and L2 writers may
+            // release their references, so their pages remain retryable.
+            if (!summary.did_work && prefix_cache_) {
+                const auto ps = prefix_cache_->stats();
+                std::vector<bool> held(ps.l1_pages_total);
+                size_t occupied = 0;
+                Slot* victim = nullptr;
+                Slot* cheapest = nullptr;
+                size_t min_extra = SIZE_MAX;
+                for (auto& sl : slots_) {
+                    if (sl.phase == SlotPhase::Empty) continue;
+                    occupied += sl.uncommitted_pages.size();
+                    for (uint32_t id : sl.uncommitted_pages) held[id] = true;
+                    for (uint32_t id : sl.kv_pages) {
+                        if (held[id]) continue; // Shared prefix.
+                        held[id] = true;
+                        ++occupied;
+                    }
+
+                    // A decoder can drop speculative tokens and run one step.
+                    const size_t tokens = sl.phase == SlotPhase::Prefilling
+                        ? compute_prefill_chunk_len(sl, has_interactive_decoder, !decoding.empty()) : 1u;
+                    const size_t needed = (sl.seq_len + tokens + kKvPageTokens - 1u) / kKvPageTokens;
+                    const size_t owned = sl.kv_pages.size() + sl.uncommitted_pages.size();
+                    const size_t extra = needed > owned ? needed - owned : 0;
+                    if (extra < min_extra) {
+                        cheapest = &sl;
+                        min_extra = extra;
+                    }
+                    if (!victim || sl.priority < victim->priority ||
+                        (sl.priority == victim->priority && sl.admitted_at > victim->admitted_at)) {
+                        victim = &sl;
+                    }
+                }
+
+                if (ps.l1_pages_pinned && victim) {
+                    for (uint32_t id = 0; id < held.size() && occupied + min_extra <= held.size(); ++id) {
+                        if (held[id]) continue;
+                        const auto page = prefix_cache_->inspect_page_by_id(id);
+                        if (page && page->pinned) ++occupied;
+                    }
+                }
+
+                if (victim && occupied + min_extra > ps.l1_pages_total) {
+                    // No slot can advance even after all transient refs drain.
+                    finalize_slot_locked(*victim, FinishReason::Error, true, callbacks, complete_callbacks);
+                    ++summary.requests_completed;
+                    summary.did_work = true;
+                } else if (cheapest && prefilling.size() + decoding.size() > 1) {
+                    // A lower-priority slot or a different profile may still fit.
+                    if (cheapest->phase == SlotPhase::Prefilling) {
+                        run_prefill_step(cheapest->slot_id, has_interactive_decoder, !decoding.empty(),
+                                         summary, callbacks, complete_callbacks, decision_callbacks);
+                        if (summary.did_work) consecutive_decode_steps_ = 0;
+                    } else {
+                        run_decode_batch_step({cheapest->slot_id}, false, summary, callbacks, complete_callbacks);
+                    }
+                }
             }
 
             // Try admitting newly queued requests immediately if any slot finished on this step

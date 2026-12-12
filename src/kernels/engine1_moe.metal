@@ -47,6 +47,13 @@ struct MoeExpertArgs {
     uint nax_thresh;   // cnt >= nax_thresh handled by NAX i8 kernel (e.g. 8)
 };
 
+// GEMV reads one word per expert instead of chasing two dependent offsets.
+// For unusually large batches, plain expert IDs retain the offset-table path.
+inline uint hm_gemv_work(uint expert, uint offset, uint count) {
+    return offset <= 65535u && count <= 255u
+        ? expert | (offset << 8u) | (count << 24u) : expert;
+}
+
 struct MoeGatherArgs {
     uint M;
     uint hidden;       // 2048
@@ -140,7 +147,7 @@ static inline __attribute__((always_inline)) HmW16 hm_unpack_affine8_16_w16(
 
 // MoE weight packing format selectors (template non-type argument for zero-overhead specialization)
 constant constexpr int HM_MOE_FMT_A6_V1   = 0; // HMQ v1 AFFINE6_G64 (lo4+hi2, 48 B/grp)
-constant constexpr int HM_MOE_FMT_A8_V1   = 1; // HMQ v1 AFFINE8_G64 (uint8, 64 B/grp)
+constant constexpr int HM_MOE_FMT_A8_V1   = 1; // Contiguous AFFINE8_G64 in HMQ v1 and v2 (uint8, 64 B/grp)
 constant constexpr int HM_MOE_FMT_A6_PROG = 2; // HMQ v2 AFFINE6_PROG_G64 Full (W_base hi4 32 B + W_delta lo2 16 B)
 constant constexpr int HM_MOE_FMT_A4_PROG = 3; // HMQ v2 AFFINE6_PROG_G64 Lite (W_base hi4 32 B ONLY, s_eff=4*s, b_eff=b+1.5*s)
 constant constexpr int HM_MOE_FMT_LM3_G64 = 4; // Low-RAM RHT-64 + 3-bit Lloyd-Max (lo2 16 B + hi1 8 B = 24 B/grp + 2 B BF16 scale)
@@ -240,7 +247,7 @@ struct Rht64Args {
 };
 
 // Fast 1D Block-64 Randomized Walsh-Hadamard Transform on BF16 activations (out-of-place or in-place).
-// Grid: (K / 64, num_rows, 1), TG: (64, 1, 1). Stages 1..5 use pure simd_shuffle_xor (0 barriers!).
+// One SIMD group per block. Each lane owns both operands of the final butterfly.
 kernel void hm_rht64_bf16(
     const device bfloat* src [[buffer(0)]],
     device bfloat* dst [[buffer(1)]],
@@ -253,105 +260,52 @@ kernel void hm_rht64_bf16(
     if (row >= a.num_rows || k >= a.K) return;
 
     const size_t idx = size_t(row) * size_t(a.K) + size_t(k);
-    float v = float(src[idx]) * hm_rht_sign(a.seed, k);
+    float2 v = float2(float(src[idx]) * hm_rht_sign(a.seed, k),
+                      float(src[idx + 32u]) * hm_rht_sign(a.seed, k + 32u));
 
     // 5 intra-simdgroup butterfly stages (stride = 1, 2, 4, 8, 16)
     const uint lane = tid & 31u;
     #pragma unroll
     for (uint s = 1u; s < 32u; s <<= 1u) {
-        const float other = simd_shuffle_xor(v, ushort(s));
+        const float2 other = simd_shuffle_xor(v, ushort(s));
         v = ((lane & s) == 0u) ? (v + other) : (other - v);
     }
 
-    // Final stage (stride = 32) across the two 32-lane simdgroups
-    threadgroup float sm[64];
-    sm[tid] = v;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float partner = sm[tid ^ 32u];
-    const float out_val = ((tid < 32u) ? (v + partner) : (partner - v)) * 0.125f;
-    dst[idx] = bfloat(out_val);
+    dst[idx] = bfloat((v.x + v.y) * 0.125f);
+    dst[idx + 32u] = bfloat((v.x - v.y) * 0.125f);
 }
 
-static inline __attribute__((always_inline)) float hm_deq6_prog(
-    uint hi4_word,
-    uint lo2_word,
-    uint hi4_shift,
-    uint lo2_shift,
-    float sc,
-    float bi
+// Decode four bytes together. Even and odd weights are interleaved back
+// into the original order before the FP32 dot product, including in Lite.
+static inline __attribute__((always_inline)) HmW16 hm_dequant_even_odd(
+    uint2 even, uint2 odd, float sc, float bi
 ) {
-    const uint q = (((hi4_word >> hi4_shift) & 0xFu) << 2u) | ((lo2_word >> lo2_shift) & 0x3u);
-    return fma(float(q), sc, bi);
+    const float4 e0 = fma(float4(as_type<uchar4>(even.x)), float4(sc), float4(bi));
+    const float4 o0 = fma(float4(as_type<uchar4>(odd.x)),  float4(sc), float4(bi));
+    const float4 e1 = fma(float4(as_type<uchar4>(even.y)), float4(sc), float4(bi));
+    const float4 o1 = fma(float4(as_type<uchar4>(odd.y)),  float4(sc), float4(bi));
+    return HmW16{
+        float4(e0.x, o0.x, e0.y, o0.y), float4(e0.z, o0.z, e0.w, o0.w),
+        float4(e1.x, o1.x, e1.y, o1.y), float4(e1.z, o1.z, e1.w, o1.w)
+    };
 }
 
-// Helper: unpack 16 weights from HMQ v2 AFFINE6_PROG_G64 (W_base hi4 uint2 + W_delta lo2 uint) -> pure SSA HmW16
-// 0-ULP bit-exact with HMQ v1 hm_unpack_affine6_16_w16!
 static inline __attribute__((always_inline)) HmW16 hm_unpack_affine6_prog_16_w16(
-    const uint2 hi4_u2,
-    const uint lo2_u32,
-    float sc,
-    float bi
+    uint2 base, uint delta, float sc, float bi
 ) {
-    HmW16 w;
-    w.v0 = float4(
-        hm_deq6_prog(hi4_u2.x, lo2_u32,  0u,  0u, sc, bi),
-        hm_deq6_prog(hi4_u2.x, lo2_u32,  4u,  2u, sc, bi),
-        hm_deq6_prog(hi4_u2.x, lo2_u32,  8u,  4u, sc, bi),
-        hm_deq6_prog(hi4_u2.x, lo2_u32, 12u,  6u, sc, bi)
-    );
-    w.v1 = float4(
-        hm_deq6_prog(hi4_u2.x, lo2_u32, 16u,  8u, sc, bi),
-        hm_deq6_prog(hi4_u2.x, lo2_u32, 20u, 10u, sc, bi),
-        hm_deq6_prog(hi4_u2.x, lo2_u32, 24u, 12u, sc, bi),
-        hm_deq6_prog(hi4_u2.x, lo2_u32, 28u, 14u, sc, bi)
-    );
-    w.v2 = float4(
-        hm_deq6_prog(hi4_u2.y, lo2_u32,  0u, 16u, sc, bi),
-        hm_deq6_prog(hi4_u2.y, lo2_u32,  4u, 18u, sc, bi),
-        hm_deq6_prog(hi4_u2.y, lo2_u32,  8u, 20u, sc, bi),
-        hm_deq6_prog(hi4_u2.y, lo2_u32, 12u, 22u, sc, bi)
-    );
-    w.v3 = float4(
-        hm_deq6_prog(hi4_u2.y, lo2_u32, 16u, 24u, sc, bi),
-        hm_deq6_prog(hi4_u2.y, lo2_u32, 20u, 26u, sc, bi),
-        hm_deq6_prog(hi4_u2.y, lo2_u32, 24u, 28u, sc, bi),
-        hm_deq6_prog(hi4_u2.y, lo2_u32, 28u, 30u, sc, bi)
-    );
-    return w;
+    // Spread each pair of 2-bit refinements into its own byte.
+    uint2 pairs = uint2(delta & 0xffffu, delta >> 16u);
+    pairs = (pairs | (pairs << 8u)) & 0x00ff00ffu;
+    pairs = (pairs | (pairs << 4u)) & 0x0f0f0f0fu;
+    const uint2 even = ((base & 0x0f0f0f0fu) << 2u) | (pairs & 0x03030303u);
+    const uint2 odd = ((base & 0xf0f0f0f0u) >> 2u) | ((pairs & 0x0c0c0c0cu) >> 2u);
+    return hm_dequant_even_odd(even, odd, sc, bi);
 }
 
-// Helper: unpack 16 weights from HMQ v2 W_base-only (Lite 4-bit, ZERO W_delta reads!) -> pure SSA HmW16
 static inline __attribute__((always_inline)) HmW16 hm_unpack_affine4_prog_16_w16(
-    const uint2 hi4_u2,
-    float s_eff,
-    float b_eff
+    uint2 base, float s_eff, float b_eff
 ) {
-    HmW16 w;
-    w.v0 = float4(
-        fma(float((hi4_u2.x >>  0u) & 0xFu), s_eff, b_eff),
-        fma(float((hi4_u2.x >>  4u) & 0xFu), s_eff, b_eff),
-        fma(float((hi4_u2.x >>  8u) & 0xFu), s_eff, b_eff),
-        fma(float((hi4_u2.x >> 12u) & 0xFu), s_eff, b_eff)
-    );
-    w.v1 = float4(
-        fma(float((hi4_u2.x >> 16u) & 0xFu), s_eff, b_eff),
-        fma(float((hi4_u2.x >> 20u) & 0xFu), s_eff, b_eff),
-        fma(float((hi4_u2.x >> 24u) & 0xFu), s_eff, b_eff),
-        fma(float((hi4_u2.x >> 28u) & 0xFu), s_eff, b_eff)
-    );
-    w.v2 = float4(
-        fma(float((hi4_u2.y >>  0u) & 0xFu), s_eff, b_eff),
-        fma(float((hi4_u2.y >>  4u) & 0xFu), s_eff, b_eff),
-        fma(float((hi4_u2.y >>  8u) & 0xFu), s_eff, b_eff),
-        fma(float((hi4_u2.y >> 12u) & 0xFu), s_eff, b_eff)
-    );
-    w.v3 = float4(
-        fma(float((hi4_u2.y >> 16u) & 0xFu), s_eff, b_eff),
-        fma(float((hi4_u2.y >> 20u) & 0xFu), s_eff, b_eff),
-        fma(float((hi4_u2.y >> 24u) & 0xFu), s_eff, b_eff),
-        fma(float((hi4_u2.y >> 28u) & 0xFu), s_eff, b_eff)
-    );
-    return w;
+    return hm_dequant_even_odd(base & 0x0f0f0f0fu, (base >> 4u) & 0x0f0f0f0fu, s_eff, b_eff);
 }
 
 // Helper: unpack 8 hi4 nibbles [h0..h7] in [0..15] from 1 uint32 into 8 contiguous int8_t bytes = uint2
@@ -747,7 +701,7 @@ kernel void hm_moe_topk8_dedup_sort(
     expert_offsets[tid] = my_off;
     atomic_store_explicit(&write_pos[tid], my_off, memory_order_relaxed);
     if (is_gemv != 0u) {
-        active_gemv_ids[sg_gemv_tot[sgid] + gemv_in_sg] = tid;
+        active_gemv_ids[sg_gemv_tot[sgid] + gemv_in_sg] = hm_gemv_work(tid, my_off, c);
     } else if (is_nax != 0u) {
         active_nax_ids[sg_nax_tot[sgid] + nax_in_sg] = tid;
     }
@@ -773,6 +727,8 @@ kernel void hm_moe_topk_softmax_parallel(
     device ushort* topk_ids [[buffer(1)]],
     device float* topk_weights [[buffer(2)]],
     constant MoeSortArgs& a [[buffer(3)]],
+    device uint* active_gemv_ids [[buffer(4)]],
+    device uint* sorted_tok_slot [[buffer(5)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint sgid [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
@@ -809,8 +765,8 @@ kernel void hm_moe_topk_softmax_parallel(
     for (uint i = 0u; i < 8u; ++i) vals[i] *= inv_sum;
 
     const uint max_e = min(a.num_experts, 256u);
-    ushort chosen_id[8];
-    float chosen_w[8];
+    uint chosen_id = 0u;
+    float chosen_w = 0.0f;
     float w_sum = 0.0f;
 
     for (uint r = 0u; r < K; ++r) {
@@ -835,33 +791,21 @@ kernel void hm_moe_topk_softmax_parallel(
         for (uint i = 0u; i < 8u; ++i) {
             if (lane + i * 32u == win_e) vals[i] = -2.0f;
         }
-        if (lane == 0u) {
-            chosen_id[r] = ushort(win_e);
-            chosen_w[r] = gmax;
-            w_sum += gmax;
+        if (lane == r) {
+            chosen_id = win_e;
+            chosen_w = gmax;
         }
+        w_sum += gmax;
     }
 
-    if (lane == 0u) {
+    if (lane < K) {
         const float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 1.0f;
-        const size_t base = size_t(m) * size_t(K);
-        if (K == 8u) {
-            float rw[8];
-            #pragma unroll
-            for (uint r = 0u; r < 8u; ++r) {
-                rw[r] = float(bfloat(chosen_w[r] * inv_w));
-            }
-            device ushort4* id4 = (device ushort4*)(topk_ids + base);
-            id4[0] = ushort4(chosen_id[0], chosen_id[1], chosen_id[2], chosen_id[3]);
-            id4[1] = ushort4(chosen_id[4], chosen_id[5], chosen_id[6], chosen_id[7]);
-            device float4* w4 = (device float4*)(topk_weights + base);
-            w4[0] = float4(rw[0], rw[1], rw[2], rw[3]);
-            w4[1] = float4(rw[4], rw[5], rw[6], rw[7]);
-        } else {
-            for (uint r = 0u; r < K; ++r) {
-                topk_ids[base + r] = chosen_id[r];
-                topk_weights[base + r] = float(bfloat(chosen_w[r] * inv_w));
-            }
+        const size_t slot = size_t(m) * size_t(K) + lane;
+        topk_ids[slot] = ushort(chosen_id);
+        topk_weights[slot] = float(bfloat(chosen_w * inv_w));
+        if (a.M == 1u) {
+            active_gemv_ids[lane] = hm_gemv_work(chosen_id, lane, 1u);
+            sorted_tok_slot[lane] = lane;
         }
     }
 }
@@ -962,7 +906,7 @@ kernel void hm_moe_dedup_scatter_from_topk(
     expert_offsets[tid] = my_off;
     atomic_store_explicit(&write_pos[tid], my_off, memory_order_relaxed);
     if (is_gemv != 0u) {
-        active_gemv_ids[sg_gemv_tot[sgid] + gemv_in_sg] = tid;
+        active_gemv_ids[sg_gemv_tot[sgid] + gemv_in_sg] = hm_gemv_work(tid, my_off, c);
     } else if (is_nax != 0u) {
         active_nax_ids[sg_nax_tot[sgid] + nax_in_sg] = tid;
     }
@@ -1217,7 +1161,7 @@ kernel void hm_moe_dedup_sort(
     expert_offsets[tid] = my_off;
     atomic_store_explicit(&write_pos[tid], my_off, memory_order_relaxed);
     if (is_gemv != 0u) {
-        active_gemv_ids[sg_gemv_tot[sgid] + gemv_in_sg] = tid;
+        active_gemv_ids[sg_gemv_tot[sgid] + gemv_in_sg] = hm_gemv_work(tid, my_off, c);
     } else if (is_nax != 0u) {
         active_nax_ids[sg_nax_tot[sgid] + nax_in_sg] = tid;
     }
@@ -1254,9 +1198,10 @@ static inline __attribute__((always_inline)) void moe_gate_up_silu_gemv_impl(
     uint sgid,
     uint lane
 ) {
-    const uint e = active_ids[tgid.z];
-    const uint off = expert_offsets[e];
-    const uint cnt = expert_offsets[e + 1u] - off;
+    const uint work = active_ids[tgid.z];
+    const uint e = work & 255u;
+    const uint off = work > 255u ? ((work >> 8u) & 65535u) : expert_offsets[e];
+    const uint cnt = work > 255u ? (work >> 24u) : expert_offsets[e + 1u] - off;
 
     const uint r = tgid.x * 4u + sgid; // 0 .. inter-1
     if (r >= a.inter) return;
@@ -2471,9 +2416,10 @@ static inline __attribute__((always_inline)) void moe_down_gemv_impl(
     uint sgid,
     uint lane
 ) {
-    const uint e = active_ids[tgid.z];
-    const uint off = expert_offsets[e];
-    const uint cnt = expert_offsets[e + 1u] - off;
+    const uint work = active_ids[tgid.z];
+    const uint e = work & 255u;
+    const uint off = work > 255u ? ((work >> 8u) & 65535u) : expert_offsets[e];
+    const uint cnt = work > 255u ? (work >> 24u) : expert_offsets[e + 1u] - off;
 
     const uint row0 = tgid.x * 8u + sgid * 2u;
     if (row0 >= a.hidden) return;

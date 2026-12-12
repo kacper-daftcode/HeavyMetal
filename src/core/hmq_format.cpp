@@ -419,6 +419,28 @@ HmqManifest HmqManifest::load_from_file(const std::filesystem::path& path) {
         m.tensors.push_back(std::move(e));
     }
     m.rebuild_index();
+    // Qwen requires matching affine formats for both expert projections.
+    // RHT projections have independent 2/3-bit selectors, including mixed 2b3b.
+    if (!m.is_bailing()) {
+        for (const auto& t : m.tensors) {
+            if (!t.is_routed_expert()) continue;
+            if (t.dtype != DType::AFFINE6_G64 && t.dtype != DType::AFFINE8_G64 &&
+                !(t.dtype == DType::AFFINE6_PROG_G64 && m.format_version == kHmqFormatVersionV2) &&
+                !t.is_rht_lloydmax()) {
+                throw std::runtime_error("Unsupported Qwen4 routed format " + std::string(dtype_name(t.dtype)) +
+                                         " for " + t.name + ". Repack the original HMQ v1 checkpoint.");
+            }
+            if (t.sb_bytes == 0 || t.group_size != kGroupSize) {
+                throw std::runtime_error("Missing or incompatible expert scale data for " + t.name);
+            }
+            constexpr std::string_view gate = "gate_up_proj";
+            if (!t.name.ends_with(gate)) continue;
+            const auto* down = m.find(t.name.substr(0, t.name.size() - gate.size()) + "down_proj");
+            if (down && t.dtype != down->dtype && !(t.is_rht_lloydmax() && down->is_rht_lloydmax())) {
+                throw std::runtime_error("Incompatible Qwen4 routed formats for " + t.name + " and " + down->name);
+            }
+        }
+    }
     return m;
 }
 
