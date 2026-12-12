@@ -836,6 +836,9 @@ void KernelDispatcher::encode_moe_block(
     id<MTLBuffer> bWsg = (__bridge id<MTLBuffer>)w_shared_gate.mtl_buffer_raw;
     id<MTLBuffer> bWdn = (__bridge id<MTLBuffer>)w_down.mtl_buffer_raw;
     id<MTLBuffer> bWdnDelta = pipes.use_delta ? (__bridge id<MTLBuffer>)w_down.delta_mtl_buffer_raw : nil;
+    if (pipes.use_delta && (!bWguDelta || !bWdnDelta)) {
+        throw std::runtime_error("encode_moe_block missing W_delta for progressive MoE tensor");
+    }
 
     id<MTLBuffer> bLogits = (__bridge id<MTLBuffer>)sc.router_logits;
     id<MTLBuffer> bTopkIds = (__bridge id<MTLBuffer>)sc.topk_ids;
@@ -1066,6 +1069,9 @@ void KernelDispatcher::encode_moe_with_shared_concurrent(
     id<MTLBuffer> bWsg = (__bridge id<MTLBuffer>)(w_shared_gate.mtl_buffer_raw ? w_shared_gate.mtl_buffer_raw : w_gate.mtl_buffer_raw);
     id<MTLBuffer> bWdn = (__bridge id<MTLBuffer>)w_experts_dn.mtl_buffer_raw;
     id<MTLBuffer> bWdnDelta = pipes.use_delta ? (__bridge id<MTLBuffer>)w_experts_dn.delta_mtl_buffer_raw : nil;
+    if (pipes.use_delta && (!bWguDelta || !bWdnDelta)) {
+        throw std::runtime_error("encode_moe_with_shared_concurrent missing W_delta for progressive MoE tensor");
+    }
 
     id<MTLBuffer> bLogits = (__bridge id<MTLBuffer>)moe_sc.router_logits;
     id<MTLBuffer> bTopkIds = (__bridge id<MTLBuffer>)moe_sc.topk_ids;

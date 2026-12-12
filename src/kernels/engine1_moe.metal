@@ -257,7 +257,7 @@ kernel void hm_rht64_bf16(
 ) {
     const uint row = tgid.y;
     const uint k = tgid.x * 64u + tid;
-    if (row >= a.num_rows || k >= a.K) return;
+    if (row >= a.num_rows || k + 32u >= a.K) return;
 
     const size_t idx = size_t(row) * size_t(a.K) + size_t(k);
     float2 v = float2(float(src[idx]) * hm_rht_sign(a.seed, k),

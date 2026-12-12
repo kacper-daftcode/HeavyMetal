@@ -2492,6 +2492,37 @@ static void test_progressive_v2_kernels(const hm::MetalContext& ctx) {
     reject_prog8(hm::DType::AFFINE8_PROG_G64, hm::DType::AFFINE8_G64);
     reject_prog8(hm::DType::AFFINE8_G64, hm::DType::AFFINE8_PROG_G64);
 
+    // Progressive Full 6-bit routed MoE requires non-null W_delta on both projections.
+    {
+        hm::HmqTensorEntry e6{};
+        e6.dtype = hm::DType::AFFINE6_PROG_G64;
+        id<MTLBuffer> dummy = make_buf(dev, nullptr, 64);
+        const hm::LoadedTensor with_delta{&e6, nullptr, nullptr, (__bridge void*)dummy, 0, 0,
+                                          nullptr, (__bridge void*)dummy, 0};
+        const hm::LoadedTensor no_delta{&e6, nullptr, nullptr, (__bridge void*)dummy, 0, 0,
+                                        nullptr, nullptr, 0};
+        for (const auto& [gu, dn] : std::vector<std::pair<hm::LoadedTensor, hm::LoadedTensor>>{
+                 {no_delta, with_delta}, {with_delta, no_delta}}) {
+            for (bool concurrent : {false, true}) {
+                bool caught = false;
+                try {
+                    if (concurrent) {
+                        kd.encode_moe_with_shared_concurrent(
+                            nullptr, nullptr, 0, {}, {}, nullptr, 0, nullptr, 0, nullptr, 0,
+                            {}, {}, gu, dn, nullptr, 0, {}, nullptr, false, 1, 2048, 512, 256, 8, 8,
+                            hm::ModelProfile::Full);
+                    } else {
+                        kd.encode_moe_block(nullptr, nullptr, 0, {}, {}, gu, dn, nullptr, 0,
+                                            nullptr, 0, {}, 1, 2048, 512, 256, 8, 8, hm::ModelProfile::Full);
+                    }
+                } catch (const std::runtime_error& e) {
+                    caught = std::string_view(e.what()).find("missing W_delta") != std::string_view::npos;
+                }
+                if (!caught) throw std::runtime_error("Accepted progressive 6-bit MoE without W_delta");
+            }
+        }
+    }
+
     // ---- 4A. Progressive AFFINE8_PROG_G64 Dense (M=1,4,8,16,64 + fast_i8 + indexed + requant) ----
     {
         const uint32_t N = 512, K = 512;

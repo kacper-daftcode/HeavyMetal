@@ -218,7 +218,15 @@ static void test_repack_routed_8b() {
     namespace fs = std::filesystem;
     std::string tmp = (fs::temp_directory_path() / "hm_repack_XXXXXX").string();
     HM_ASSERT(::mkdtemp(tmp.data()) != nullptr);
-    const fs::path src(tmp), dst = src / "v2";
+    struct TempDirGuard {
+        fs::path path;
+        ~TempDirGuard() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } guard{fs::path(tmp)};
+    const fs::path& src = guard.path;
+    const fs::path dst = src / "v2";
     hm::HmqManifest m;
     m.quant_mode = hm::QuantMode::Affine8bAll;
     m.weights_file_bytes = hm::kPageSize;
@@ -329,7 +337,6 @@ static void test_repack_routed_8b() {
     v2.tensors[1].dtype = hm::DType::RHT_LM3_G64;
     v2.save_to_file(manifest);
     HM_ASSERT(hm::HmqManifest::load_from_file(manifest).tensors.size() == m.tensors.size());
-    fs::remove_all(src);
 }
 
 void test_rht_lloydmax_and_ple4b() {

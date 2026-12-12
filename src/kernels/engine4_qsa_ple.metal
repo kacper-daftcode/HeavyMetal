@@ -1727,8 +1727,9 @@ kernel void hm_scatter_shortlist_logits_f32(
 //    - Pass 1: 1 pure coalesced float4 scan (ZERO atomics!) -> 512 maxima -> bitonic sort -> T.
 //    - Pass 2: 1 pure coalesced float4 scan -> atomic-collect only elements >= T (~21..70 hits!).
 //    - Step 3: Exact bitonic sort (val desc, orig_id asc) -> emit top-K (raw logits or softmax+top_p+sample).
-//    - Overflow (>1024 ties at T): do_sample==0 writes out_keep[m]=0 for exact CPU fallback;
-//      do_sample==1 clamps to 1024 and emits exact matching (sampled_id, q_dist) for lossless Leviathan-2023.
+//    - Overflow (>1024 ties at T): selects exact ranks with deterministic orig_id tie-break;
+//      do_sample==0 writes out_keep[m]=0 (CPU fallback) plus exact argmax in out_sampled_ids[m];
+//      do_sample==1 computes the exact top-K distribution and sampled token.
 //    Grid: (M, 1, 1), TG: (512, 1, 1). TG SRAM: 8.2 KB.
 // ============================================================================
 struct RowSamplingParams {
