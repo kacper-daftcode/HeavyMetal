@@ -18,6 +18,8 @@ struct ConvertOptions {
     bool no_mtp = false;    // Omit MTP3 draft weights (saves 0.65 GiB GPU RAM)
     bool no_vision = false; // Omit Vision Tower weights (saves 0.83 GiB GPU RAM, text-only)
     bool include_lora = true; // For Edge0/BailingMoeV3: include Recover-LoRA adapter if present
+    std::filesystem::path calib_dir; // For Dory2 --mode 5b6b: path to hm_dory2_calib_v1 calibration output
+    bool allow_rtn = false;          // For Dory2 --mode 5b6b: allow experimental uncalibrated RTN conversion
     int num_threads = 0;   // 0 = auto (hardware_concurrency)
     bool verbose = true;
 };
@@ -51,6 +53,14 @@ ConvertStats convert_qwen4_checkpoint(const ConvertOptions& opts);
 // Losslessly repack an Edge0 / BailingMoeV3 MLX 4-bit safetensors (+ Recover-LoRA) checkpoint
 // into HeavyMetal HMQ v1 (AFFINE4_G64 + Shared-X + MLA absorbed W_uk/W_uv + fused LoRA).
 ConvertStats convert_bailing_checkpoint(const ConvertOptions& opts);
+
+// Convert an NVIDIA Dory 2.0 4B (Dory2ForCausalLM) BF16 safetensors checkpoint
+// into HeavyMetal HMQ v1 (Shared-X fused + precomputed Loop-FiLM LUTs).
+ConvertStats convert_dory2_to_hmq(const ConvertOptions& opts);
+
+inline ConvertStats convert_dory2_checkpoint(const ConvertOptions& opts) {
+    return convert_dory2_to_hmq(opts);
+}
 
 // Losslessly repack an HMQ v1 directory (weights.hmq) into Progressive HMQ v2
 // (weights_base.hmq + weights_delta.hmq), optionally symlinking ple.bin.

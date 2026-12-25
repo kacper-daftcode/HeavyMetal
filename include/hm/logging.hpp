@@ -37,9 +37,9 @@ struct AccessLogEntry {
     int status = 200;
     bool stream = false;
     double elapsed_ms = 0.0;
-    uint32_t prompt_tokens = 0;
-    uint32_t completion_tokens = 0;
-    uint32_t cached_tokens = 0;
+    uint64_t prompt_tokens = 0;
+    uint64_t completion_tokens = 0;
+    uint64_t cached_tokens = 0;
     std::string error;
     std::string detail;
 };

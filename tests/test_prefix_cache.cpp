@@ -4,10 +4,12 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -671,8 +673,10 @@ void test_l2_persistence_and_recovery() {
         // Write 10 MiB of distinct anchors (1 MiB each) -> budget eviction must keep disk <= 6 MiB!
         for (int i = 0; i < 10; ++i) {
             std::vector<uint8_t> blob(1024 * 1024, static_cast<uint8_t>(i));
-            cache.save_anchor(hm::blake3(std::string("anc_") + std::to_string(i)),
-                              static_cast<uint32_t>((i + 1) * 64), std::move(blob));
+            auto pids = cache.allocate_pages(1);
+            CHECK(pids.size() == 1);
+            const auto page = cache.commit_pages({}, 0, make_tokens(64, 300000 + i * 1000), pids);
+            cache.save_anchor(page.last_page_hash, 64, std::move(blob));
         }
         cache.flush();
         auto st = cache.stats();
@@ -962,14 +966,16 @@ void test_anchor_hygiene_and_ratio_cap() {
     CHECK(cache.should_anchor(512, true));
     CHECK(cache.should_anchor(4096, false));
 
-    // Write 10 x 64 KiB anchors (~80 KiB on disk each = 800 KiB > 256 KiB cap) alongside KV pages
-    std::vector<int32_t> toks = make_tokens(64, 9000);
-    auto pids = cache.allocate_pages(1);
-    auto cres = cache.commit_pages(hm::Hash256::zero(), 0, toks, pids, {}, false, false);
+    // Write 10 x 64 KiB anchors (~68 KiB on disk each = 680 KiB > 256 KiB cap) on real 512-token
+    // chains sharing a 7-page (448-token) prefix + 1 unique leaf page (17 KV pages = 136 KiB total).
+    const auto shared_prefix_toks = make_tokens(448, 9000);
+    auto shared_pids = cache.allocate_pages(7);
+    auto shared_res = cache.commit_pages(hm::Hash256::zero(), 0, shared_prefix_toks, shared_pids, {}, false, false);
     for (int i = 0; i < 10; ++i) {
         std::vector<uint8_t> blob(64 * 1024, static_cast<uint8_t>(i + 1));
-        hm::Hash256 fake_page = hm::blake3(&i, sizeof(i));
-        cache.save_anchor(fake_page, 512, std::move(blob), false);
+        auto leaf_pid = cache.allocate_pages(1);
+        const auto leaf = cache.commit_pages(shared_res.last_page_hash, 448, make_tokens(64, 20000 + i * 1000), leaf_pid);
+        cache.save_anchor(leaf.last_page_hash, 512, std::move(blob), false);
     }
     cache.flush();
 
@@ -1035,6 +1041,427 @@ void test_permanently_occupied_pages() {
     std::printf("      PASS\n");
 }
 
+// =============================================================================
+// Orphan replacement, L1-only commits, anchor pools, L2 recency & segment reopening
+// =============================================================================
+
+constexpr size_t kSmallPage = 4096;
+constexpr size_t kSmallSlot = 8192; // 4096-byte payload + footer, aligned to 4 KiB
+
+hm::PrefixCacheConfig small_l2_config(const std::filesystem::path& dir) {
+    hm::PrefixCacheConfig cfg{};
+    cfg.max_l1_pages = 32;
+    cfg.kv_page_bytes = kSmallPage;
+    cfg.gdn_snapshot_budget = 16;
+    cfg.enable_l2 = true;
+    cfg.cache_dir = dir;
+    return cfg;
+}
+
+// Commit consecutive pages from offset 0; page i is filled with pattern seeds[i].
+hm::CommitPagesResult commit_chain(hm::PrefixCache& cache, hm::MemoryKvPageStorage& storage,
+                                   std::span<const int32_t> tokens, const std::vector<uint64_t>& seeds,
+                                   bool keep_ref = false, bool write_l2 = true) {
+    auto pids = cache.allocate_pages(static_cast<uint32_t>(seeds.size()));
+    CHECK(pids.size() == seeds.size());
+    for (size_t i = 0; i < seeds.size(); ++i) {
+        fill_pattern(storage.direct_page_ptr(pids[i]), storage.page_bytes(), seeds[i]);
+    }
+    auto res = cache.commit_pages({}, 0, tokens, pids, {}, keep_ref, /*pin=*/false,
+                                  /*verify_duplicates=*/true, write_l2);
+    if (res.payload_conflict) cache.free_uncommitted_pages(pids);
+    return res;
+}
+
+void check_match(hm::PrefixCache& cache, hm::MemoryKvPageStorage& storage,
+                 std::span<const int32_t> tokens, const std::vector<uint64_t>& seeds, bool from_l2) {
+    auto m = cache.match_prefix(tokens);
+    CHECK(m.matched_tokens == seeds.size() * hm::kKvPageTokens);
+    CHECK(m.hit_l2 == from_l2);
+    for (size_t i = 0; i < seeds.size(); ++i) {
+        CHECK(verify_pattern(storage.direct_page_ptr(m.kv_page_ids[i]), storage.page_bytes(), seeds[i]));
+    }
+    cache.release_pages(m.kv_page_ids);
+}
+
+size_t count_files(const std::filesystem::path& dir) {
+    size_t n = 0;
+    for (const auto& ent : std::filesystem::directory_iterator(dir)) n += ent.is_regular_file();
+    return n;
+}
+
+void test_orphan_subtree_replacement() {
+    std::printf("  [10] Orphan subtree replacement on payload conflict...\n");
+    TempDirGuard tmp("orphan");
+    const auto cfg = small_l2_config(tmp.path);
+    const auto tokens = make_tokens(256, 50000);
+    const std::vector<uint8_t> anchor(128, 0x42);
+    {
+        hm::MemoryKvPageStorage storage(cfg.max_l1_pages, cfg.kv_page_bytes);
+        hm::PrefixCache cache(cfg, &storage);
+
+        // 4 unanchored pages in L1 + L2. A shorter batch conflicting at page 1 replaces pages 1..2
+        // and drops descendant page 3, while page 0 (identical bytes) is deduplicated.
+        const auto old = commit_chain(cache, storage, tokens, {1, 2, 3, 4});
+        cache.flush();
+        CHECK(cache.stats().l2_pages_indexed == 4);
+        const auto fresh = commit_chain(cache, storage, tokens, {1, 12, 13});
+        CHECK(!fresh.payload_conflict && fresh.deduplicated_count == 1);
+        CHECK(fresh.page_ids[0] == old.page_ids[0]);
+        CHECK(!cache.inspect_page(old.page_hashes[3]).has_value());
+        CHECK(cache.inspect_page(old.page_hashes[0])->child_count == 1);
+        cache.flush();
+        auto st = cache.stats();
+        CHECK(st.l1_pages_cached == 3 && st.l1_pages_free == cfg.max_l1_pages - 3);
+        CHECK(st.l1_pages_in_use == 0 && st.l2_pages_indexed == 3);
+
+        // The same works when the orphans survive only in L2.
+        cache.clear_l1();
+        CHECK(!commit_chain(cache, storage, tokens, {1, 22, 23}).payload_conflict);
+        cache.flush();
+        CHECK(cache.stats().l2_pages_indexed == 3);
+
+        // A referenced descendant blocks replacement, and nothing is modified.
+        auto held = commit_chain(cache, storage, tokens, {1, 22, 23}, /*keep_ref=*/true);
+        cache.release_pages(std::span(held.page_ids).first(2));
+        CHECK(commit_chain(cache, storage, tokens, {1, 32}).payload_conflict);
+        cache.release_pages(std::span(held.page_ids).last(1));
+
+        // So does a pinned one.
+        CHECK(cache.pin_page(held.page_hashes[2]));
+        CHECK(commit_chain(cache, storage, tokens, {1, 32}).payload_conflict);
+        CHECK(cache.unpin_page(held.page_hashes[2]));
+
+        // So does an anchor on a descendant, in L1 or only in L2.
+        cache.save_anchor(held.last_page_hash, 192, anchor);
+        CHECK(commit_chain(cache, storage, tokens, {1, 32}).payload_conflict);
+        cache.flush();
+        cache.clear_l1();
+        CHECK(commit_chain(cache, storage, tokens, {1, 32}).payload_conflict);
+        CHECK(cache.stats().l1_pages_free == cfg.max_l1_pages);
+        CHECK(cache.stats().l2_pages_indexed == 3);
+        check_match(cache, storage, tokens, {1, 22, 23}, /*from_l2=*/true);
+    }
+
+    // The pack file still holds the superseded payloads. A full index rebuild must pick the newest
+    // and prune the unanchored orphan descendant page 3.
+    std::filesystem::remove(tmp.path / "index.bin");
+    hm::MemoryKvPageStorage storage(cfg.max_l1_pages, cfg.kv_page_bytes);
+    hm::PrefixCache cache(cfg, &storage);
+    CHECK(cache.stats().l2_pages_indexed == 3);
+    check_match(cache, storage, tokens, {1, 22, 23}, /*from_l2=*/true);
+
+    // L1-only chain A -> B with an anchor on B: evicting leaf B from L1 must STILL prevent a
+    // conflicting A' from replacing A (because B's surviving anchor records A as an ancestor).
+    {
+        hm::PrefixCacheConfig l1cfg{};
+        l1cfg.max_l1_pages = 3;
+        l1cfg.kv_page_bytes = kSmallPage;
+        l1cfg.gdn_snapshot_budget = 4;
+        l1cfg.enable_l2 = false;
+        hm::MemoryKvPageStorage l1store(l1cfg.max_l1_pages, l1cfg.kv_page_bytes);
+        hm::PrefixCache l1cache(l1cfg, &l1store);
+
+        const auto ab_toks = make_tokens(128, 55000);
+        const auto ab = commit_chain(l1cache, l1store, ab_toks, {71, 72}, false, false);
+        l1cache.save_anchor(ab.last_page_hash, 128, anchor, false, false);
+        // Allocate 2 pages (1 free + evicts leaf B, leaving root A resident and anchor on B alive).
+        auto scratch = l1cache.allocate_pages(2);
+        CHECK(scratch.size() == 2);
+        CHECK(!l1cache.inspect_page(ab.page_hashes[1]).has_value());
+        CHECK(l1cache.inspect_page(ab.page_hashes[0]).has_value());
+        l1cache.free_uncommitted_pages(scratch);
+
+        // Conflicting replacement of A MUST be rejected.
+        CHECK(commit_chain(l1cache, l1store, ab_toks, {99}, false, false).payload_conflict);
+    }
+    std::printf("      PASS\n");
+}
+
+void test_l1_only_commit_and_promotion() {
+    std::printf("  [11] write_l2=false commits, chain persistence & promote_prefix_to_l2...\n");
+    TempDirGuard tmp("l1only");
+    auto cfg = small_l2_config(tmp.path);
+    cfg.min_turn_anchor_seq_len = 192;
+    hm::MemoryKvPageStorage storage(cfg.max_l1_pages, cfg.kv_page_bytes);
+    hm::PrefixCache cache(cfg, &storage);
+    CHECK(!cache.should_anchor(128, true) && cache.should_anchor_l1(128, true));
+    CHECK(!cache.should_anchor_l1(128, false) && cache.should_anchor_l1(4096, false));
+    CHECK(!cache.should_anchor_l1(0, true) && !cache.should_anchor_l1(100, true));
+
+    const std::vector<uint8_t> anchor(128, 0x11);
+    auto expect_l2 = [&](uint64_t pages, uint64_t anchors) {
+        cache.flush();
+        const auto st = cache.stats();
+        CHECK(st.l2_pages_indexed == pages && st.l2_pages_written == pages);
+        CHECK(st.l2_anchors_indexed == anchors && st.l2_anchors_written == anchors);
+        CHECK(st.l1_pages_in_use == 0);
+    };
+
+    const auto tok_a = make_tokens(192, 60000);
+    const auto a = commit_chain(cache, storage, tok_a, {101, 102, 103}, false, /*write_l2=*/false);
+    CHECK(a.enqueued_l2_count == 0);
+    cache.save_anchor(a.last_page_hash, 192, anchor, false, /*write_l2=*/false);
+    expect_l2(0, 0);
+    CHECK(count_files(tmp.path / "segments") == 0 && count_files(tmp.path / "anchors") == 0);
+    check_match(cache, storage, tok_a, {101, 102, 103}, /*from_l2=*/false);
+
+    // A persistent anchor on the same chain also writes the pages L2 is missing.
+    cache.save_anchor(a.last_page_hash, 192, anchor, false, /*write_l2=*/true);
+    expect_l2(3, 1);
+
+    // promote_prefix_to_l2 does the same for an existing ephemeral anchor, exactly once.
+    const auto tok_b = make_tokens(192, 70000);
+    const auto b = commit_chain(cache, storage, tok_b, {201, 202, 203}, false, /*write_l2=*/false);
+    cache.save_anchor(b.page_hashes[1], 128, anchor, false, false);
+    cache.save_anchor(b.last_page_hash, 192, anchor, false, false);
+    cache.promote_prefix_to_l2(b.page_hashes[1], 128); // Below min_turn_anchor_seq_len
+    expect_l2(3, 1);
+    cache.promote_prefix_to_l2(b.last_page_hash, 192);
+    cache.promote_prefix_to_l2(b.last_page_hash, 192);
+    expect_l2(6, 2);
+
+    // An anchor whose page chain is unavailable must never reach L2.
+    cache.save_anchor(hm::blake3("missing page"), 192, anchor);
+    expect_l2(6, 2);
+
+    cache.clear_l1();
+    check_match(cache, storage, tok_a, {101, 102, 103}, /*from_l2=*/true);
+    check_match(cache, storage, tok_b, {201, 202, 203}, /*from_l2=*/true);
+    std::printf("      PASS\n");
+}
+
+// Storage whose reads block until opened, so the L2 write queue can be filled deterministically.
+class GatedStorage final : public hm::KvPageStorageAdapter {
+public:
+    void read_page_bytes(uint32_t, void* dst, size_t byte_len) override {
+        std::unique_lock<std::mutex> lk(mu_);
+        reader_waiting_ = true;
+        cv_.notify_all();
+        cv_.wait(lk, [&] { return open_; });
+        std::memset(dst, 0x5C, byte_len);
+    }
+    void write_page_bytes(uint32_t, const void*, size_t) override {}
+    void wait_for_reader() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return reader_waiting_; });
+    }
+    void open() {
+        std::lock_guard<std::mutex> lk(mu_);
+        open_ = true;
+        cv_.notify_all();
+    }
+
+private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    bool reader_waiting_ = false;
+    bool open_ = false;
+};
+
+void test_l2_queue_full_keeps_anchor_out() {
+    std::printf("  [12] Full L2 queue never persists an anchor with missing pages...\n");
+    TempDirGuard tmp("queuefull");
+    auto cfg = small_l2_config(tmp.path);
+    cfg.l2_write_queue_capacity = 2;
+    GatedStorage storage;
+    hm::PrefixCache cache(cfg, &storage);
+    const auto tokens = make_tokens(320, 80000);
+    const std::vector<uint8_t> anchor(128, 0x22);
+
+    hm::Hash256 parent{};
+    auto commit_next = [&](uint32_t page) {
+        auto pids = cache.allocate_pages(1);
+        const auto res = cache.commit_pages(parent, page * 64, std::span(tokens).subspan(page * 64, 64), pids);
+        parent = res.last_page_hash;
+        return res.enqueued_l2_count;
+    };
+    CHECK(commit_next(0) == 1);
+    storage.wait_for_reader(); // Writer holds page 0; pages 1 and 2 fill the queue
+    CHECK(commit_next(1) == 1 && commit_next(2) == 1);
+    CHECK(commit_next(3) == 0);
+    cache.save_anchor(parent, 256, anchor);
+    storage.open();
+    cache.flush();
+    CHECK(cache.stats().l2_pages_indexed == 3 && cache.stats().l2_anchors_indexed == 0);
+
+    // Page 4 is written although its parent was dropped. The next anchor repairs the gap.
+    CHECK(commit_next(4) == 1);
+    cache.flush();
+    cache.save_anchor(parent, 320, anchor);
+    cache.flush();
+    const auto st = cache.stats();
+    CHECK(st.l2_pages_indexed == 5 && st.l2_anchors_indexed == 1 && st.l1_pages_in_use == 0);
+    cache.clear_l1();
+    auto m = cache.match_prefix(tokens);
+    CHECK(m.matched_tokens == 320 && m.l2_pages_promoted == 5);
+    cache.release_pages(m.kv_page_ids);
+    std::printf("      PASS\n");
+}
+
+void test_ephemeral_anchor_pool() {
+    std::printf("  [13] Ephemeral anchors never evict persistent anchors...\n");
+    hm::PrefixCacheConfig cfg{};
+    cfg.max_l1_pages = 4;
+    cfg.kv_page_bytes = kSmallPage;
+    cfg.gdn_snapshot_budget = 4; // Ephemeral cap: clamp(4 / 4, 2, 8) = 2
+    cfg.enable_l2 = false;
+    hm::MemoryKvPageStorage storage(cfg.max_l1_pages, cfg.kv_page_bytes);
+    hm::PrefixCache cache(cfg, &storage);
+    const std::vector<uint8_t> blob(64, 0x33);
+    auto save = [&](const std::string& name, bool write_l2) {
+        return cache.save_anchor(hm::blake3(name), 64, blob, false, write_l2);
+    };
+
+    std::vector<hm::Hash256> chat, decide;
+    for (int i = 0; i < 4; ++i) chat.push_back(save("chat" + std::to_string(i), true));
+    for (int i = 0; i < 10; ++i) decide.push_back(save("decide" + std::to_string(i), false));
+    for (const auto& h : chat) CHECK(cache.has_anchor(h));
+    for (int i = 0; i < 10; ++i) CHECK(cache.has_anchor(decide[i]) == (i >= 8));
+
+    // Upgrading an ephemeral anchor moves it to the persistent pool and evicts the oldest one there.
+    CHECK(save("decide9", true) == decide[9]);
+    CHECK(!cache.has_anchor(chat[0]) && cache.has_anchor(chat[1]));
+    CHECK(cache.has_anchor(decide[8]) && cache.has_anchor(decide[9]));
+    std::printf("      PASS\n");
+}
+
+void test_l1_hits_refresh_l2_recency() {
+    std::printf("  [14] L1 hits keep L2 anchors and segments fresh...\n");
+    const std::vector<uint8_t> small_anchor(64, 0x44);
+    {
+        // Anchors: the cap (256 KiB) fits three 68 KiB files, so the fourth evicts the coldest.
+        for (const bool via_get_anchor : {false, true}) {
+            TempDirGuard tmp("recency_anchor");
+            auto cfg = small_l2_config(tmp.path);
+            cfg.max_l2_bytes = 512 * 1024;
+            hm::MemoryKvPageStorage storage(cfg.max_l1_pages, cfg.kv_page_bytes);
+            hm::PrefixCache cache(cfg, &storage);
+            std::vector<hm::Hash256> anchors;
+            auto add = [&](int i) {
+                const auto res = commit_chain(cache, storage, make_tokens(64, 90000 + i * 1000), {uint64_t(i)});
+                anchors.push_back(cache.save_anchor(res.last_page_hash, 64, std::vector<uint8_t>(64 * 1024, 1)));
+                cache.flush();
+            };
+            for (int i = 0; i < 3; ++i) add(i);
+            if (via_get_anchor) {
+                CHECK(cache.get_anchor(anchors[0]) != nullptr);
+            } else {
+                check_match(cache, storage, make_tokens(64, 90000), {0}, /*from_l2=*/false);
+            }
+            add(3);
+            cache.clear_l1();
+            CHECK(cache.has_anchor(anchors[0]) && !cache.has_anchor(anchors[1]));
+            CHECK(cache.has_anchor(anchors[2]) && cache.has_anchor(anchors[3]));
+        }
+    }
+    {
+        // Segments: three 1 MiB pages per 4 MiB segment, 16 MiB budget -> the sixth chain evicts one.
+        TempDirGuard tmp("recency_segment");
+        auto cfg = small_l2_config(tmp.path);
+        cfg.kv_page_bytes = 1024 * 1024;
+        cfg.l2_segment_bytes = 4 * 1024 * 1024;
+        cfg.max_l2_bytes = 16 * 1024 * 1024;
+        hm::MemoryKvPageStorage storage(cfg.max_l1_pages, cfg.kv_page_bytes);
+        hm::PrefixCache cache(cfg, &storage);
+        auto toks = [](int i) { return make_tokens(192, 100000 + i * 1000); };
+        auto seeds = [](int i) { return std::vector<uint64_t>{i * 10ull + 1, i * 10ull + 2, i * 10ull + 3}; };
+        auto add = [&](int i) {
+            const auto res = commit_chain(cache, storage, toks(i), seeds(i));
+            cache.save_anchor(res.last_page_hash, 192, small_anchor);
+            cache.flush();
+        };
+        for (int i = 0; i < 5; ++i) add(i);
+        check_match(cache, storage, toks(0), seeds(0), /*from_l2=*/false);
+        add(5);
+        cache.clear_l1();
+        check_match(cache, storage, toks(0), seeds(0), /*from_l2=*/true);
+        CHECK(cache.match_prefix(toks(1)).matched_tokens == 0);
+    }
+    std::printf("      PASS\n");
+}
+
+void test_segment_reopen_across_restart() {
+    std::printf("  [15] Underfilled L2 segment reopened across restarts...\n");
+    TempDirGuard tmp("reopen");
+    const auto cfg = small_l2_config(tmp.path);
+    const auto segments = tmp.path / "segments";
+    const auto seg0 = segments / "kv_seg_00000000.pack";
+    const auto index = tmp.path / "index.bin";
+    const auto stale_index = tmp.path / "index.copy";
+    const std::vector<uint8_t> anchor(128, 0x55);
+    const auto tok_a = make_tokens(192, 110000);
+    const auto tok_b = make_tokens(128, 120000);
+    const auto tok_c = make_tokens(64, 130000);
+    const std::vector<uint64_t> seed_a{1, 2, 3}, seed_b{4, 5}, seed_c{6};
+
+    auto session = [&](auto&& body) {
+        hm::MemoryKvPageStorage storage(cfg.max_l1_pages, cfg.kv_page_bytes);
+        hm::PrefixCache cache(cfg, &storage);
+        body(cache, storage);
+        cache.flush();
+    };
+    auto add = [&](hm::PrefixCache& cache, hm::MemoryKvPageStorage& storage,
+                   const std::vector<int32_t>& tokens, const std::vector<uint64_t>& seeds) {
+        const auto res = commit_chain(cache, storage, tokens, seeds);
+        cache.save_anchor(res.last_page_hash, static_cast<uint32_t>(tokens.size()), anchor);
+        cache.flush();
+    };
+
+    session([&](auto& cache, auto& storage) { add(cache, storage, tok_a, seed_a); });
+    CHECK(std::filesystem::file_size(seg0) == 3 * kSmallSlot);
+    std::filesystem::copy_file(index, stale_index);
+
+    // Torn append: one and a half slots of garbage. It is cut off and new pages land right there.
+    {
+        const std::vector<uint8_t> garbage(kSmallSlot * 3 / 2, 0xFF);
+        const int fd = ::open(seg0.c_str(), O_WRONLY | O_APPEND);
+        CHECK(fd >= 0);
+        CHECK(::write(fd, garbage.data(), garbage.size()) == static_cast<ssize_t>(garbage.size()));
+        ::close(fd);
+    }
+    session([&](auto& cache, auto& storage) {
+        CHECK(std::filesystem::file_size(seg0) == 3 * kSmallSlot);
+        CHECK(cache.stats().l2_pages_indexed == 3);
+        const uint64_t used = cache.stats().l2_bytes_used;
+        CHECK(used == 3 * kSmallSlot + std::filesystem::file_size(*std::filesystem::directory_iterator(tmp.path / "anchors")));
+        add(cache, storage, tok_b, seed_b);
+        cache.clear_l1();
+        check_match(cache, storage, tok_a, seed_a, true);
+        check_match(cache, storage, tok_b, seed_b, true);
+    });
+    CHECK(count_files(segments) == 1 && std::filesystem::file_size(seg0) == 5 * kSmallSlot);
+
+    // Crash before the index was saved: valid unindexed pages are recovered, never overwritten.
+    std::filesystem::rename(stale_index, index);
+    session([&](auto& cache, auto& storage) {
+        CHECK(cache.stats().l2_pages_indexed == 5);
+        add(cache, storage, tok_c, seed_c);
+    });
+    CHECK(count_files(segments) == 1 && std::filesystem::file_size(seg0) == 6 * kSmallSlot);
+
+    // Full rebuild without an index still finds everything.
+    std::filesystem::remove(index);
+    session([&](auto& cache, auto& storage) {
+        check_match(cache, storage, tok_a, seed_a, true);
+        check_match(cache, storage, tok_b, seed_b, true);
+        check_match(cache, storage, tok_c, seed_c, true);
+    });
+
+    // A different slot layout must not touch the existing segment.
+    {
+        auto other = cfg;
+        other.kv_page_bytes = 3 * kSmallPage;
+        hm::MemoryKvPageStorage storage(other.max_l1_pages, other.kv_page_bytes);
+        hm::PrefixCache cache(other, &storage);
+        CHECK(cache.stats().l2_pages_indexed == 0);
+        add(cache, storage, make_tokens(64, 140000), {7});
+    }
+    CHECK(count_files(segments) == 2 && std::filesystem::file_size(seg0) == 6 * kSmallSlot);
+    session([&](auto& cache, auto& storage) { check_match(cache, storage, tok_a, seed_a, true); });
+    std::printf("      PASS\n");
+}
+
 } // namespace
 
 int main() {
@@ -1048,6 +1475,12 @@ int main() {
     test_profile_root_hash_isolation();
     test_anchor_hygiene_and_ratio_cap();
     test_permanently_occupied_pages();
+    test_orphan_subtree_replacement();
+    test_l1_only_commit_and_promotion();
+    test_l2_queue_full_keeps_anchor_out();
+    test_ephemeral_anchor_pool();
+    test_l1_hits_refresh_l2_recency();
+    test_segment_reopen_across_restart();
     std::printf("=== ALL TESTS PASSED ===\n");
     return 0;
 }

@@ -405,7 +405,7 @@ final class HeavyMetalMonitor: ObservableObject {
     @Published private(set) var config: BarConfig
     @Published private(set) var visualState: ServerVisualState = .offline
     @Published private(set) var isOnline: Bool = false
-    @Published private(set) var version: String = "0.2.0"
+    @Published private(set) var version: String = "0.3.0"
     @Published private(set) var engineLoaded: Bool = false
     @Published private(set) var gpuAllocatedBytes: Int64 = 0
     @Published private(set) var rssBytes: Int64 = 0

@@ -1,9 +1,11 @@
 #pragma once
 
+#include "hm/hmq_format.hpp"
 #include "hm/http_server.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -13,13 +15,14 @@ namespace hm {
 // Metadata snapshot for one registered model candidate evaluated by the Smart Auto-Router.
 struct AutoRouterModelInfo {
     std::string id;
-    std::string arch;                   // "qwen4_moe" | "bailing_moe_v3" | ...
+    std::string arch;                   // "qwen4_moe" | "bailing_moe_v3" | "dory2" | ...
     bool is_lite = false;
     bool supports_vision = false;
     uint32_t max_seq_len = 0;           // 0 = unspecified/unbounded
     bool loaded = false;
     uint32_t active_slots = 0;
     uint64_t estimated_memory_bytes = 0;
+    ModelArchitecture architecture = ModelArchitecture::Unknown;
 };
 
 // Extracted request & host-power signals used for deterministic auto-routing.
@@ -34,6 +37,8 @@ struct AutoRouterSignals {
     bool on_battery = false;
     bool prefer_eco = false;
     bool has_code = false;
+    std::optional<int> num_loops;       // Optional explicit Dory2 loop count request [1..4]
+    bool wants_medium_effort = false;   // True when reasoning_effort="medium"/"efficient" or medium_effort set
 };
 
 // Deterministic routing outcome with human-readable explanation (for logs / headers).

@@ -1,6 +1,7 @@
 #include "hm/chat_template.hpp"
 #include "hm/http_server.hpp"
 #include "hm/json.hpp"
+#include "hm/logging.hpp"
 #include "hm/tokenizer.hpp"
 
 #include <arpa/inet.h>
@@ -1242,6 +1243,263 @@ public:
     std::atomic<double> mock_idle_sec{42.5};
 };
 
+class FaultBackend final : public hm::InferenceBackend {
+public:
+    std::atomic<int> lifecycle_calls{0};
+    std::atomic<bool> fail_health{false};
+    std::atomic<bool> throw_after_write{false};
+    std::atomic<bool> disconnect{false};
+    std::atomic<bool> error_chunk{false};
+    std::atomic<int> score_pass{0};
+    enum class Scoring { Normal, Late, Disconnect, Fail };
+    std::atomic<Scoring> scoring{Scoring::Normal};
+
+    std::string model_id() override { return "test/model"; }
+    bool has_model(const std::string&) override { return true; }
+    hm::MetricsSnapshot get_metrics() override {
+        if (fail_health.exchange(false)) throw std::runtime_error("metrics unavailable");
+        return {};
+    }
+    void lifecycle(const std::string& model) {
+        ++lifecycle_calls;
+        if (model == "bad") throw std::invalid_argument("invalid target");
+        if (model == "fail") throw std::runtime_error("backend failure");
+        if (model == "unknown") throw 42;
+    }
+    hm::WakeResult wake_model(const std::string& model) override {
+        lifecycle(model);
+        return {true, false, 1.0};
+    }
+    bool unload_model_if_idle(const std::string& model) override {
+        lifecycle(model);
+        return true;
+    }
+    bool unload_if_idle() override { return unload_model_if_idle("*"); }
+    hm::WakeResult wake() override { return wake_model(model_id()); }
+
+    void run_chat_completion(const hm::ChatCompletionRequest& req,
+                             const hm::StreamCallback& emit, std::atomic<bool>& disc) override {
+        if (req.stream) {
+            for (char byte : std::string("a€😀")) {
+                hm::StreamChunk piece;
+                piece.raw_text.assign(1, byte);
+                emit(piece);
+                if (throw_after_write.exchange(false)) throw 42;
+            }
+        }
+        hm::StreamChunk last;
+        last.usage = {17, 3, 5};
+        if (error_chunk.load()) last.error_message = "generation failed";
+        else last.is_final = true;
+        emit(last);
+        if (disconnect.load()) disc.store(true);
+    }
+
+    hm::JevScoreOutput score_decision_candidates(
+        const std::string&, const std::string&, const std::string&, const std::vector<std::string>&,
+        const std::vector<std::string>& labels, bool, std::atomic<bool>& disc
+    ) override {
+        const int pass = ++score_pass;
+        if (scoring.load() == Scoring::Late) std::this_thread::sleep_for(std::chrono::milliseconds(180));
+        if (pass == 2) {
+            if (scoring.load() == Scoring::Disconnect) disc.store(true);
+            if (disc.load() || scoring.load() == Scoring::Fail) throw std::runtime_error("scoring failed");
+        }
+        hm::JevScoreOutput out;
+        out.candidate_logits.assign(labels.size(), 0.0f);
+        out.prompt_tokens = 23;
+        out.cached_tokens = 11;
+        return out;
+    }
+};
+
+void test_http_failure_paths() {
+    auto backend = std::make_shared<FaultBackend>();
+    hm::HttpServerConfig cfg;
+    cfg.port = 0;
+    cfg.num_threads = 1;
+    cfg.access_log = true;
+    cfg.read_timeout_ms = 1000;
+    const auto path = std::filesystem::temp_directory_path() /
+                      ("hm_protocol_" + std::to_string(::getpid()) + ".log");
+    std::filesystem::remove(path);
+    auto& logger = hm::Logger::instance();
+    const auto previous = logger.config();
+    hm::LogConfig logging;
+    logging.log_file = path;
+    logging.json_format = true;
+    logging.also_stderr = false;
+    logger.configure(logging);
+    hm::HttpServer server(backend, cfg);
+    server.start();
+    const auto port = server.bound_port();
+    auto raw = [&](const std::string& request) {
+        const int fd = connect_loopback(port);
+        write_all_fd(fd, request);
+        std::string carry;
+        auto r = read_http_response_from_fd(fd, carry, false);
+        ::close(fd);
+        return r;
+    };
+    auto expect_no_response = [&](const std::string& endpoint, const std::string& body) {
+        const int fd = connect_loopback(port);
+        write_all_fd(fd, "POST " + endpoint + " HTTP/1.1\r\nConnection: close\r\nContent-Length: " +
+                         std::to_string(body.size()) + "\r\n\r\n" + body);
+        char c;
+        CHECK_EQ(::recv(fd, &c, 1, 0), 0);
+        ::close(fd);
+    };
+
+    for (const auto& line : {"HTTP/2", "HTTP/1.1\r\nNoColon",
+                             "HTTP/1.1\r\nTransfer-Encoding: gzip",
+                             "HTTP/1.1\r\nTransfer-Encoding: notchunked",
+                             "HTTP/1.1\r\nTransfer-Encoding: gzip, chunked",
+                             "HTTP/1.1\r\nTransfer-Encoding: chunked,",
+                             "HTTP/1.1\r\nTransfer-Encoding: chunked, chunked",
+                             "HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 0"}) {
+        const auto r = raw(std::string("GET /health ") + line + "\r\n\r\n");
+        CHECK_EQ(r.status_code, 400);
+        CHECK_EQ(r.header_lower("connection"), "close");
+    }
+    CHECK_EQ(raw("GET /health HTTP/1.1\r\nConnection: keep-alive\r\n\r\n").header_lower("connection"), "close");
+
+    for (const std::string endpoint : {"/v1/wake", "/v1/unload"}) {
+        const auto before = backend->lifecycle_calls.load();
+        for (auto body : {"{", "[]", "false", R"({"modle":"typo"})", R"({"model":null})", R"({"model":7})",
+                          R"({"model":"auto"})", R"({"model":"HeavyMetal/auto"})"}) {
+            const auto result = http_request(port, "POST", endpoint, body);
+            CHECK_EQ(result.status_code, 400);
+            CHECK_EQ(hm::JsonValue::parse(result.body).at("error").at("type").as_string(), "invalid_request_error");
+        }
+        CHECK_EQ(http_request(port, "POST", endpoint + "?model=test%2Fmodel", "{").status_code, 400);
+        CHECK_EQ(http_request(port, "POST", endpoint + "?model=%61uto").status_code, 400);
+        CHECK_EQ(backend->lifecycle_calls.load(), before);
+        const auto target = http_request(port, "POST", endpoint + "?model=test%2Fmodel", "{}");
+        CHECK_EQ(target.status_code, 200);
+        CHECK_EQ(hm::JsonValue::parse(target.body).at("model").as_string(), "test/model");
+        CHECK_EQ(http_request(port, "POST", endpoint, R"({"model":"bad"})").status_code, 500);
+        CHECK_EQ(http_request(port, "POST", endpoint, R"({"model":"fail"})").status_code, 500);
+        CHECK_EQ(http_request(port, "POST", endpoint, R"({"model":"unknown"})").status_code, 500);
+        CHECK_EQ(http_request(port, "GET", "/health").status_code, 200);
+    }
+    backend->fail_health.store(true);
+    CHECK_EQ(http_request(port, "GET", "/health").status_code, 500);
+    CHECK_EQ(http_request(port, "GET", "/health").status_code, 200);
+
+    const std::string msg = R"({"model":"test/model","max_tokens":5,"messages":[{"role":"user","content":"hi"}]})";
+    for (auto choice : {R"({"type":"any"})", R"({"type":"tool","name":"foo"})"}) {
+        const auto body = msg.substr(0, msg.size() - 1) + R"(,"tools":[],"tool_choice":)" + choice + "}";
+        CHECK_EQ(http_request(port, "POST", "/v1/messages", body).status_code, 400);
+    }
+    const std::string decision = R"({"context":"text","decisions":[{"id":"ok","type":"noul","question":"ok?"}]})";
+    const std::string once = R"({"calibrate":"none",)" + decision.substr(1);
+    auto decide = [&](const std::string& body, const std::string& timeout) {
+        return http_request(port, "POST", "/v1/decide", body, "X-Request-Timeout-Ms: " + timeout + "\r\n");
+    };
+    for (auto bad : {"", "-1", "0", "abc", "60ms", "3600001", "18446744073709551616"}) {
+        CHECK_EQ(decide(decision, bad).status_code, 400);
+    }
+    CHECK_EQ(decide(once, "3600000").status_code, 200);
+    const auto metrics = http_request(port, "GET", "/metrics?format=json");
+    CHECK_EQ(hm::JsonValue::parse(metrics.body).at("total_prompt_tokens").as_int(), 23);
+    backend->scoring = FaultBackend::Scoring::Late;
+    for (const auto& body : {once, decision}) {
+        backend->score_pass = 0;
+        CHECK_EQ(decide(body, "100").status_line, "HTTP/1.1 504 Gateway Timeout");
+        CHECK_EQ(backend->score_pass.load(), 1);
+    }
+    backend->score_pass = 0;
+    backend->scoring = FaultBackend::Scoring::Disconnect;
+    expect_no_response("/v1/decide", decision);
+    backend->score_pass = 0;
+    backend->scoring = FaultBackend::Scoring::Fail;
+    CHECK_EQ(http_request(port, "POST", "/v1/decide", decision).status_code, 500);
+
+    const std::string stream = R"({"model":"auto","prompt":"x","stream":true})";
+    const auto sse = http_request(port, "POST", "/v1/completions", stream);
+    CHECK_EQ(sse.status_code, 200);
+    CHECK(hm::is_valid_utf8(sse.body));
+    std::istringstream lines(sse.body);
+    std::string text;
+    for (std::string line; std::getline(lines, line);) {
+        if (!line.starts_with("data: ") || line == "data: [DONE]") continue;
+        const auto chunk = hm::JsonValue::parse(line.substr(6));
+        CHECK_EQ(chunk.at("model").as_string(), "test/model");
+        text += chunk.at("choices").as_array().at(0).at("text").as_string();
+    }
+    CHECK_EQ(text, "a€😀");
+    // The worker must close a partially written response without appending HTTP 500.
+    backend->throw_after_write = true;
+    const int fd = connect_loopback(port);
+    write_all_fd(fd, "POST /v1/completions HTTP/1.1\r\nConnection: close\r\nContent-Length: " +
+                     std::to_string(stream.size()) + "\r\n\r\n" + stream);
+    std::string wire;
+    char buf[1024];
+    for (;;) {
+        const auto n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        wire.append(buf, static_cast<size_t>(n));
+    }
+    ::close(fd);
+    CHECK(wire.starts_with("HTTP/1.1 200 OK"));
+    CHECK(wire.find("HTTP/1.1 500") == std::string::npos);
+    CHECK_EQ(http_request(port, "GET", "/health").status_code, 200);
+    backend->error_chunk = true;
+    const auto err = http_request(port, "POST", "/v1/completions", stream);
+    CHECK(err.body.find("event: error\ndata: ") != std::string::npos);
+    CHECK(err.body.find("generation failed") != std::string::npos);
+    CHECK(err.body.ends_with("data: [DONE]\n\n"));
+    for (const std::string endpoint : {"/v1/completions", "/v1/chat/completions", "/v1/messages"}) {
+        const std::string body = endpoint == "/v1/completions" ? R"({"prompt":"x"})" : msg;
+        backend->disconnect = false;
+        CHECK_EQ(http_request(port, "POST", endpoint, body).status_code, 500);
+        backend->disconnect = true;
+        expect_no_response(endpoint, body);
+        backend->error_chunk = false;
+        expect_no_response(endpoint, body);
+        backend->error_chunk = true;
+    }
+
+    server.stop();
+    logger.configure(previous);
+    std::ifstream log(path);
+    int timeout = 0, disconnected = 0, failed = 0, generation_errors = 0, generation_disconnects = 0;
+    bool wake_logged = false, unload_logged = false;
+    for (std::string line; std::getline(log, line);) {
+        const auto e = hm::JsonValue::parse(line);
+        if (!e.find("path")) continue;
+        const auto& route = e.at("path").as_string();
+        const int status = static_cast<int>(e.at("status").as_int());
+        if (route == "/v1/decide" && status >= 499) {
+            CHECK_EQ(e.at("prompt_tokens").as_int(), 23);
+            CHECK_EQ(e.at("cached_tokens").as_int(), 11);
+            if (status == 504) ++timeout;
+            if (status == 499) ++disconnected;
+            if (status == 500) ++failed;
+        }
+        if (route == "/v1/wake" && status == 200) wake_logged = e.at("detail").as_string() == "was_loaded=0";
+        if (route == "/v1/unload" && status == 200) unload_logged = e.at("detail").as_string() == "unloaded=1";
+        if ((route == "/v1/completions" || route == "/v1/chat/completions" || route == "/v1/messages") &&
+            !e.at("stream").as_bool()) {
+            CHECK_EQ(e.at("prompt_tokens").as_int(), 17);
+            CHECK_EQ(e.at("cached_tokens").as_int(), 5);
+            CHECK(status == 499 || status == 500);
+            if (status == 499) {
+                ++generation_disconnects;
+                CHECK_EQ(e.at("error").as_string(), "client_disconnected");
+            }
+            if (status == 500) ++generation_errors;
+        }
+    }
+    CHECK(wake_logged && unload_logged);
+    CHECK_EQ(timeout, 2);
+    CHECK_EQ(disconnected, 1);
+    CHECK_EQ(failed, 1);
+    CHECK_EQ(generation_errors, 3);
+    CHECK_EQ(generation_disconnects, 6);
+    std::filesystem::remove(path);
+}
+
 void test_http_server_loopback(const hm::Qwen4Tokenizer* tok) {
     std::printf("[Test 3] Live loopback HTTP/1.1 + SSE server integration tests...\n");
 
@@ -1266,6 +1524,7 @@ void test_http_server_loopback(const hm::Qwen4Tokenizer* tok) {
         auto r = http_request(port, "OPTIONS", "/v1/chat/completions");
         CHECK_EQ(r.status_code, 204);
         CHECK_EQ(r.header_lower("access-control-allow-origin"), std::string("*"));
+        CHECK(r.header_lower("access-control-allow-headers").find("X-Request-Timeout-Ms") != std::string::npos);
     }
 
     // 3b. GET /health
@@ -2052,6 +2311,7 @@ int main() {
         test_chat_template_and_parity(tok.get(), model_dir);
         test_stream_parser_and_detector_parity();
         test_http_server_loopback(tok.get());
+        test_http_failure_paths();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
         return 1;

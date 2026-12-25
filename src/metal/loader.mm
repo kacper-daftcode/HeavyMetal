@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <fcntl.h>
 #include <stdexcept>
@@ -155,6 +156,7 @@ void HmqModelLoader::load(
     @autoreleasepool {
         id<MTLDevice> device = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
         impl_->manifest = HmqManifest::load_from_file(model_dir / "manifest.json");
+        impl_->manifest.validate(model_dir);
 
         if (impl_->manifest.format_version == kHmqFormatVersionV2) {
             // HMQ v2: map weights_base.hmq + weights_delta.hmq as separate zero-copy MTLBuffers
@@ -235,11 +237,30 @@ LoadedTensor HmqModelLoader::get_tensor(const std::string& name) const {
     if (!e) {
         throw std::runtime_error("Tensor not found in HMQ manifest: " + name);
     }
-    const MappedRegion& reg = (e->file == "ple.bin")   ? impl_->ple_region
-                            : (e->file == "embed.bin") ? impl_->embed_region
-                                                       : impl_->weights_region;
+    const MappedRegion* reg_ptr = nullptr;
+    if (e->file == "ple.bin") {
+        reg_ptr = &impl_->ple_region;
+    } else if (e->file == "embed.bin") {
+        reg_ptr = &impl_->embed_region;
+    } else if ((impl_->manifest.format_version == kHmqFormatVersionV2 && e->file == "weights_base.hmq") ||
+               (impl_->manifest.format_version == kHmqFormatVersion && e->file == "weights.hmq")) {
+        reg_ptr = &impl_->weights_region;
+    } else {
+        throw std::runtime_error("Unsupported backing file for tensor: " + name + " (" + e->file + ")");
+    }
+    const MappedRegion& reg = *reg_ptr;
     if (!reg.addr) {
         throw std::runtime_error("Backing file not mapped for tensor: " + name + " (" + e->file + ")");
+    }
+    uint64_t end_data = 0;
+    if (__builtin_add_overflow(e->data_offset, e->data_bytes, &end_data) || end_data > reg.size) {
+        throw std::runtime_error("Tensor data range out of bounds: " + name);
+    }
+    if (e->sb_bytes > 0) {
+        uint64_t end_sb = 0;
+        if (__builtin_add_overflow(e->sb_offset, e->sb_bytes, &end_sb) || end_sb > reg.size) {
+            throw std::runtime_error("Tensor scale/bias range out of bounds: " + name);
+        }
     }
     const auto* base = static_cast<const uint8_t*>(reg.addr);
     LoadedTensor lt;
@@ -255,6 +276,11 @@ LoadedTensor HmqModelLoader::get_tensor(const std::string& name) const {
         if (!impl_->delta_region.addr) {
             throw std::runtime_error("Delta backing file not mapped for progressive tensor: " + name);
         }
+        uint64_t end_delta = 0;
+        if (__builtin_add_overflow(e->delta_offset, e->delta_bytes, &end_delta) ||
+            end_delta > impl_->delta_region.size) {
+            throw std::runtime_error("Tensor delta range out of bounds: " + name);
+        }
         const auto* dbase = static_cast<const uint8_t*>(impl_->delta_region.addr);
         lt.delta_cpu = dbase + e->delta_offset;
         lt.delta_mtl_buffer_raw = (__bridge void*)impl_->delta_region.mtl_buf;
@@ -266,19 +292,208 @@ LoadedTensor HmqModelLoader::get_tensor(const std::string& name) const {
 size_t HmqModelLoader::verify_tensor_gpu_vs_cpu(
     const MetalContext& ctx,
     const std::string& name,
-    size_t max_rows
+    size_t max_rows,
+    size_t start_row
 ) const {
     LoadedTensor lt = get_tensor(name);
     const auto& e = *lt.entry;
     if (!e.is_quantized()) {
         throw std::runtime_error("verify_tensor_gpu_vs_cpu requires quantized tensor: " + name);
     }
+    if (e.shape.size() < 2) {
+        throw std::runtime_error("verify_tensor_gpu_vs_cpu requires >= 2D tensor: " + name);
+    }
+
+    uint64_t numel_u64 = 0;
+    if (!e.checked_numel(numel_u64)) {
+        throw std::runtime_error("Invalid tensor shape in verify_tensor_gpu_vs_cpu: " + name);
+    }
+
+    // Dory2 ABI v2: RHT128_LM5_G128 (80 B packed codes + 2 B FP16 scale per 128 weights)
+    if (e.dtype == DType::RHT128_LM5_G128) {
+        if (e.shape.size() != 2 || e.rht_seed == 0u || !lt.mtl_buffer_raw || !lt.data_cpu || !lt.sb_cpu) {
+            throw std::runtime_error("Invalid RHT128_LM5_G128 tensor metadata/buffer for: " + name);
+        }
+        const size_t total_rows = static_cast<size_t>(e.shape[0]);
+        const size_t K = static_cast<size_t>(e.shape[1]);
+        if (K == 0 || (K % kRhtLm5GroupSize) != 0) {
+            throw std::runtime_error("RHT128_LM5_G128 K not divisible by 128: " + name);
+        }
+        if (start_row >= total_rows) {
+            throw std::out_of_range(
+                "verify_tensor_gpu_vs_cpu start_row (" + std::to_string(start_row) +
+                ") >= total_rows (" + std::to_string(total_rows) + ") for " + name);
+        }
+        if (max_rows == 0) return 0;
+
+        const size_t end_row = std::min(total_rows, start_row + max_rows);
+        const size_t rows = end_row - start_row;
+        const size_t groups_per_row = K / kRhtLm5GroupSize;
+        const size_t row_q_bytes = groups_per_row * kRhtLm5GroupBytes;
+        const size_t row_sb_bytes = groups_per_row * sizeof(uint16_t);
+        const uint64_t q_byte_off = lt.data_offset + static_cast<uint64_t>(start_row) * row_q_bytes;
+        const uint64_t sb_byte_off = lt.sb_offset + static_cast<uint64_t>(start_row) * row_sb_bytes;
+        const size_t slice_q_bytes = rows * row_q_bytes;
+        const size_t slice_sb_bytes = rows * row_sb_bytes;
+        const uint8_t* data_cpu = lt.data_cpu + static_cast<uint64_t>(start_row) * row_q_bytes;
+        const uint16_t* sc_fp16_cpu =
+            reinterpret_cast<const uint16_t*>(reinterpret_cast<const uint8_t*>(lt.sb_cpu) +
+                                              static_cast<uint64_t>(start_row) * row_sb_bytes);
+
+        size_t mismatches = 0;
+        @autoreleasepool {
+            id<MTLDevice> device = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
+            id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx.mtl_queue_raw();
+            id<MTLBuffer> backing_buf = (__bridge id<MTLBuffer>)lt.mtl_buffer_raw;
+            if ([backing_buf length] < q_byte_off + slice_q_bytes ||
+                [backing_buf length] < sb_byte_off + slice_sb_bytes) {
+                throw std::runtime_error("MTLBuffer too small for RHT128_LM5_G128 tensor: " + name);
+            }
+            const size_t blit_q_bytes = std::min<size_t>(slice_q_bytes, 65536u);
+            const size_t blit_sb_bytes = std::min<size_t>(slice_sb_bytes, 65536u);
+            id<MTLBuffer> gpu_q_buf = [device newBufferWithLength:blit_q_bytes options:MTLResourceStorageModeShared];
+            id<MTLBuffer> gpu_sb_buf = [device newBufferWithLength:blit_sb_bytes options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromBuffer:backing_buf sourceOffset:q_byte_off toBuffer:gpu_q_buf destinationOffset:0 size:blit_q_bytes];
+            [blit copyFromBuffer:backing_buf sourceOffset:sb_byte_off toBuffer:gpu_sb_buf destinationOffset:0 size:blit_sb_bytes];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                throw std::runtime_error("GPU blit verification failed on RHT128_LM5_G128 tensor: " + name);
+            }
+            if (std::memcmp([gpu_q_buf contents], data_cpu, blit_q_bytes) != 0) ++mismatches;
+            if (std::memcmp([gpu_sb_buf contents], sc_fp16_cpu, blit_sb_bytes) != 0) ++mismatches;
+        }
+
+        const size_t num_groups = rows * groups_per_row;
+        uint8_t idx[128];
+        uint8_t repacked[kRhtLm5GroupBytes];
+        float deq[128];
+        for (size_t g = 0; g < num_groups; ++g) {
+            const uint8_t* g_ptr = data_cpu + g * kRhtLm5GroupBytes;
+            const uint16_t sc = sc_fp16_cpu[g];
+            if ((sc & 0x7C00u) == 0x7C00u) {
+                ++mismatches; // Inf or NaN FP16 scale
+                continue;
+            }
+            if ((sc & 0x8000u) != 0u && (sc & 0x7FFFu) != 0u) {
+                ++mismatches; // Negative FP16 scale
+                continue;
+            }
+            unpack_rht128_lm5_group(g_ptr, idx);
+            pack_rht128_lm5_group(idx, repacked);
+            if (std::memcmp(g_ptr, repacked, kRhtLm5GroupBytes) != 0) {
+                ++mismatches;
+                continue;
+            }
+            dequantize_rht128_lm5_group_rot(g_ptr, sc, deq);
+            for (int i = 0; i < 128; ++i) {
+                if (!std::isfinite(deq[i])) {
+                    ++mismatches;
+                    break;
+                }
+            }
+        }
+        return mismatches;
+    }
+
+    // Dory2 ABI v2: AFFINE6_G64_T_INLINE (transposed K x (N/256) tiles of 208 B, inline BF16 sb)
+    if (e.dtype == DType::AFFINE6_G64_T_INLINE) {
+        if (e.shape.size() != 2 || e.sb_bytes != 0 || e.sb_offset != 0 || e.rht_seed != 0u ||
+            !lt.mtl_buffer_raw || !lt.data_cpu) {
+            throw std::runtime_error("Invalid AFFINE6_G64_T_INLINE tensor metadata/buffer for: " + name);
+        }
+        const size_t N = static_cast<size_t>(e.shape[0]);
+        const size_t K = static_cast<size_t>(e.shape[1]);
+        if (N == 0 || (N % kAffine6TInlineTileRows) != 0 || K == 0) {
+            throw std::runtime_error("AFFINE6_G64_T_INLINE N not divisible by 256: " + name);
+        }
+        if (start_row >= N) {
+            throw std::out_of_range(
+                "verify_tensor_gpu_vs_cpu start_row (" + std::to_string(start_row) +
+                ") >= total_rows (" + std::to_string(N) + ") for " + name);
+        }
+        if (max_rows == 0) return 0;
+
+        const size_t end_row = std::min(N, start_row + max_rows);
+        const size_t n_tiles = N / kAffine6TInlineTileRows;
+        const size_t tile_begin = start_row / kAffine6TInlineTileRows;
+        const size_t tile_end = std::min(n_tiles, (end_row + kAffine6TInlineTileRows - 1u) / kAffine6TInlineTileRows);
+        const size_t col_bytes = n_tiles * kAffine6TInlineTileBytes;
+
+        size_t mismatches = 0;
+        @autoreleasepool {
+            id<MTLDevice> device = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
+            id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx.mtl_queue_raw();
+            id<MTLBuffer> backing_buf = (__bridge id<MTLBuffer>)lt.mtl_buffer_raw;
+            if ([backing_buf length] < lt.data_offset + e.data_bytes) {
+                throw std::runtime_error("MTLBuffer too small for AFFINE6_G64_T_INLINE tensor: " + name);
+            }
+            const size_t sample_bytes = std::min<size_t>(static_cast<size_t>(e.data_bytes), 65536u);
+            const uint64_t tail_rel = static_cast<uint64_t>(e.data_bytes) - sample_bytes;
+            id<MTLBuffer> gpu_head_buf = [device newBufferWithLength:sample_bytes options:MTLResourceStorageModeShared];
+            id<MTLBuffer> gpu_tail_buf = [device newBufferWithLength:sample_bytes options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromBuffer:backing_buf sourceOffset:lt.data_offset toBuffer:gpu_head_buf destinationOffset:0 size:sample_bytes];
+            [blit copyFromBuffer:backing_buf sourceOffset:lt.data_offset + tail_rel toBuffer:gpu_tail_buf destinationOffset:0 size:sample_bytes];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                throw std::runtime_error("GPU blit verification failed on AFFINE6_G64_T_INLINE tensor: " + name);
+            }
+            if (std::memcmp([gpu_head_buf contents], lt.data_cpu, sample_bytes) != 0) ++mismatches;
+            if (std::memcmp([gpu_tail_buf contents], lt.data_cpu + tail_rel, sample_bytes) != 0) ++mismatches;
+        }
+
+        AffineScaleBias sb4[4];
+        bf16_t deq256[kAffine6TInlineTileRows];
+        for (size_t k = 0; k < K; ++k) {
+            const uint8_t* col_ptr = lt.data_cpu + static_cast<uint64_t>(k) * col_bytes;
+            for (size_t t = tile_begin; t < tile_end; ++t) {
+                const uint8_t* tile_ptr = col_ptr + t * kAffine6TInlineTileBytes;
+                std::memcpy(sb4, tile_ptr + 4u * kAffine6GroupBytes, sizeof(sb4));
+                bool sb_ok = true;
+                for (int g = 0; g < 4; ++g) {
+                    if ((sb4[g].scale.bits & 0x7F80u) == 0x7F80u ||
+                        (sb4[g].bias.bits & 0x7F80u) == 0x7F80u ||
+                        bf16_to_float(sb4[g].scale) < 0.0f) {
+                        sb_ok = false;
+                        break;
+                    }
+                }
+                if (!sb_ok) {
+                    ++mismatches;
+                    continue;
+                }
+                dequantize_affine6_t_inline_tile(tile_ptr, deq256);
+                for (uint32_t i = 0; i < kAffine6TInlineTileRows; ++i) {
+                    if ((deq256[i].bits & 0x7F80u) == 0x7F80u) {
+                        ++mismatches;
+                        break;
+                    }
+                }
+            }
+        }
+        return mismatches;
+    }
 
     const size_t K = static_cast<size_t>(e.shape.back());
-    const size_t total_rows = static_cast<size_t>(e.numel() / static_cast<int64_t>(K));
-    const size_t rows = std::min(total_rows, max_rows);
+    if (K == 0 || (K % kGroupSize) != 0) {
+        throw std::runtime_error("Quantized tensor K not divisible by group size: " + name);
+    }
+    const size_t total_rows = static_cast<size_t>(numel_u64 / static_cast<uint64_t>(K));
+    if (start_row >= total_rows) {
+        throw std::out_of_range(
+            "verify_tensor_gpu_vs_cpu start_row (" + std::to_string(start_row) +
+            ") >= total_rows (" + std::to_string(total_rows) + ") for " + name);
+    }
+    if (max_rows == 0) return 0;
+
     const size_t groups_per_row = K / kGroupSize;
-    const uint32_t num_groups = static_cast<uint32_t>(rows * groups_per_row);
     const size_t grp_bytes = (e.dtype == DType::RHT_LM3_G64)
                                  ? kRhtLm3GroupBytes
                                  : (e.dtype == DType::RHT_LM2_G64)
@@ -288,34 +503,68 @@ size_t HmqModelLoader::verify_tensor_gpu_vs_cpu(
                                              : ((e.dtype == DType::AFFINE4_G64 || e.is_progressive())
                                                     ? kAffine4GroupBytes
                                                     : kAffine8GroupBytes);
+    const size_t sb_elem_bytes = e.is_rht_lloydmax() ? sizeof(bf16_t) : sizeof(AffineScaleBias);
     const size_t delta_grp_bytes = (e.dtype == DType::AFFINE6_PROG_G64)
                                        ? kAffine2GroupBytes
-                                       : kAffine4GroupBytes;
+                                       : (e.is_progressive() ? kAffine4GroupBytes : 0u);
+
+    const size_t row_q_bytes = groups_per_row * grp_bytes;
+    const size_t row_sb_bytes = groups_per_row * sb_elem_bytes;
+    const size_t row_delta_bytes = groups_per_row * delta_grp_bytes;
+
+    // Align start_row down if needed so Metal setBuffer offsets satisfy uint4 (16 B) & scale (4 B) alignment.
+    size_t eff_start_row = start_row;
+    while (eff_start_row > 0 &&
+           (((lt.data_offset + eff_start_row * row_q_bytes) % 16u) != 0u ||
+            ((lt.sb_offset + eff_start_row * row_sb_bytes) % 4u) != 0u ||
+            (e.is_progressive() && ((lt.delta_offset + eff_start_row * row_delta_bytes) % 16u) != 0u))) {
+        --eff_start_row;
+    }
+    const size_t end_row = std::min(total_rows, start_row + max_rows);
+    const size_t rows = end_row - eff_start_row;
+    const uint64_t num_groups_u64 = static_cast<uint64_t>(rows) * static_cast<uint64_t>(groups_per_row);
+    if (num_groups_u64 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        throw std::runtime_error("verify_tensor_gpu_vs_cpu group count overflow on: " + name);
+    }
+    const uint32_t num_groups = static_cast<uint32_t>(num_groups_u64);
+
+    const uint64_t q_byte_off = lt.data_offset + static_cast<uint64_t>(eff_start_row) * row_q_bytes;
+    const uint64_t sb_byte_off = lt.sb_offset + static_cast<uint64_t>(eff_start_row) * row_sb_bytes;
+    const uint64_t delta_byte_off = e.is_progressive()
+                                        ? (lt.delta_offset + static_cast<uint64_t>(eff_start_row) * row_delta_bytes)
+                                        : 0u;
+    const uint8_t* data_cpu = lt.data_cpu + static_cast<uint64_t>(eff_start_row) * row_q_bytes;
+    const uint8_t* sb_cpu_raw = reinterpret_cast<const uint8_t*>(lt.sb_cpu) +
+                                static_cast<uint64_t>(eff_start_row) * row_sb_bytes;
+    const AffineScaleBias* sb_cpu = reinterpret_cast<const AffineScaleBias*>(sb_cpu_raw);
+    const bf16_t* sc_bf16_cpu = reinterpret_cast<const bf16_t*>(sb_cpu_raw);
+    const uint8_t* delta_cpu = e.is_progressive()
+                                   ? (lt.delta_cpu + static_cast<uint64_t>(eff_start_row) * row_delta_bytes)
+                                   : nullptr;
 
     // CPU reference dequantization
     std::vector<bf16_t> cpu_out(rows * K);
-    const auto* sc_bf16_cpu = reinterpret_cast<const bf16_t*>(lt.sb_cpu);
     for (size_t g = 0; g < num_groups; ++g) {
         if (e.dtype == DType::RHT_LM3_G64) {
             float tmp[64];
-            dequantize_rht_lm3_group_rot(lt.data_cpu + g * grp_bytes, sc_bf16_cpu[g], tmp);
+            dequantize_rht_lm3_group_rot(data_cpu + g * grp_bytes, sc_bf16_cpu[g], tmp);
             for (int i = 0; i < 64; ++i) cpu_out[g * kGroupSize + i] = float_to_bf16_rne(tmp[i]);
         } else if (e.dtype == DType::RHT_LM2_G64) {
             float tmp[64];
-            dequantize_rht_lm2_group_rot(lt.data_cpu + g * grp_bytes, sc_bf16_cpu[g], tmp);
+            dequantize_rht_lm2_group_rot(data_cpu + g * grp_bytes, sc_bf16_cpu[g], tmp);
             for (int i = 0; i < 64; ++i) cpu_out[g * kGroupSize + i] = float_to_bf16_rne(tmp[i]);
         } else if (e.dtype == DType::AFFINE4_G64) {
-            dequantize_affine4_group(lt.data_cpu + g * grp_bytes, lt.sb_cpu[g], cpu_out.data() + g * kGroupSize);
+            dequantize_affine4_group(data_cpu + g * grp_bytes, sb_cpu[g], cpu_out.data() + g * kGroupSize);
         } else if (e.dtype == DType::AFFINE6_G64) {
-            dequantize_affine6_group(lt.data_cpu + g * grp_bytes, lt.sb_cpu[g], cpu_out.data() + g * kGroupSize);
+            dequantize_affine6_group(data_cpu + g * grp_bytes, sb_cpu[g], cpu_out.data() + g * kGroupSize);
         } else if (e.dtype == DType::AFFINE8_G64) {
-            dequantize_affine8_group(lt.data_cpu + g * grp_bytes, lt.sb_cpu[g], cpu_out.data() + g * kGroupSize);
+            dequantize_affine8_group(data_cpu + g * grp_bytes, sb_cpu[g], cpu_out.data() + g * kGroupSize);
         } else if (e.dtype == DType::AFFINE6_PROG_G64) {
-            dequantize_affine6_prog_full(lt.data_cpu + g * grp_bytes, lt.delta_cpu + g * delta_grp_bytes,
-                                         lt.sb_cpu[g], cpu_out.data() + g * kGroupSize);
+            dequantize_affine6_prog_full(data_cpu + g * grp_bytes, delta_cpu + g * delta_grp_bytes,
+                                         sb_cpu[g], cpu_out.data() + g * kGroupSize);
         } else {
-            dequantize_affine8_prog_full(lt.data_cpu + g * grp_bytes, lt.delta_cpu + g * delta_grp_bytes,
-                                         lt.sb_cpu[g], cpu_out.data() + g * kGroupSize);
+            dequantize_affine8_prog_full(data_cpu + g * grp_bytes, delta_cpu + g * delta_grp_bytes,
+                                         sb_cpu[g], cpu_out.data() + g * kGroupSize);
         }
     }
 
@@ -343,14 +592,14 @@ size_t HmqModelLoader::verify_tensor_gpu_vs_cpu(
         [enc setComputePipelineState:pso];
         if (e.is_progressive()) {
             id<MTLBuffer> delta_buf = (__bridge id<MTLBuffer>)lt.delta_mtl_buffer_raw;
-            [enc setBuffer:backing_buf offset:lt.data_offset atIndex:0];
-            [enc setBuffer:delta_buf offset:lt.delta_offset atIndex:1];
-            [enc setBuffer:backing_buf offset:lt.sb_offset atIndex:2];
+            [enc setBuffer:backing_buf offset:q_byte_off atIndex:0];
+            [enc setBuffer:delta_buf offset:delta_byte_off atIndex:1];
+            [enc setBuffer:backing_buf offset:sb_byte_off atIndex:2];
             [enc setBuffer:out_buf offset:0 atIndex:3];
             [enc setBytes:&num_groups length:sizeof(num_groups) atIndex:4];
         } else {
-            [enc setBuffer:backing_buf offset:lt.data_offset atIndex:0];
-            [enc setBuffer:backing_buf offset:lt.sb_offset atIndex:1];
+            [enc setBuffer:backing_buf offset:q_byte_off atIndex:0];
+            [enc setBuffer:backing_buf offset:sb_byte_off atIndex:1];
             [enc setBuffer:out_buf offset:0 atIndex:2];
             [enc setBytes:&num_groups length:sizeof(num_groups) atIndex:3];
         }

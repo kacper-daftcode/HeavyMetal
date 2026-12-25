@@ -66,6 +66,18 @@ Hash256 compute_image_hash(std::span<const uint8_t> image_bytes,
 //    Lite -> BLAKE3("HM_PROFILE_LITE_V1")
 Hash256 compute_profile_root_hash(ModelProfile profile) noexcept;
 
+// 5. Dory 2.0 domain root hash isolating prefix trees & GDP anchors across
+//    (num_loops, kv_mode, kv_quant):
+//    BLAKE3("HM_DORY2_PREFIX_V1" || num_loops || kv_mode || kv_quant)
+//    kv_mode:  0 = per_loop, 1 = last_loop (matches Dory2KvMode)
+//    kv_quant: 0 = bf16,     1 = q8_0_g64  (matches DoryKvQuant)
+Hash256 compute_dory2_root_hash(uint8_t num_loops,
+                                uint8_t kv_mode = 0,
+                                uint8_t kv_quant = 0) noexcept;
+Hash256 compute_dory2_root_hash(uint8_t num_loops,
+                                std::string_view kv_mode,
+                                std::string_view kv_quant = "bf16") noexcept;
+
 // Zero-copy storage bridge keeping PrefixCache 100% pure C++20 in hm_core while
 // reading/writing directly to Metal 4.1 unified-memory TrellisKvPool MTLBuffer slots.
 class KvPageStorageAdapter {
@@ -80,8 +92,8 @@ public:
 
     // Optional zero-copy direct unified-memory host pointer (e.g. MTLBuffer.contents + stride * id).
     // Returns nullptr if direct pointer access is unavailable.
-    virtual uint8_t* direct_page_ptr(uint32_t page_id) noexcept { return nullptr; }
-    virtual const uint8_t* direct_page_ptr(uint32_t page_id) const noexcept { return nullptr; }
+    virtual uint8_t* direct_page_ptr(uint32_t /*page_id*/) noexcept { return nullptr; }
+    virtual const uint8_t* direct_page_ptr(uint32_t /*page_id*/) const noexcept { return nullptr; }
 };
 
 // Built-in 16 KiB-aligned unified/host RAM KvPageStorageAdapter for CPU workflows and tests.
@@ -153,6 +165,12 @@ struct GdnAnchor {
     std::shared_ptr<const std::vector<uint8_t>> state_blob;
     int32_t ref_count = 0;
     bool pinned = false;
+    // L1-only anchor (saved with write_l2=false). Lives in its own small LRU pool so
+    // short-lived /v1/decide traffic never evicts persistent chat anchors.
+    bool ephemeral = false;
+    // Ancestor KV page hashes recorded at save time so orphan-subtree conflict detection still
+    // protects ancestors even if an intermediate leaf page is evicted from L1.
+    std::vector<Hash256> ancestor_page_hashes;
     uint64_t last_access_tick = 0;
 };
 
@@ -218,7 +236,9 @@ struct PrefixCacheConfig {
     // L1 Unified RAM Radix cache settings
     uint32_t max_l1_pages = 4096;                         // Pre-allocated TrellisKvPool capacity
     size_t kv_page_bytes = kDefaultKvPageBytes;           // Raw byte size of each 64-token KV page
-    uint32_t gdn_snapshot_budget = 64;                    // Max live GDN anchors in L1 RAM
+    // Max live persistent GDN anchors in L1 RAM. L1-only (ephemeral) anchors use a separate pool of
+    // clamp(gdn_snapshot_budget / 4, 2, 8) entries (never more than gdn_snapshot_budget).
+    uint32_t gdn_snapshot_budget = 64;
     uint32_t anchor_interval = kDefaultGdnAnchorInterval; // Auto-anchor interval (tokens, multiple of 64)
     uint32_t min_turn_anchor_seq_len = 0;                 // Minimum seq_len for turn-boundary anchors (0 = all multiples of 64)
     uint32_t image_cache_budget = 256;                    // Max L1 cached Vision embedding blobs
@@ -275,6 +295,10 @@ public:
     // `tokens` must cover `page_ids.size() * kKvPageTokens` tokens starting at `start_token_offset`.
     // With verify_duplicates, check overlapping pages before publishing any
     // part of the batch. L1 compares bytes and L2 uses the stored CRC32C.
+    // A conflicting page is replaced together with all of its descendants when none of
+    // them is anchored, pinned or referenced; otherwise the batch is rejected.
+    // With write_l2=false new pages stay in L1. They reach L2 only if a later anchor on
+    // the same chain is persisted (see save_anchor / promote_prefix_to_l2).
     CommitPagesResult commit_pages(const Hash256& parent_hash,
                                    uint32_t start_token_offset,
                                    std::span<const int32_t> tokens,
@@ -282,7 +306,8 @@ public:
                                    std::span<const VisionSpan> vision_spans = {},
                                    bool keep_ref = false,
                                    bool pin = false,
-                                   bool verify_duplicates = false);
+                                   bool verify_duplicates = false,
+                                   bool write_l2 = true);
 
     // Convenience overload for committing a single 64-token page.
     Hash256 commit_page(const Hash256& parent_hash,
@@ -291,43 +316,61 @@ public:
                         uint32_t page_id,
                         std::span<const VisionSpan> vision_spans = {},
                         bool keep_ref = false,
-                        bool pin = false);
+                        bool pin = false,
+                        bool write_l2 = true);
 
     // GDN recurrent state anchor policy & management.
+    // should_anchor() gates L2 persistence (honors min_turn_anchor_seq_len);
+    // should_anchor_l1() gates L1 capture and accepts any page-aligned boundary.
     bool should_anchor(uint32_t seq_len, bool is_turn_or_tool_boundary = false) const noexcept;
+    bool should_anchor_l1(uint32_t seq_len, bool is_turn_or_tool_boundary) const noexcept;
+
+    // Save an anchor in L1 and, with write_l2=true, in L2. Before the anchor is queued for L2,
+    // every page of its chain that L2 lacks is queued from L1. If any page is unavailable or
+    // the queue is full the anchor stays in L1, so L2 never holds an unusable anchor.
 
     Hash256 save_anchor(const Hash256& page_hash,
                         uint32_t seq_len,
                         std::shared_ptr<const std::vector<uint8_t>> state_blob,
-                        bool pin = false);
+                        bool pin = false,
+                        bool write_l2 = true);
     Hash256 save_anchor(const Hash256& page_hash,
                         uint32_t seq_len,
                         std::vector<uint8_t>&& state_blob,
-                        bool pin = false);
+                        bool pin = false,
+                        bool write_l2 = true);
     Hash256 save_anchor(const Hash256& page_hash,
                         uint32_t seq_len,
                         std::span<const uint8_t> state_blob,
-                        bool pin = false);
+                        bool pin = false,
+                        bool write_l2 = true);
 
     // Aliases matching runtime naming.
     Hash256 commit_anchor(const Hash256& page_hash,
                           uint32_t seq_len,
                           std::shared_ptr<const std::vector<uint8_t>> state_blob,
-                          bool pin = false) {
-        return save_anchor(page_hash, seq_len, std::move(state_blob), pin);
+                          bool pin = false,
+                          bool write_l2 = true) {
+        return save_anchor(page_hash, seq_len, std::move(state_blob), pin, write_l2);
     }
     Hash256 commit_anchor(const Hash256& page_hash,
                           uint32_t seq_len,
                           std::vector<uint8_t>&& state_blob,
-                          bool pin = false) {
-        return save_anchor(page_hash, seq_len, std::move(state_blob), pin);
+                          bool pin = false,
+                          bool write_l2 = true) {
+        return save_anchor(page_hash, seq_len, std::move(state_blob), pin, write_l2);
     }
     Hash256 commit_anchor(const Hash256& page_hash,
                           uint32_t seq_len,
                           std::span<const uint8_t> state_blob,
-                          bool pin = false) {
-        return save_anchor(page_hash, seq_len, state_blob, pin);
+                          bool pin = false,
+                          bool write_l2 = true) {
+        return save_anchor(page_hash, seq_len, state_blob, pin, write_l2);
     }
+
+    // Persist an existing L1 anchor and its page chain to L2 (no-op when the anchor is not in L1,
+    // is already persisted, or should_anchor(seq_len, true) rejects it).
+    void promote_prefix_to_l2(const Hash256& page_hash, uint32_t seq_len);
 
     // Retrieve a GDN anchor blob (L1 hit or transparent L2 -> L1 promotion).
     std::shared_ptr<const std::vector<uint8_t>> get_anchor(const Hash256& anchor_hash);
@@ -377,6 +420,7 @@ private:
         bool pinned = false;
         uint64_t last_access_tick = 0;
         uint32_t child_count = 0;
+        bool l2_queued = false; // An async L2 write holding +1 ref_count is in flight
     };
 
     struct L1ImageEntry {
@@ -396,6 +440,19 @@ private:
     void erase_evictable_leaf_locked(const L1PageNode& node);
     bool evict_one_l1_page_locked();
     void evict_l1_anchors_if_needed_locked();
+    bool enqueue_l2_page_locked(L1PageNode& node, uint64_t tick);
+    bool verify_l2_chain_locked(const Hash256& page_hash, uint32_t seq_len) const;
+    bool enqueue_l2_chain_locked(const Hash256& page_hash, uint32_t seq_len, uint64_t tick);
+    bool enqueue_l2_anchor_locked(const Hash256& anchor_hash, const Hash256& page_hash,
+                                  uint32_t seq_len,
+                                  std::shared_ptr<const std::vector<uint8_t>> state_blob,
+                                  bool pin, uint64_t tick);
+    bool collect_orphan_subtree_locked(const Hash256& root_page, uint32_t root_token_offset,
+                                       std::unordered_set<Hash256>& subtree) const;
+    std::vector<Hash256> collect_ancestor_hashes_locked(const Hash256& leaf_page, uint32_t seq_len) const;
+    void remove_subtree_locked(const std::unordered_set<Hash256>& subtree);
+    void refresh_l2_recency_locked(std::span<const Hash256> page_hashes,
+                                   const Hash256& anchor_hash, uint64_t tick);
     std::optional<uint32_t> acquire_page_id_locked(std::unique_lock<std::mutex>& lk);
     void release_page_hash_locked(const Hash256& page_hash);
 
@@ -430,6 +487,7 @@ private:
     size_t inflight_l2_page_writes_ = 0;
     uint64_t l1_evictions_ = 0;
     uint64_t l1_anchor_evictions_ = 0;
+    uint32_t l1_hits_since_l2_dirty_ = 0;
 
     // L2 Persistent NVMe Store (async write-through worker + parallel F_NOCACHE read pool)
     std::unique_ptr<L2Store> l2_;

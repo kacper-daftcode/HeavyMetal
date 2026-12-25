@@ -13,6 +13,8 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -130,6 +132,13 @@ PowerSnapshot query_os_power_snapshot(bool sleep_assertion_active) noexcept {
     return snap;
 }
 
+// Identifies the sleep notification whose callback is running on this thread.
+struct SleepCallbackContext {
+    const void* owner = nullptr;
+    uint64_t generation = 0;
+};
+thread_local SleepCallbackContext t_sleep_ctx;
+
 } // namespace
 
 struct PowerMonitor::Impl {
@@ -169,12 +178,16 @@ struct PowerMonitor::Impl {
     bool assertion_held = false;
     std::atomic<bool> sleep_assertion_active{false};
 
+    // Held for a whole state notification (snapshot, policy and callback) so the IOKit and
+    // Foundation threads cannot deliver policies out of order. Acquired before state_mu.
+    std::mutex notify_mu;
+
     // Last observed snapshot for deduplication & transition logging.
     mutable std::mutex state_mu;
     PowerSnapshot last_snapshot{};
     bool has_last_snapshot = false;
 
-    // User callbacks (copied under callback_mu and invoked without holding any lock).
+    // User callbacks (copied under callback_mu, which is released before they are invoked).
     mutable std::mutex callback_mu;
     SleepCallback on_will_sleep;
     WakeCallback on_did_wake;
@@ -182,6 +195,22 @@ struct PowerMonitor::Impl {
 
     // Timeout budget for on_will_sleep before calling IOAllowPowerChange.
     std::atomic<uint32_t> sleep_callback_timeout_ms{5000};
+
+    // Bumped on wake and stop; a sleep callback launched under an older value is cancelled.
+    std::atomic<uint64_t> sleep_generation{0};
+
+    // Sleep callbacks run on owned threads that stop() joins, including those that timed out.
+    struct SleepWaitState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+    };
+    struct SleepWorker {
+        std::thread thread;
+        std::shared_ptr<SleepWaitState> state;
+    };
+    std::mutex sleep_workers_mu;
+    std::list<SleepWorker> sleep_workers;
 
     explicit Impl(const PowerPolicyConfig& initial_cfg) : cfg(initial_cfg) {}
 
@@ -251,6 +280,7 @@ struct PowerMonitor::Impl {
     }
 
     void handle_state_notification(const char* source, bool force_callback) {
+        std::lock_guard<std::mutex> nlk(notify_mu);
         if (stop_requested.load(std::memory_order_acquire)) return;
 
         const PowerSnapshot snap = snapshot();
@@ -319,73 +349,154 @@ struct PowerMonitor::Impl {
         }
     }
 
-    void invoke_sleep_callback_safely() {
-        SleepCallback cb;
+    void run_sleep_callback(const SleepCallback& fn, uint64_t generation) noexcept {
+        const SleepCallbackContext prev = t_sleep_ctx;
+        t_sleep_ctx = SleepCallbackContext{this, generation};
+        try {
+            fn();
+        } catch (const std::exception& e) {
+            log_error_nothrow("on_will_sleep callback threw: ", e.what());
+        } catch (...) {
+            log_error_nothrow("on_will_sleep callback threw unknown exception", "");
+        }
+        t_sleep_ctx = prev;
+    }
+
+    static void log_error_nothrow(const char* what, const char* detail) noexcept {
+        try {
+            log_error("power", std::string(what) + detail);
+        } catch (...) {
+        }
+    }
+
+    void reap_finished_sleep_workers_locked() {
+        for (auto it = sleep_workers.begin(); it != sleep_workers.end();) {
+            bool done = false;
+            {
+                std::lock_guard<std::mutex> lk(it->state->mu);
+                done = it->state->done;
+            }
+            if (done) {
+                it->thread.join();
+                it = sleep_workers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void join_all_sleep_workers() {
+        std::list<SleepWorker> pending;
+        {
+            std::lock_guard<std::mutex> lk(sleep_workers_mu);
+            pending.swap(sleep_workers);
+        }
+        for (auto& w : pending) {
+            if (w.thread.joinable()) w.thread.join();
+        }
+    }
+
+    // Runs on_will_sleep within its timeout budget. Never throws, so the caller can always
+    // acknowledge the sleep notification.
+    void invoke_sleep_callback_safely() noexcept {
+        try {
+            const uint64_t generation = sleep_generation.load(std::memory_order_acquire);
+            SleepCallback cb;
+            {
+                std::lock_guard<std::mutex> lk(callback_mu);
+                cb = on_will_sleep;
+            }
+            if (!cb) return;
+
+            const uint32_t timeout_ms = sleep_callback_timeout_ms.load(std::memory_order_acquire);
+            if (timeout_ms == 0) {
+                run_sleep_callback(cb, generation);
+                return;
+            }
+
+            auto ws = std::make_shared<SleepWaitState>();
+            {
+                std::lock_guard<std::mutex> lk(sleep_workers_mu);
+                reap_finished_sleep_workers_locked();
+                // Insert the node first: once the thread starts, nothing may throw before it is owned.
+                sleep_workers.push_back(SleepWorker{std::thread{}, ws});
+                try {
+                    sleep_workers.back().thread =
+                        std::thread([this, fn = std::move(cb), ws, generation] {
+                            run_sleep_callback(fn, generation);
+                            {
+                                std::lock_guard<std::mutex> wlk(ws->mu);
+                                ws->done = true;
+                            }
+                            ws->cv.notify_all();
+                        });
+                } catch (...) {
+                    sleep_workers.pop_back();
+                    throw;
+                }
+            }
+
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+            bool finished = false;
+            {
+                std::unique_lock<std::mutex> lk(ws->mu);
+                while (!ws->done && !stop_requested.load(std::memory_order_acquire)) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= deadline) break;
+                    const auto remaining = deadline - now;
+                    const auto slice = std::min(
+                        remaining,
+                        std::chrono::steady_clock::duration(std::chrono::milliseconds(50)));
+                    ws->cv.wait_for(lk, slice, [&ws] { return ws->done; });
+                }
+                finished = ws->done;
+            }
+
+            if (finished) {
+                std::lock_guard<std::mutex> lk(sleep_workers_mu);
+                reap_finished_sleep_workers_locked();
+            } else {
+                // The worker stays in sleep_workers and is joined by a later sleep or by stop().
+                log_warn("power",
+                         "on_will_sleep callback exceeded " + std::to_string(timeout_ms) +
+                             " ms budget (or monitor stopping); acknowledging system sleep");
+            }
+        } catch (const std::exception& e) {
+            log_error_nothrow("Could not run on_will_sleep callback: ", e.what());
+        } catch (...) {
+            log_error_nothrow("Could not run on_will_sleep callback", "");
+        }
+    }
+
+    void handle_will_sleep() noexcept {
+        try {
+            log_info("power", "macOS system will sleep — running sleep callback");
+        } catch (...) {
+        }
+        invoke_sleep_callback_safely();
+    }
+
+    void handle_did_wake() {
+        // Cancel a sleep callback that outlived its budget before anything else runs.
+        sleep_generation.fetch_add(1, std::memory_order_acq_rel);
+        log_info("power", "macOS system woke from sleep — running wake callback");
+        WakeCallback cb;
         {
             std::lock_guard<std::mutex> lk(callback_mu);
-            cb = on_will_sleep;
+            cb = on_did_wake;
         }
-        if (!cb) return;
-
-        const uint32_t timeout_ms = sleep_callback_timeout_ms.load(std::memory_order_acquire);
-        if (timeout_ms == 0) {
+        if (cb) {
             try {
                 cb();
             } catch (const std::exception& e) {
-                log_error("power", std::string("on_will_sleep callback threw: ") + e.what());
+                log_error("power", std::string("on_did_wake callback threw: ") + e.what());
             } catch (...) {
-                log_error("power", "on_will_sleep callback threw unknown exception");
+                log_error("power", "on_did_wake callback threw unknown exception");
             }
-            return;
         }
-
-        struct WaitState {
-            std::mutex mu;
-            std::condition_variable cv;
-            bool done = false;
-        };
-        auto ws = std::make_shared<WaitState>();
-
-        std::thread worker([fn = std::move(cb), ws]() mutable {
-            try {
-                fn();
-            } catch (const std::exception& e) {
-                log_error("power", std::string("on_will_sleep callback threw: ") + e.what());
-            } catch (...) {
-                log_error("power", "on_will_sleep callback threw unknown exception");
-            }
-            {
-                std::lock_guard<std::mutex> lk(ws->mu);
-                ws->done = true;
-            }
-            ws->cv.notify_all();
-        });
-
-        const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-        bool finished = false;
-        {
-            std::unique_lock<std::mutex> lk(ws->mu);
-            while (!ws->done && !stop_requested.load(std::memory_order_acquire)) {
-                const auto now = std::chrono::steady_clock::now();
-                if (now >= deadline) break;
-                const auto remaining = deadline - now;
-                const auto slice = std::min(
-                    remaining,
-                    std::chrono::steady_clock::duration(std::chrono::milliseconds(50)));
-                ws->cv.wait_for(lk, slice, [&ws] { return ws->done; });
-            }
-            finished = ws->done;
-        }
-
-        if (finished) {
-            worker.join();
-        } else {
-            log_warn("power",
-                     "on_will_sleep callback exceeded " + std::to_string(timeout_ms) +
-                         " ms budget (or monitor stopping); acknowledging system sleep");
-            worker.detach();
-        }
+        // Re-check power/thermal state in case power adapter changed while asleep.
+        handle_state_notification("wake", false);
     }
 
     void handle_iokit_power_message(uint32_t message_type, void* message_argument) {
@@ -398,8 +509,7 @@ struct PowerMonitor::Impl {
                 break;
 
             case kIOMessageSystemWillSleep:
-                log_info("power", "macOS system will sleep — running sleep callback");
-                invoke_sleep_callback_safely();
+                handle_will_sleep();
                 IOAllowPowerChange(root_port, notification_id);
                 break;
 
@@ -407,26 +517,9 @@ struct PowerMonitor::Impl {
                 log_debug("power", "macOS system sleep cancelled (kIOMessageSystemWillNotSleep)");
                 break;
 
-            case kIOMessageSystemHasPoweredOn: {
-                log_info("power", "macOS system woke from sleep — running wake callback");
-                WakeCallback cb;
-                {
-                    std::lock_guard<std::mutex> lk(callback_mu);
-                    cb = on_did_wake;
-                }
-                if (cb) {
-                    try {
-                        cb();
-                    } catch (const std::exception& e) {
-                        log_error("power", std::string("on_did_wake callback threw: ") + e.what());
-                    } catch (...) {
-                        log_error("power", "on_did_wake callback threw unknown exception");
-                    }
-                }
-                // Re-check power/thermal state in case power adapter changed while asleep.
-                handle_state_notification("wake", false);
+            case kIOMessageSystemHasPoweredOn:
+                handle_did_wake();
                 break;
-            }
 
             default:
                 break;
@@ -445,13 +538,25 @@ struct PowerMonitor::Impl {
     ) {
         auto* self = static_cast<Impl*>(refcon);
         if (!self) return;
-        self->handle_iokit_power_message(message_type, message_argument);
+        try {
+            self->handle_iokit_power_message(message_type, message_argument);
+        } catch (const std::exception& e) {
+            log_error_nothrow("Power message handler threw: ", e.what());
+        } catch (...) {
+            log_error_nothrow("Power message handler threw unknown exception", "");
+        }
     }
 
     static void iops_change_callback(void* context) {
         auto* self = static_cast<Impl*>(context);
         if (!self) return;
-        self->handle_state_notification("power_source", false);
+        try {
+            self->handle_state_notification("power_source", false);
+        } catch (const std::exception& e) {
+            log_error_nothrow("Power source handler threw: ", e.what());
+        } catch (...) {
+            log_error_nothrow("Power source handler threw unknown exception", "");
+        }
     }
 
     void runloop_main() {
@@ -615,10 +720,14 @@ struct PowerMonitor::Impl {
     void stop() {
         std::lock_guard<std::mutex> lk(lifecycle_mu);
         if (!running.load(std::memory_order_acquire) && !runloop_thread.joinable()) {
+            // simulate_will_sleep() can leave a worker behind without start().
+            sleep_generation.fetch_add(1, std::memory_order_acq_rel);
+            join_all_sleep_workers();
             return;
         }
 
         stop_requested.store(true, std::memory_order_release);
+        sleep_generation.fetch_add(1, std::memory_order_acq_rel);
         if (observer_alive) {
             observer_alive->store(false, std::memory_order_release);
         }
@@ -656,6 +765,8 @@ struct PowerMonitor::Impl {
         if (runloop_thread.joinable()) {
             runloop_thread.join();
         }
+        // The run loop has exited, so no new sleep worker can appear.
+        join_all_sleep_workers();
 
         running.store(false, std::memory_order_release);
     }
@@ -832,6 +943,21 @@ bool PowerMonitor::is_sleep_assertion_active() const noexcept {
 
 void PowerMonitor::set_sleep_callback_timeout_ms(uint32_t timeout_ms) noexcept {
     impl_->sleep_callback_timeout_ms.store(timeout_ms, std::memory_order_release);
+}
+
+bool PowerMonitor::is_sleep_cancelled() const noexcept {
+    if (t_sleep_ctx.owner == impl_.get()) {
+        return impl_->sleep_generation.load(std::memory_order_acquire) != t_sleep_ctx.generation;
+    }
+    return impl_->stop_requested.load(std::memory_order_acquire);
+}
+
+void PowerMonitor::simulate_will_sleep() {
+    impl_->handle_will_sleep();
+}
+
+void PowerMonitor::simulate_did_wake() {
+    impl_->handle_did_wake();
 }
 
 } // namespace hm

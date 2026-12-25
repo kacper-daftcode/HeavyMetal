@@ -664,6 +664,56 @@ Hash256 compute_profile_root_hash(ModelProfile profile) noexcept {
     return kLiteRoot;
 }
 
+Hash256 compute_dory2_root_hash(uint8_t num_loops,
+                                uint8_t kv_mode,
+                                uint8_t kv_quant) noexcept {
+    Blake3Hasher h;
+    static constexpr std::string_view kDomain = "HM_DORY2_PREFIX_V1";
+    h.update(kDomain.data(), kDomain.size());
+    const uint8_t payload[3] = {num_loops, kv_mode, kv_quant};
+    h.update(payload, sizeof(payload));
+    return h.finalize();
+}
+
+Hash256 compute_dory2_root_hash(uint8_t num_loops,
+                                std::string_view kv_mode,
+                                std::string_view kv_quant) noexcept {
+    uint8_t mode_code = 0;
+    bool mode_known = false;
+    if (kv_mode.empty() || kv_mode == "per_loop" || kv_mode == "per-loop") {
+        mode_code = 0;
+        mode_known = true;
+    } else if (kv_mode == "last_loop" || kv_mode == "last-loop") {
+        mode_code = 1;
+        mode_known = true;
+    }
+
+    uint8_t quant_code = 0;
+    bool quant_known = false;
+    if (kv_quant.empty() || kv_quant == "bf16" || kv_quant == "BF16") {
+        quant_code = 0;
+        quant_known = true;
+    } else if (kv_quant == "q8_0" || kv_quant == "q8_0_g64" ||
+               kv_quant == "Q8_0" || kv_quant == "Q8_0_G64") {
+        quant_code = 1;
+        quant_known = true;
+    }
+
+    if (mode_known && quant_known) {
+        return compute_dory2_root_hash(num_loops, mode_code, quant_code);
+    }
+
+    Blake3Hasher h;
+    static constexpr std::string_view kCustomDomain = "HM_DORY2_PREFIX_RAW_V1";
+    h.update(kCustomDomain.data(), kCustomDomain.size());
+    h.update(&num_loops, 1);
+    h.update_u64_le(static_cast<uint64_t>(kv_mode.size()));
+    if (!kv_mode.empty()) h.update(kv_mode.data(), kv_mode.size());
+    h.update_u64_le(static_cast<uint64_t>(kv_quant.size()));
+    if (!kv_quant.empty()) h.update(kv_quant.data(), kv_quant.size());
+    return h.finalize();
+}
+
 // -----------------------------------------------------------------------------
 // MemoryKvPageStorage
 // -----------------------------------------------------------------------------
@@ -754,6 +804,7 @@ struct L2KvEntry {
     uint64_t file_offset = 0;
     uint32_t payload_bytes = 0;
     uint32_t slot_bytes = 0;
+    uint64_t created_tick = 0;
     uint64_t last_access_tick = 0;
     uint32_t crc32c = 0;
     bool pinned = false;
@@ -847,6 +898,8 @@ struct PrefixCache::L2Store {
     uint32_t next_segment_id = 0;
     uint64_t physical_bytes = 0;
     uint64_t anchor_physical_bytes = 0;
+    // anchor_hash -> page_hash for anchor writes that are queued or in progress
+    std::unordered_map<Hash256, Hash256> queued_anchors;
 
     // Telemetry counters (protected by owner.mu_)
     uint64_t evictions = 0;
@@ -1005,6 +1058,24 @@ struct PrefixCache::L2Store {
         return true;
     }
 
+    // Drop a page from the index and its segment's live counts. The slot on disk becomes dead
+    // space until the segment is retired. The stale hash left in page_hashes is harmless: segment
+    // retirement only erases pages whose segment_id still matches.
+    void erase_page_entry_locked(std::unordered_map<Hash256, L2KvEntry>::iterator it) {
+        const L2KvEntry removed = it->second;
+        pages.erase(it);
+        auto sit = segments.find(removed.segment_id);
+        if (sit != segments.end()) {
+            auto& seg = sit->second;
+            seg.live_bytes = (seg.live_bytes >= removed.slot_bytes)
+                                 ? (seg.live_bytes - removed.slot_bytes)
+                                 : 0;
+            if (seg.live_entries > 0) --seg.live_entries;
+            if (removed.pinned && seg.pinned_count > 0) --seg.pinned_count;
+        }
+        index_dirty.store(true, std::memory_order_release);
+    }
+
     void prune_failed_kv_page_locked(const L2KvEntry& expected, RestoreFailReason reason) {
         auto it = pages.find(expected.page_hash);
         if (it == pages.end()) {
@@ -1019,18 +1090,7 @@ struct PrefixCache::L2Store {
         if (reason != RestoreFailReason::Missing) {
             ++corruption_events;
         }
-        const L2KvEntry removed = it->second;
-        pages.erase(it);
-        auto sit = segments.find(removed.segment_id);
-        if (sit != segments.end()) {
-            auto& seg = sit->second;
-            seg.live_bytes = (seg.live_bytes >= removed.slot_bytes)
-                                 ? (seg.live_bytes - removed.slot_bytes)
-                                 : 0;
-            if (seg.live_entries > 0) --seg.live_entries;
-            if (removed.pinned && seg.pinned_count > 0) --seg.pinned_count;
-        }
-        index_dirty.store(true, std::memory_order_release);
+        erase_page_entry_locked(it);
     }
 
     void prune_failed_anchor_locked(const Hash256& anchor_hash,
@@ -1200,6 +1260,8 @@ struct PrefixCache::L2Store {
         }
 
         // Scan segments directory for any unindexed tail records (crash recovery) or full rebuild.
+        std::unordered_map<uint32_t, uint64_t> validated_tail;
+        std::unordered_set<uint32_t> scan_io_errors;
         std::error_code ec;
         for (const auto& ent : std::filesystem::directory_iterator(segments_dir, ec)) {
             if (!ent.is_regular_file()) continue;
@@ -1208,10 +1270,16 @@ struct PrefixCache::L2Store {
             if (seg_id >= next_segment_id) next_segment_id = seg_id + 1;
 
             const uint64_t fsize = ent.file_size(ec);
-            if (ec) continue;
+            if (ec) {
+                scan_io_errors.insert(seg_id);
+                continue;
+            }
             const uint64_t start_off = loaded_index ? indexed_seg_tail[seg_id] : 0;
+            validated_tail[seg_id] = start_off;
             if (fsize >= kv_slot_bytes && start_off <= fsize - kv_slot_bytes) {
-                recover_segment_tail(seg_id, ent.path(), start_off, fsize);
+                const TailScanResult scan = recover_segment_tail(seg_id, ent.path(), start_off, fsize, loaded_index);
+                validated_tail[seg_id] = scan.valid_tail;
+                if (scan.io_error) scan_io_errors.insert(seg_id);
             }
             if (segments.find(seg_id) != segments.end()) {
                 segments[seg_id].file_bytes = fsize;
@@ -1242,6 +1310,10 @@ struct PrefixCache::L2Store {
             recover_image_file(ihash, ent.path());
         }
 
+        // Prune orphaned unanchored descendants left behind when an ancestor was superseded by a
+        // newer payload in a shorter commit (prevents resurrection on full rebuild).
+        prune_superseded_descendants();
+
         // Recompute exact physical_bytes and segment live statistics.
         recompute_segment_and_disk_stats();
 
@@ -1255,8 +1327,82 @@ struct PrefixCache::L2Store {
             persist_index_snapshot();
         }
 
+        reopen_underfilled_segment(validated_tail, scan_io_errors);
+
         const auto t1 = std::chrono::steady_clock::now();
         index_load_ms = elapsed_ms(t0, t1);
+    }
+
+    // Continue appending to the newest underfilled segment instead of leaving one partial pack file
+    // behind per restart. Only a segment whose indexed entries all use the current slot layout is
+    // reopened. Any torn bytes after the last validated slot are cut off first.
+    void reopen_underfilled_segment(const std::unordered_map<uint32_t, uint64_t>& validated_tail,
+                                    const std::unordered_set<uint32_t>& scan_io_errors) {
+        struct SegLayout {
+            uint64_t indexed_end = 0;
+            bool current_layout = true;
+        };
+        std::unordered_map<uint32_t, SegLayout> layouts;
+        for (const auto& [h, e] : pages) {
+            auto& l = layouts[e.segment_id];
+            l.indexed_end = std::max<uint64_t>(l.indexed_end, e.file_offset + e.slot_bytes);
+            if (e.slot_bytes != kv_slot_bytes || e.payload_bytes != owner.config_.kv_page_bytes ||
+                e.file_offset % kv_slot_bytes != 0) {
+                l.current_layout = false;
+            }
+        }
+
+        uint32_t seg_id = UINT32_MAX;
+        uint64_t safe_tail = 0;
+        for (const auto& [id, seg] : segments) {
+            if (seg_id != UINT32_MAX && id <= seg_id) continue;
+            if (scan_io_errors.find(id) != scan_io_errors.end()) continue;
+            if (seg.file_bytes >= effective_segment_bytes) continue;
+            uint64_t tail = 0;
+            const auto lit = layouts.find(id);
+            if (lit != layouts.end()) {
+                if (!lit->second.current_layout) continue;
+                tail = lit->second.indexed_end;
+                const auto vit = validated_tail.find(id);
+                if (vit != validated_tail.end()) tail = std::max(tail, vit->second);
+            } else if (seg.file_bytes != 0) {
+                continue; // No indexed entries: the file may use another slot layout.
+            }
+            if (tail % kv_slot_bytes != 0 || tail > seg.file_bytes ||
+                tail + kv_slot_bytes > effective_segment_bytes) {
+                continue;
+            }
+            seg_id = id;
+            safe_tail = tail;
+        }
+        if (seg_id == UINT32_MAX) return;
+
+        const int fd = ::open(segment_path(seg_id).c_str(), O_RDWR);
+        if (fd < 0) return;
+        auto& seg = segments[seg_id];
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || static_cast<uint64_t>(st.st_size) < safe_tail) {
+            ::close(fd);
+            return;
+        }
+        if (static_cast<uint64_t>(st.st_size) > safe_tail) {
+            if (::ftruncate(fd, static_cast<off_t>(safe_tail)) != 0) {
+                ::close(fd);
+                return;
+            }
+            const uint64_t cut = seg.file_bytes - safe_tail;
+            physical_bytes = (physical_bytes >= cut) ? (physical_bytes - cut) : 0;
+            seg.file_bytes = safe_tail;
+            try {
+                persist_index_snapshot();
+            } catch (...) {
+                // The old index only references slots below safe_tail, so it is still valid.
+            }
+        }
+        configure_fd_nocache(fd, owner.config_.use_f_nocache);
+        active_seg_id = seg_id;
+        active_seg_fd = fd;
+        active_seg_offset = safe_tail;
     }
 
     bool try_load_index_bin() {
@@ -1410,16 +1556,30 @@ struct PrefixCache::L2Store {
         return true;
     }
 
-    void recover_segment_tail(uint32_t seg_id, const std::filesystem::path& path,
-                              uint64_t start_off, uint64_t file_size) {
+    struct TailScanResult {
+        uint64_t valid_tail = 0;
+        bool io_error = false;
+    };
+
+    // Index every valid slot from start_off on. Distinguishes transient I/O errors from torn tails
+    // so an open/read error never triggers ftruncate on potentially valid unindexed records.
+    TailScanResult recover_segment_tail(uint32_t seg_id, const std::filesystem::path& path,
+                                        uint64_t start_off, uint64_t file_size, bool had_index) {
+        TailScanResult res{start_off, false};
         const int fd = ::open(path.c_str(), O_RDONLY);
-        if (fd < 0) return;
+        if (fd < 0) {
+            res.io_error = true;
+            return res;
+        }
         configure_fd_nocache(fd, owner.config_.use_f_nocache);
 
         AlignedBuffer slot_buf(kv_slot_bytes);
         uint64_t off = align_up(start_off, kDiskBlockAlign);
         while (file_size >= kv_slot_bytes && off <= file_size - kv_slot_bytes) {
-            if (!pread_full(fd, slot_buf.data(), kv_slot_bytes, off)) break;
+            if (!pread_full(fd, slot_buf.data(), kv_slot_bytes, off)) {
+                res.io_error = true;
+                break;
+            }
             KvPackFooter ftr{};
             std::memcpy(&ftr, slot_buf.data() + owner.config_.kv_page_bytes, sizeof(ftr));
             if (std::memcmp(ftr.magic, kKvPackMagic, 8) != 0 ||
@@ -1437,11 +1597,39 @@ struct PrefixCache::L2Store {
             e.file_offset = off;
             e.payload_bytes = ftr.payload_bytes;
             e.slot_bytes = static_cast<uint32_t>(kv_slot_bytes);
+            e.created_tick = ftr.created_tick;
             e.last_access_tick = ftr.created_tick;
             e.crc32c = ftr.payload_crc32c;
             e.pinned = (ftr.flags & kFlagPinned) != 0;
             if (ftr.created_tick > owner.tick_) owner.tick_ = ftr.created_tick;
-            pages[e.page_hash] = e;
+
+            // If index.bin already holds a newer replacement for our parent at a later
+            // (segment_id, file_offset), this unindexed tail slot is a deleted orphan descendant.
+            bool skip_deleted_descendant = false;
+            if (had_index && e.token_offset > 0) {
+                const auto pit = pages.find(e.parent_hash);
+                if (pit != pages.end() &&
+                    (pit->second.segment_id > seg_id ||
+                     (pit->second.segment_id == seg_id && pit->second.file_offset > off))) {
+                    skip_deleted_descendant = true;
+                }
+            }
+
+            if (!skip_deleted_descendant) {
+                // A page may have been superseded by a later write of the same hash. Segments are
+                // scanned in arbitrary order, so keep whichever payload is newer.
+                const auto existing = pages.find(e.page_hash);
+                if (existing == pages.end()) {
+                    pages.emplace(e.page_hash, e);
+                } else {
+                    const uint64_t existing_tick = existing->second.created_tick > 0
+                                                       ? existing->second.created_tick
+                                                       : existing->second.last_access_tick;
+                    if (ftr.created_tick >= existing_tick) {
+                        existing->second = e;
+                    }
+                }
+            }
 
             if (segments.find(seg_id) == segments.end()) {
                 segments[seg_id] = L2SegmentInfo{seg_id, file_size, 0, 0, 0, ftr.created_tick, {}};
@@ -1450,6 +1638,54 @@ struct PrefixCache::L2Store {
             off += kv_slot_bytes;
         }
         ::close(fd);
+        res.valid_tail = off;
+        return res;
+    }
+
+    void prune_superseded_descendants() {
+        std::unordered_set<Hash256> anchored_pages;
+        for (const auto& [ah, a] : anchors) {
+            Hash256 cur = a.page_hash;
+            const uint32_t max_steps = a.seq_len / kKvPageTokens;
+            for (uint32_t s = 0; s < max_steps; ++s) {
+                const auto it = pages.find(cur);
+                if (it == pages.end()) break;
+                if (!anchored_pages.insert(cur).second) break;
+                if (it->second.token_offset == 0) break;
+                cur = it->second.parent_hash;
+            }
+        }
+
+        std::vector<std::pair<uint32_t, Hash256>> order;
+        order.reserve(pages.size());
+        for (const auto& [h, e] : pages) {
+            if (e.token_offset > 0) order.emplace_back(e.token_offset, h);
+        }
+        std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) {
+            return a.first < b.first;
+        });
+
+        std::unordered_set<Hash256> pruned;
+        for (const auto& [off, h] : order) {
+            if (anchored_pages.find(h) != anchored_pages.end()) continue;
+            const auto it = pages.find(h);
+            if (it == pages.end()) continue;
+            bool drop = false;
+            if (pruned.find(it->second.parent_hash) != pruned.end()) {
+                drop = true;
+            } else {
+                const auto pit = pages.find(it->second.parent_hash);
+                if (pit != pages.end() && it->second.created_tick > 0 && pit->second.created_tick > 0 &&
+                    pit->second.created_tick > it->second.created_tick) {
+                    drop = true;
+                }
+            }
+            if (drop) {
+                pruned.insert(h);
+                pages.erase(it);
+                index_dirty.store(true, std::memory_order_release);
+            }
+        }
     }
 
     void recover_anchor_file(const Hash256& expected_hash, const std::filesystem::path& path) {
@@ -1727,6 +1963,19 @@ struct PrefixCache::L2Store {
         return true;
     }
 
+    // Release the L1 ref held for each page of a finished (or failed) write batch.
+    void release_written_pages_locked(const std::vector<WriteTask>& batch) {
+        for (const auto& t : batch) {
+            if (auto it = owner.l1_pages_.find(t.key_hash); it != owner.l1_pages_.end()) {
+                it->second.l2_queued = false;
+            }
+            owner.release_page_hash_locked(t.key_hash);
+            if (owner.inflight_l2_page_writes_ > 0) {
+                --owner.inflight_l2_page_writes_;
+            }
+        }
+    }
+
     void process_kv_batch(const std::vector<WriteTask>& batch) {
         if (batch.empty()) return;
 
@@ -1841,25 +2090,14 @@ struct PrefixCache::L2Store {
                 writes_since_index_save += committed_entries.size();
             }
 
-            // Release the L1 ref_count held for every page in this batch.
-            for (const auto& t : batch) {
-                owner.release_page_hash_locked(t.key_hash);
-                if (owner.inflight_l2_page_writes_ > 0) {
-                    --owner.inflight_l2_page_writes_;
-                }
-            }
+            release_written_pages_locked(batch);
             refs_released = true;
 
             enforce_l2_budget_locked(files_to_unlink);
         } catch (...) {
             if (!refs_released) {
                 std::lock_guard<std::mutex> lk(owner.mu_);
-                for (const auto& t : batch) {
-                    owner.release_page_hash_locked(t.key_hash);
-                    if (owner.inflight_l2_page_writes_ > 0) {
-                        --owner.inflight_l2_page_writes_;
-                    }
-                }
+                release_written_pages_locked(batch);
             }
         }
         owner.l1_page_released_cv_.notify_all();
@@ -1874,6 +2112,11 @@ struct PrefixCache::L2Store {
         {
             std::lock_guard<std::mutex> lk(owner.mu_);
             if (anchors.find(t.key_hash) != anchors.end()) return;
+            // Verify the full KV page chain actually made it into L2 before publishing the anchor
+            // (a prior KV write failure or segment eviction must not leave an un-restorable anchor).
+            if (!owner.verify_l2_chain_locked(t.parent_or_page_hash, t.token_offset_or_seq_len)) {
+                return;
+            }
         }
 
         const size_t payload_bytes = t.blob->size();
@@ -1936,28 +2179,32 @@ struct PrefixCache::L2Store {
         std::vector<std::filesystem::path> files_to_unlink;
         {
             std::lock_guard<std::mutex> lk(owner.mu_);
-            L2AnchorEntry e{};
-            e.anchor_hash = t.key_hash;
-            e.page_hash = t.parent_or_page_hash;
-            e.seq_len = t.token_offset_or_seq_len;
-            e.payload_bytes = payload_bytes;
-            e.file_bytes = total_file_bytes;
-            e.last_access_tick = t.tick;
-            e.crc32c = c;
-            e.pinned = t.pinned;
-            if (auto l1_ait = owner.l1_anchors_.find(e.anchor_hash);
-                l1_ait != owner.l1_anchors_.end()) {
-                e.pinned = l1_ait->second.pinned;
+            if (!owner.verify_l2_chain_locked(t.parent_or_page_hash, t.token_offset_or_seq_len)) {
+                files_to_unlink.push_back(target);
+            } else {
+                L2AnchorEntry e{};
+                e.anchor_hash = t.key_hash;
+                e.page_hash = t.parent_or_page_hash;
+                e.seq_len = t.token_offset_or_seq_len;
+                e.payload_bytes = payload_bytes;
+                e.file_bytes = total_file_bytes;
+                e.last_access_tick = t.tick;
+                e.crc32c = c;
+                e.pinned = t.pinned;
+                if (auto l1_ait = owner.l1_anchors_.find(e.anchor_hash);
+                    l1_ait != owner.l1_anchors_.end()) {
+                    e.pinned = l1_ait->second.pinned;
+                }
+                auto [it, inserted] = anchors.emplace(e.anchor_hash, e);
+                if (inserted) {
+                    physical_bytes += total_file_bytes;
+                    anchor_physical_bytes += total_file_bytes;
+                    ++anchors_written;
+                    index_dirty.store(true, std::memory_order_release);
+                    ++writes_since_index_save;
+                }
+                enforce_l2_budget_locked(files_to_unlink);
             }
-            auto [it, inserted] = anchors.emplace(e.anchor_hash, e);
-            if (inserted) {
-                physical_bytes += total_file_bytes;
-                anchor_physical_bytes += total_file_bytes;
-                ++anchors_written;
-                index_dirty.store(true, std::memory_order_release);
-                ++writes_since_index_save;
-            }
-            enforce_l2_budget_locked(files_to_unlink);
         }
         for (const auto& p : files_to_unlink) {
             ::unlink(p.c_str());
@@ -2201,6 +2448,10 @@ struct PrefixCache::L2Store {
                 }
             } catch (...) {
                 // Keep writer_thread alive so flush_cv never deadlocks and server never terminates.
+            }
+            if (single_task.has_value() && single_task->kind == WriteKind::GdnAnchor) {
+                std::lock_guard<std::mutex> lk(owner.mu_);
+                queued_anchors.erase(single_task->key_hash);
             }
 
             bool need_index_save = false;
@@ -2578,12 +2829,273 @@ bool PrefixCache::evict_one_l1_page_locked() {
 }
 
 void PrefixCache::evict_l1_anchors_if_needed_locked() {
-    while (l1_anchors_.size() > config_.gdn_snapshot_budget && !evictable_anchors_.empty()) {
-        const auto [t, victim_hash] = *evictable_anchors_.begin();
-        (void)t;
-        evictable_anchors_.erase(evictable_anchors_.begin());
-        l1_anchors_.erase(victim_hash);
+    // Two independent LRU pools: ephemeral (L1-only) anchors never push out persistent ones,
+    // and a full persistent pool still leaves room for a few ephemeral prefixes.
+    const size_t ephemeral_cap = std::min<uint32_t>(
+        std::clamp<uint32_t>(config_.gdn_snapshot_budget / 4u, 2u, 8u), config_.gdn_snapshot_budget);
+    size_t ephemeral = 0;
+    for (const auto& [h, a] : l1_anchors_) {
+        if (a.ephemeral) ++ephemeral;
+    }
+    size_t persistent = l1_anchors_.size() - ephemeral;
+
+    for (auto it = evictable_anchors_.begin();
+         it != evictable_anchors_.end() &&
+         (ephemeral > ephemeral_cap || persistent > config_.gdn_snapshot_budget);) {
+        const auto ait = l1_anchors_.find(it->second);
+        const bool is_ephemeral = ait != l1_anchors_.end() && ait->second.ephemeral;
+        size_t& count = is_ephemeral ? ephemeral : persistent;
+        const size_t cap = is_ephemeral ? ephemeral_cap : config_.gdn_snapshot_budget;
+        if (count <= cap) {
+            ++it;
+            continue;
+        }
+        l1_anchors_.erase(it->second);
+        it = evictable_anchors_.erase(it);
+        --count;
         ++l1_anchor_evictions_;
+    }
+}
+
+// Queue one L1 page for L2, holding +1 ref_count until the write finishes.
+// Returns false when nothing was queued.
+bool PrefixCache::enqueue_l2_page_locked(L1PageNode& node, uint64_t tick) {
+    if (!l2_->enabled || storage_ == nullptr || node.l2_queued ||
+        l2_->pages.find(node.page_hash) != l2_->pages.end()) {
+        return false;
+    }
+    L2Store::WriteTask task{};
+    task.kind = L2Store::WriteKind::KvPage;
+    task.page_id = node.page_id;
+    task.key_hash = node.page_hash;
+    task.parent_or_page_hash = node.parent_hash;
+    task.token_offset_or_seq_len = node.token_offset;
+    task.pinned = node.pinned;
+    task.tick = tick;
+    if (!l2_->enqueue_task_under_owner_lock(std::move(task))) return false;
+    erase_evictable_leaf_locked(node);
+    ++node.ref_count;
+    node.l2_queued = true;
+    ++inflight_l2_page_writes_;
+    return true;
+}
+
+// Verify that every KV page of the chain ending at page_hash (with exact expected offsets
+// decreasing by 64 down to 0) is indexed in L2. Bounded by seq_len / 64 so cycles cannot loop.
+bool PrefixCache::verify_l2_chain_locked(const Hash256& page_hash, uint32_t seq_len) const {
+    if (!l2_->enabled || seq_len == 0 || (seq_len % kKvPageTokens) != 0) return false;
+    Hash256 cur = page_hash;
+    uint32_t expected_off = seq_len - kKvPageTokens;
+    while (true) {
+        const auto l2_it = l2_->pages.find(cur);
+        if (l2_it == l2_->pages.end() || l2_it->second.token_offset != expected_off) {
+            return false;
+        }
+        if (expected_off == 0) return true;
+        expected_off -= kKvPageTokens;
+        cur = l2_it->second.parent_hash;
+    }
+}
+
+// Make sure the whole page chain ending at page_hash is in L2 or queued for it. The walk goes all
+// the way to the root and checks that every link's token_offset decreases by 64 down to 0 so
+// malformed or cyclic chains are rejected cleanly.
+bool PrefixCache::enqueue_l2_chain_locked(const Hash256& page_hash, uint32_t seq_len, uint64_t tick) {
+    if (!l2_->enabled || seq_len == 0 || (seq_len % kKvPageTokens) != 0) return false;
+    std::vector<L1PageNode*> missing;
+    Hash256 cur = page_hash;
+    uint32_t expected_off = seq_len - kKvPageTokens;
+    while (true) {
+        const auto l2_it = l2_->pages.find(cur);
+        if (l2_it != l2_->pages.end()) {
+            if (l2_it->second.token_offset != expected_off) return false;
+            if (expected_off == 0) break;
+            expected_off -= kKvPageTokens;
+            cur = l2_it->second.parent_hash;
+            continue;
+        }
+        const auto l1_it = l1_pages_.find(cur);
+        if (l1_it == l1_pages_.end() || l1_it->second.token_offset != expected_off) return false;
+        if (!l1_it->second.l2_queued) missing.push_back(&l1_it->second);
+        if (expected_off == 0) break;
+        expected_off -= kKvPageTokens;
+        cur = l1_it->second.parent_hash;
+    }
+    for (auto it = missing.rbegin(); it != missing.rend(); ++it) {
+        if (!enqueue_l2_page_locked(**it, tick)) return false;
+    }
+    return true;
+}
+
+bool PrefixCache::enqueue_l2_anchor_locked(const Hash256& anchor_hash,
+                                           const Hash256& page_hash,
+                                           uint32_t seq_len,
+                                           std::shared_ptr<const std::vector<uint8_t>> state_blob,
+                                           bool pin,
+                                           uint64_t tick) {
+    if (!l2_->enabled) return false;
+    if (l2_->anchors.find(anchor_hash) != l2_->anchors.end()) {
+        // Already persisted: verify/repair its L2 page chain in case an ancestor segment was evicted.
+        return verify_l2_chain_locked(page_hash, seq_len) ||
+               enqueue_l2_chain_locked(page_hash, seq_len, tick);
+    }
+    if (l2_->queued_anchors.find(anchor_hash) != l2_->queued_anchors.end()) {
+        return enqueue_l2_chain_locked(page_hash, seq_len, tick);
+    }
+    if (!enqueue_l2_chain_locked(page_hash, seq_len, tick)) return false;
+
+    L2Store::WriteTask task{};
+    task.kind = L2Store::WriteKind::GdnAnchor;
+    task.key_hash = anchor_hash;
+    task.parent_or_page_hash = page_hash;
+    task.token_offset_or_seq_len = seq_len;
+    task.pinned = pin;
+    task.tick = tick;
+    task.blob = std::move(state_blob);
+    const auto queued = l2_->queued_anchors.emplace(anchor_hash, page_hash).first;
+    if (!l2_->enqueue_task_under_owner_lock(std::move(task))) {
+        l2_->queued_anchors.erase(queued);
+        return false;
+    }
+    return true;
+}
+
+// Collect root_page and all of its L1/L2 descendants into `subtree`. Returns false when any of them
+// is pinned, referenced, being restored from L2, or carries a GDN anchor.
+bool PrefixCache::collect_orphan_subtree_locked(const Hash256& root_page,
+                                                uint32_t root_token_offset,
+                                                std::unordered_set<Hash256>& subtree) const {
+    auto in_use = [&](const Hash256& h) {
+        const auto l1_it = l1_pages_.find(h);
+        if (l1_it != l1_pages_.end() && (l1_it->second.ref_count > 0 || l1_it->second.pinned)) {
+            return true;
+        }
+        const auto l2_it = l2_->pages.find(h);
+        if (l2_it != l2_->pages.end() && l2_it->second.pinned) return true;
+        return l2_inflight_promotions_.find(h) != l2_inflight_promotions_.end();
+    };
+    if (in_use(root_page)) return false;
+
+    // Parents always precede children in token order, so one sorted pass finds every descendant.
+    struct Candidate {
+        uint32_t token_offset;
+        Hash256 parent;
+        Hash256 hash;
+    };
+    std::vector<Candidate> candidates;
+    for (const auto& [h, n] : l1_pages_) {
+        if (n.token_offset > root_token_offset) candidates.push_back({n.token_offset, n.parent_hash, h});
+    }
+    for (const auto& [h, e] : l2_->pages) {
+        if (e.token_offset > root_token_offset) candidates.push_back({e.token_offset, e.parent_hash, h});
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+        return a.token_offset < b.token_offset;
+    });
+
+    subtree.insert(root_page);
+    for (const auto& c : candidates) {
+        if (subtree.find(c.parent) == subtree.end()) continue;
+        if (in_use(c.hash)) return false;
+        subtree.insert(c.hash);
+    }
+
+    auto covers = [&](const Hash256& page_hash) { return subtree.find(page_hash) != subtree.end(); };
+    for (const auto& [h, a] : l1_anchors_) {
+        if (covers(a.page_hash)) return false;
+        for (const Hash256& anc_page : a.ancestor_page_hashes) {
+            if (covers(anc_page)) return false;
+        }
+    }
+    for (const auto& [h, a] : l2_->anchors) {
+        if (covers(a.page_hash)) return false;
+    }
+    for (const auto& [h, page_hash] : l2_->queued_anchors) {
+        if (covers(page_hash)) return false;
+    }
+    return true;
+}
+
+std::vector<Hash256> PrefixCache::collect_ancestor_hashes_locked(const Hash256& leaf_page,
+                                                                 uint32_t seq_len) const {
+    std::vector<Hash256> ancestors;
+    if (seq_len == 0 || (seq_len % kKvPageTokens) != 0) return ancestors;
+    const uint32_t max_steps = seq_len / kKvPageTokens;
+    ancestors.reserve(max_steps > 1 ? max_steps - 1 : 0);
+    Hash256 cur = leaf_page;
+    for (uint32_t step = 0; step < max_steps; ++step) {
+        Hash256 parent{};
+        uint32_t tok_off = 0;
+        if (auto it = l1_pages_.find(cur); it != l1_pages_.end()) {
+            parent = it->second.parent_hash;
+            tok_off = it->second.token_offset;
+        } else if (l2_->enabled) {
+            if (auto l2_it = l2_->pages.find(cur); l2_it != l2_->pages.end()) {
+                parent = l2_it->second.parent_hash;
+                tok_off = l2_it->second.token_offset;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+        if (tok_off == 0 || parent.is_zero()) break;
+        ancestors.push_back(parent);
+        cur = parent;
+    }
+    return ancestors;
+}
+
+// Remove a subtree approved by collect_orphan_subtree_locked() from L1 and L2.
+void PrefixCache::remove_subtree_locked(const std::unordered_set<Hash256>& subtree) {
+    for (const Hash256& h : subtree) {
+        if (auto it = l1_pages_.find(h); it != l1_pages_.end()) {
+            const uint32_t page_id = it->second.page_id;
+            const Hash256 parent_hash = it->second.parent_hash;
+            erase_evictable_leaf_locked(it->second);
+            l1_pages_.erase(it);
+            l1_id_to_hash_[page_id].reset();
+            l2_->page_slot_states[page_id] = PageSlotState::Free;
+            free_page_ids_.push_back(page_id);
+
+            if (subtree.find(parent_hash) == subtree.end()) {
+                auto pit = l1_pages_.find(parent_hash);
+                if (pit != l1_pages_.end() && pit->second.child_count > 0) {
+                    --pit->second.child_count;
+                    insert_evictable_leaf_locked(pit->second);
+                }
+            }
+        }
+        if (auto it = l2_->pages.find(h); it != l2_->pages.end()) {
+            l2_->erase_page_entry_locked(it);
+        }
+    }
+}
+
+// Keep entries served from L1 fresh in L2's eviction order. The index is only marked dirty once
+// every 32 hits, because recency alone is not worth an index write.
+void PrefixCache::refresh_l2_recency_locked(std::span<const Hash256> page_hashes,
+                                            const Hash256& anchor_hash,
+                                            uint64_t tick) {
+    if (!l2_->enabled) return;
+    bool touched = false;
+    if (auto it = l2_->anchors.find(anchor_hash); it != l2_->anchors.end()) {
+        it->second.last_access_tick = tick;
+        touched = true;
+    }
+    for (const Hash256& ph : page_hashes) {
+        auto it = l2_->pages.find(ph);
+        if (it == l2_->pages.end()) continue;
+        it->second.last_access_tick = tick;
+        touched = true;
+        auto sit = l2_->segments.find(it->second.segment_id);
+        if (sit != l2_->segments.end()) {
+            sit->second.max_access_tick = std::max(sit->second.max_access_tick, tick);
+        }
+    }
+    if (touched && ++l1_hits_since_l2_dirty_ >= 32u) {
+        l1_hits_since_l2_dirty_ = 0;
+        l2_->index_dirty.store(true, std::memory_order_release);
     }
 }
 
@@ -2697,7 +3209,8 @@ CommitPagesResult PrefixCache::commit_pages(const Hash256& parent_hash,
                                             std::span<const VisionSpan> vision_spans,
                                             bool keep_ref,
                                             bool pin,
-                                            bool verify_duplicates) {
+                                            bool verify_duplicates,
+                                            bool write_l2) {
     const auto t0 = std::chrono::steady_clock::now();
 
     if ((start_token_offset % kKvPageTokens) != 0) {
@@ -2732,6 +3245,9 @@ CommitPagesResult PrefixCache::commit_pages(const Hash256& parent_hash,
         // identical prefix tokens. Never pair a newly computed recurrent
         // state with a different KV page from an earlier request. Check the
         // entire overlap before changing refcounts or queuing L2 writes.
+        // Conflicting pages that no anchor, pin or reference depends on (e.g. left over
+        // from decode or L1-only runs) cannot serve a prefix match, so replace them.
+        std::unordered_set<Hash256> superseded;
         if (verify_duplicates && storage_) {
             std::vector<uint8_t> incoming, canonical;
             auto read = [&](uint32_t id, std::vector<uint8_t>& scratch) -> const uint8_t* {
@@ -2746,6 +3262,7 @@ CommitPagesResult PrefixCache::commit_pages(const Hash256& parent_hash,
                     throw std::out_of_range("commit_pages: page_id out of range");
                 }
                 const auto& hash = res.page_hashes[i];
+                if (superseded.find(hash) != superseded.end()) continue;
                 bool conflict = false;
                 if (const auto it = l1_pages_.find(hash); it != l1_pages_.end()) {
                     const uint32_t other = it->second.page_id;
@@ -2757,12 +3274,34 @@ CommitPagesResult PrefixCache::commit_pages(const Hash256& parent_hash,
                                crc32c(read(pid, incoming), config_.kv_page_bytes) != disk->second.crc32c;
                 }
                 if (conflict) {
-                    CommitPagesResult rejected{};
-                    rejected.payload_conflict = true;
-                    return rejected;
+                    const uint32_t tok_off = start_token_offset + static_cast<uint32_t>(i) * kKvPageTokens;
+                    if (!collect_orphan_subtree_locked(hash, tok_off, superseded)) {
+                        CommitPagesResult rejected{};
+                        rejected.payload_conflict = true;
+                        return rejected;
+                    }
                 }
             }
         }
+
+        // Validate every input before the first mutation so a bad argument never leaves the
+        // batch half committed.
+        for (size_t i = 0; i < n_pages; ++i) {
+            if (page_ids[i] >= config_.max_l1_pages) {
+                throw std::out_of_range("commit_pages: page_id out of range");
+            }
+            const auto& hash = res.page_hashes[i];
+            const bool deduplicates = l1_pages_.find(hash) != l1_pages_.end() &&
+                                      superseded.find(hash) == superseded.end();
+            if (!deduplicates && l2_->page_slot_states[page_ids[i]] != PageSlotState::Allocated) {
+                throw std::invalid_argument("commit_pages: page_id is not in Allocated state");
+            }
+        }
+        if (!superseded.empty()) {
+            remove_subtree_locked(superseded);
+            recycled_any = true;
+        }
+
         Hash256 cur_parent = effective_parent;
         for (size_t i = 0; i < n_pages; ++i) {
             const uint32_t pid = page_ids[i];
@@ -2816,29 +3355,14 @@ CommitPagesResult PrefixCache::commit_pages(const Hash256& parent_hash,
                     }
                 }
 
-                // Async zero-copy L2 write-through: temporarily hold +1 ref_count until written.
-                bool enqueued = false;
-                if (l2_->enabled && storage_ != nullptr && l2_->pages.find(ph) == l2_->pages.end()) {
-                    L2Store::WriteTask task{};
-                    task.kind = L2Store::WriteKind::KvPage;
-                    task.page_id = pid;
-                    task.key_hash = ph;
-                    task.parent_or_page_hash = cur_parent;
-                    task.token_offset_or_seq_len = tok_off;
-                    task.pinned = pin;
-                    task.tick = now_tick;
-                    enqueued = l2_->enqueue_task_under_owner_lock(std::move(task));
-                    if (enqueued) {
-                        ++node.ref_count;
-                        ++inflight_l2_page_writes_;
-                        ++res.enqueued_l2_count;
-                    }
-                }
-
                 auto [it, inserted] = l1_pages_.emplace(ph, node);
                 (void)inserted;
                 l1_id_to_hash_[pid] = ph;
                 l2_->page_slot_states[pid] = PageSlotState::Committed;
+                // Async zero-copy L2 write-through: temporarily hold +1 ref_count until written.
+                if (write_l2 && enqueue_l2_page_locked(it->second, now_tick)) {
+                    ++res.enqueued_l2_count;
+                }
                 insert_evictable_leaf_locked(it->second);
                 res.page_ids[i] = pid;
             }
@@ -2861,9 +3385,11 @@ Hash256 PrefixCache::commit_page(const Hash256& parent_hash,
                                  uint32_t page_id,
                                  std::span<const VisionSpan> vision_spans,
                                  bool keep_ref,
-                                 bool pin) {
+                                 bool pin,
+                                 bool write_l2) {
     const uint32_t ids[1] = {page_id};
-    auto res = commit_pages(parent_hash, token_offset, page_tokens, ids, vision_spans, keep_ref, pin);
+    auto res = commit_pages(parent_hash, token_offset, page_tokens, ids, vision_spans, keep_ref, pin,
+                            /*verify_duplicates=*/false, write_l2);
     return res.last_page_hash;
 }
 
@@ -2879,10 +3405,17 @@ bool PrefixCache::should_anchor(uint32_t seq_len, bool is_turn_or_tool_boundary)
     return config_.anchor_interval > 0 && (seq_len % config_.anchor_interval) == 0;
 }
 
+bool PrefixCache::should_anchor_l1(uint32_t seq_len, bool is_turn_or_tool_boundary) const noexcept {
+    return seq_len > 0 && (seq_len % kKvPageTokens) == 0 &&
+           (is_turn_or_tool_boundary ||
+            (config_.anchor_interval > 0 && (seq_len % config_.anchor_interval) == 0));
+}
+
 Hash256 PrefixCache::save_anchor(const Hash256& page_hash,
                                  uint32_t seq_len,
                                  std::shared_ptr<const std::vector<uint8_t>> state_blob,
-                                 bool pin) {
+                                 bool pin,
+                                 bool write_l2) {
     if (seq_len == 0 || (seq_len % kKvPageTokens) != 0) {
         throw std::invalid_argument("save_anchor: seq_len must be > 0 and a multiple of 64");
     }
@@ -2902,10 +3435,15 @@ Hash256 PrefixCache::save_anchor(const Hash256& page_hash,
         }
         it->second.state_blob = state_blob;
         it->second.pinned = it->second.pinned || pin;
+        it->second.ephemeral = it->second.ephemeral && !write_l2 && !pin;
+        if (it->second.ancestor_page_hashes.empty()) {
+            it->second.ancestor_page_hashes = collect_ancestor_hashes_locked(page_hash, seq_len);
+        }
         it->second.last_access_tick = now_tick;
         if (!it->second.pinned && it->second.ref_count == 0) {
             evictable_anchors_.emplace(now_tick, ahash);
         }
+        evict_l1_anchors_if_needed_locked();
     } else if (config_.gdn_snapshot_budget > 0 || pin) {
         GdnAnchor anc{};
         anc.anchor_hash = ahash;
@@ -2914,6 +3452,8 @@ Hash256 PrefixCache::save_anchor(const Hash256& page_hash,
         anc.state_blob = state_blob;
         anc.ref_count = 0;
         anc.pinned = pin;
+        anc.ephemeral = !write_l2 && !pin;
+        anc.ancestor_page_hashes = collect_ancestor_hashes_locked(page_hash, seq_len);
         anc.last_access_tick = now_tick;
         l1_anchors_.emplace(ahash, anc);
         if (!pin) {
@@ -2922,36 +3462,45 @@ Hash256 PrefixCache::save_anchor(const Hash256& page_hash,
         evict_l1_anchors_if_needed_locked();
     }
 
-    if (l2_->enabled && l2_->anchors.find(ahash) == l2_->anchors.end()) {
-        L2Store::WriteTask task{};
-        task.kind = L2Store::WriteKind::GdnAnchor;
-        task.key_hash = ahash;
-        task.parent_or_page_hash = page_hash;
-        task.token_offset_or_seq_len = seq_len;
-        task.pinned = pin;
-        task.tick = now_tick;
-        task.blob = std::move(state_blob);
-        (void)l2_->enqueue_task_under_owner_lock(std::move(task));
+    if (write_l2) {
+        enqueue_l2_anchor_locked(ahash, page_hash, seq_len, std::move(state_blob), pin, now_tick);
     }
 
     return ahash;
 }
 
+void PrefixCache::promote_prefix_to_l2(const Hash256& page_hash, uint32_t seq_len) {
+    if (!should_anchor(seq_len, /*is_turn_or_tool_boundary=*/true)) return;
+    const Hash256 ahash = compute_gdn_anchor_key(page_hash, seq_len);
+
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = l1_anchors_.find(ahash);
+    if (it == l1_anchors_.end()) return;
+    const bool ok = enqueue_l2_anchor_locked(ahash, page_hash, seq_len, it->second.state_blob,
+                                             it->second.pinned, next_tick_locked());
+    if (ok && it->second.ephemeral) {
+        it->second.ephemeral = false;
+        evict_l1_anchors_if_needed_locked();
+    }
+}
+
 Hash256 PrefixCache::save_anchor(const Hash256& page_hash,
                                  uint32_t seq_len,
                                  std::vector<uint8_t>&& state_blob,
-                                 bool pin) {
+                                 bool pin,
+                                 bool write_l2) {
     auto shared = std::make_shared<const std::vector<uint8_t>>(std::move(state_blob));
-    return save_anchor(page_hash, seq_len, std::move(shared), pin);
+    return save_anchor(page_hash, seq_len, std::move(shared), pin, write_l2);
 }
 
 Hash256 PrefixCache::save_anchor(const Hash256& page_hash,
                                  uint32_t seq_len,
                                  std::span<const uint8_t> state_blob,
-                                 bool pin) {
+                                 bool pin,
+                                 bool write_l2) {
     auto vec = std::make_shared<std::vector<uint8_t>>(state_blob.begin(), state_blob.end());
     return save_anchor(page_hash, seq_len,
-                       std::shared_ptr<const std::vector<uint8_t>>(std::move(vec)), pin);
+                       std::shared_ptr<const std::vector<uint8_t>>(std::move(vec)), pin, write_l2);
 }
 
 std::shared_ptr<const std::vector<uint8_t>> PrefixCache::get_anchor(const Hash256& anchor_hash) {
@@ -2970,6 +3519,8 @@ std::shared_ptr<const std::vector<uint8_t>> PrefixCache::get_anchor(const Hash25
             } else {
                 it->second.last_access_tick = now_tick;
             }
+            refresh_l2_recency_locked(std::span<const Hash256>(&it->second.page_hash, 1),
+                                      anchor_hash, now_tick);
             return it->second.state_blob;
         }
         if (l2_->enabled) {
@@ -3005,6 +3556,7 @@ std::shared_ptr<const std::vector<uint8_t>> PrefixCache::get_anchor(const Hash25
         anc.seq_len = l2_entry.seq_len;
         anc.state_blob = blob;
         anc.pinned = l2_entry.pinned;
+        anc.ancestor_page_hashes = collect_ancestor_hashes_locked(l2_entry.page_hash, l2_entry.seq_len);
         anc.last_access_tick = now_tick;
         l1_anchors_.emplace(anchor_hash, anc);
         if (!anc.pinned) {
@@ -3031,7 +3583,12 @@ bool PrefixCache::pin_anchor(const Hash256& anchor_hash) {
         if (!it->second.pinned && it->second.ref_count == 0) {
             evictable_anchors_.erase({it->second.last_access_tick, anchor_hash});
         }
+        const bool was_ephemeral = it->second.ephemeral;
         it->second.pinned = true;
+        it->second.ephemeral = false;
+        if (was_ephemeral) {
+            evict_l1_anchors_if_needed_locked();
+        }
         found = true;
     }
     if (l2_->enabled) {
@@ -3057,6 +3614,7 @@ bool PrefixCache::unpin_anchor(const Hash256& anchor_hash) {
             if (it->second.ref_count == 0) {
                 evictable_anchors_.emplace(it->second.last_access_tick, anchor_hash);
             }
+            evict_l1_anchors_if_needed_locked();
         }
         found = true;
     }
@@ -3323,6 +3881,8 @@ PrefixMatchResult PrefixCache::match_prefix(std::span<const int32_t> tokens,
 
                 // Fast path: 100% L1 hit (zero disk I/O)!
                 if (l2_kv_tasks.empty() && anchor_from_l1) {
+                    refresh_l2_recency_locked(std::span<const Hash256>(chain_hashes).first(target_pages),
+                                              target_anchor_hash, next_tick_locked());
                     PrefixMatchResult res{};
                     res.matched_tokens = target_pages * kKvPageTokens;
                     res.kv_page_ids = std::move(resolved_page_ids);
@@ -3481,6 +4041,8 @@ PrefixMatchResult PrefixCache::match_prefix(std::span<const int32_t> tokens,
                 anc.seq_len = l2_anchor_loc->seq_len;
                 anc.state_blob = restored_anchor;
                 anc.pinned = l2_anchor_loc->pinned;
+                anc.ancestor_page_hashes = collect_ancestor_hashes_locked(
+                    l2_anchor_loc->page_hash, l2_anchor_loc->seq_len);
                 anc.last_access_tick = now_tick;
                 l1_anchors_.emplace(target_anchor_hash, anc);
                 if (!anc.pinned) {
@@ -3488,6 +4050,12 @@ PrefixMatchResult PrefixCache::match_prefix(std::span<const int32_t> tokens,
                 }
                 evict_l1_anchors_if_needed_locked();
             }
+        }
+
+        // Pages and anchors served from L1 on this mixed hit must stay fresh in L2 as well.
+        if (l1_hits > 0 || anchor_from_l1) {
+            refresh_l2_recency_locked(std::span<const Hash256>(chain_hashes).first(target_pages),
+                                      target_anchor_hash, next_tick_locked());
         }
 
         // Clear singleflight keys and wake any coalesced waiters now that L1 is populated!
@@ -3580,6 +4148,7 @@ uint32_t PrefixCache::pin_prefix(std::span<const int32_t> tokens,
                 evictable_anchors_.erase({ait->second.last_access_tick, ah});
             }
             ait->second.pinned = true;
+            ait->second.ephemeral = false;
         }
         if (l2_->enabled) {
             auto l2_ait = l2_->anchors.find(ah);
@@ -3589,6 +4158,7 @@ uint32_t PrefixCache::pin_prefix(std::span<const int32_t> tokens,
             }
         }
     }
+    evict_l1_anchors_if_needed_locked();
     return pinned_count;
 }
 
@@ -3639,6 +4209,7 @@ uint32_t PrefixCache::unpin_prefix(std::span<const int32_t> tokens,
             }
         }
     }
+    evict_l1_anchors_if_needed_locked();
     return unpinned_count;
 }
 

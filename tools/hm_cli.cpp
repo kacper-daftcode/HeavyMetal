@@ -406,6 +406,23 @@ int cmd_service(int argc, char** argv) {
                          config_path.c_str());
             return 1;
         }
+        // Check launchd's environment when api_key_env is configured without a literal api_key
+        // so installing does not put the daemon into a fail-closed KeepAlive crash loop.
+        if (!app.api_key_env.empty()) {
+            const auto raw_cfg = hm::load_app_config(config_path);
+            const char* proc_env = std::getenv(app.api_key_env.c_str());
+            const bool has_literal_key = !raw_cfg.api_key.empty() && (!proc_env || raw_cfg.api_key != proc_env);
+            if (!has_literal_key) {
+                const std::string launchd_val = hm::service_launchd_getenv(app.api_key_env);
+                if (launchd_val.empty()) {
+                    std::fprintf(stderr,
+                                 "ERROR: Config specifies server.api_key_env='%s', which is not set in launchd.\n"
+                                 "       Run: launchctl setenv %s <your-secret>  (before 'hm service install')\n",
+                                 app.api_key_env.c_str(), app.api_key_env.c_str());
+                    return 1;
+                }
+            }
+        }
         hm::LaunchAgentSpec spec;
         spec.label = label;
         spec.binary_path = resolve_self_binary();
@@ -486,7 +503,7 @@ int cmd_service(int argc, char** argv) {
         std::vector<char*> targv;
         std::string tail_exe = "/usr/bin/tail";
         std::string flag_n = "-n";
-        std::string flag_f = "-f";
+        std::string flag_f = "-F";
         std::string path_s = target_log.string();
         targv.push_back(tail_exe.data());
         targv.push_back(flag_n.data());
@@ -534,6 +551,10 @@ int cmd_wake_or_unload(bool is_wake, int argc, char** argv) {
                      app.host.c_str(), app.port, hr.error.c_str());
         return 1;
     }
+    if (!hr.error.empty()) {
+        std::fprintf(stderr, "ERROR: %s\n", hr.error.c_str());
+        return 1;
+    }
     std::printf("%s\n", hr.body.c_str());
     return (hr.status_code >= 200 && hr.status_code < 300) ? 0 : 1;
 }
@@ -568,6 +589,18 @@ int cmd_inspect(int argc, char** argv) {
                 m.model_type.c_str(), m.format_version,
                 hm::quant_mode_name(m.quant_mode).data(), m.group_size,
                 m.tensors.size(), loader.last_load_ms());
+    if (m.is_dory2()) {
+        std::printf("  Dory2: layers=%d (%d in + %d rec x 1..%d + %d out) hidden=%d vocab=%d max_pos=%d abi=%u\n",
+                    m.dory2_config.num_hidden_layers,
+                    m.dory2_config.n_input_layers,
+                    m.dory2_config.n_recurrent_layers,
+                    m.dory2_config.loop_conditioning_max_loops,
+                    m.dory2_config.n_output_layers,
+                    m.dory2_config.hidden_size,
+                    m.dory2_config.vocab_size,
+                    m.dory2_config.max_position_embeddings,
+                    m.converter_abi_version);
+    }
 
     std::map<std::string, std::pair<size_t, uint64_t>> by_role;
     uint64_t total_payload = 0;
@@ -602,17 +635,44 @@ int cmd_inspect(int argc, char** argv) {
     }
 
     if (verify_gpu) {
-        const std::vector<std::string> probes = m.is_bailing()
-            ? std::vector<std::string>{"model.word_embeddings.weight", "model.layers.1.mlp.experts.gate_up_proj", "lm_head.weight"}
-            : std::vector<std::string>{"model.language_model.layers.0.mlp.experts.gate_up_proj",
-                                       "model.language_model.layers.0.linear_attn.in_proj_qkvz.weight",
-                                       "lm_head.weight"};
+        std::vector<std::string> probes;
+        switch (m.architecture()) {
+            case hm::ModelArchitecture::BailingMoeV3:
+                probes = {"model.word_embeddings.weight",
+                          "model.layers.1.mlp.experts.gate_up_proj",
+                          "lm_head.weight"};
+                break;
+            case hm::ModelArchitecture::Dory2:
+                probes = {"model.layers.0.mixer.vkqz_proj.weight",
+                          "model.layers.0.mixer.v_proj.weight",
+                          "model.layers.0.mixer.kqz_proj.weight",
+                          "model.layers.1.mixer.up_proj.weight",
+                          "model.layers.1.mixer.down_proj.weight",
+                          "model.layers.5.mixer.qkv_proj.weight",
+                          "model.layers.14.mixer.vkqz_proj.weight",
+                          "lm_head.weight"};
+                break;
+            case hm::ModelArchitecture::Qwen4Moe:
+                probes = {"model.language_model.layers.0.mlp.experts.gate_up_proj",
+                          "model.language_model.layers.0.linear_attn.in_proj_qkvz.weight",
+                          "lm_head.weight"};
+                break;
+            case hm::ModelArchitecture::Unknown:
+                break;
+        }
         size_t total_err = 0;
+        size_t verified_cnt = 0;
         for (const auto& tn : probes) {
-            if (!m.find(tn)) continue;
+            const auto* te = m.find(tn);
+            if (!te || !te->is_quantized()) continue;
             size_t err = loader.verify_tensor_gpu_vs_cpu(ctx, tn, 256);
             std::printf("  verify %-56s -> mismatches=%zu\n", tn.c_str(), err);
             total_err += err;
+            ++verified_cnt;
+        }
+        if (verified_cnt == 0) {
+            std::printf("  verify skipped (no quantized probe tensors in %s mode)\n",
+                        hm::quant_mode_name(m.quant_mode).data());
         }
         return total_err == 0 ? 0 : 1;
     }
@@ -632,13 +692,13 @@ int cmd_convert(int argc, char** argv) {
         else if (a == "--dst" && i + 1 < argc) opts.dst_dir = hm::expand_user_path(argv[++i]);
         else if (a == "--mode" && i + 1 < argc) {
             std::string m = argv[++i];
-            if (m == "6b8b") opts.mode = hm::QuantMode::Affine6b8b;
-            else if (m == "8b") opts.mode = hm::QuantMode::Affine8bAll;
-            else if (m == "4b") opts.mode = hm::QuantMode::Affine4b;
-            else if (m == "3b") opts.mode = hm::QuantMode::Rht3b;
-            else if (m == "2b3b") opts.mode = hm::QuantMode::Rht2b3b;
-            else { std::fprintf(stderr, "Invalid --mode: %s (expected 6b8b|8b|4b|3b|2b3b)\n", m.c_str()); return 2; }
-        } else if (a == "--head-bf16") opts.head_bf16 = true;
+            if (!hm::parse_quant_mode(m, opts.mode)) {
+                std::fprintf(stderr, "Invalid --mode: %s (expected 6b8b|8b|4b|3b|2b3b|bf16|6b8b_v6|5b6b)\n", m.c_str());
+                return 2;
+            }
+        } else if (a == "--calib-dir" && i + 1 < argc) opts.calib_dir = hm::expand_user_path(argv[++i]);
+        else if (a == "--allow-rtn") opts.allow_rtn = true;
+        else if (a == "--head-bf16") opts.head_bf16 = true;
         else if (a == "--ple-4b") ple_4b_override = 1;
         else if (a == "--ple-bf16") ple_4b_override = 0;
         else if (a == "--cpu-embed") cpu_embed_override = 1;
@@ -653,7 +713,8 @@ int cmd_convert(int argc, char** argv) {
         else if (a == "--threads" && i + 1 < argc) opts.num_threads = std::atoi(argv[++i]);
         else if (a == "-h" || a == "--help") {
             std::fprintf(stderr,
-                         "Usage: hm convert --src <dir> --dst <dir> [--mode 6b8b|8b|4b|3b|2b3b] "
+                         "Usage: hm convert --src <dir> --dst <dir> [--mode 6b8b|8b|4b|3b|2b3b|bf16|6b8b_v6|5b6b] "
+                         "[--calib-dir <dir>] [--allow-rtn] "
                          "[--ple-4b|--ple-bf16] [--cpu-embed|--gpu-embed] [--no-mtp|--with-mtp] "
                          "[--no-vision] [--head-bf16] [--repack-v2] [--copy-ple] [--threads N]\n");
             return 0;
@@ -678,7 +739,20 @@ int cmd_convert(int argc, char** argv) {
         ropts.num_threads = opts.num_threads;
         hm::repack_hmq_v1_to_v2(ropts);
     } else {
-        hm::convert_checkpoint(opts);
+        const auto cfg_path = opts.src_dir / "config.json";
+        if (!std::filesystem::exists(cfg_path)) {
+            throw std::runtime_error("Missing config.json in source dir: " + opts.src_dir.string());
+        }
+        const std::string arch = hm::detect_source_model_type(cfg_path);
+        if (arch == "dory2") {
+            hm::convert_dory2_to_hmq(opts);
+        } else if (arch == "bailing_moe_v3") {
+            hm::convert_bailing_checkpoint(opts);
+        } else if (arch == "qwen4_moe") {
+            hm::convert_qwen4_checkpoint(opts);
+        } else {
+            throw std::runtime_error("Unsupported source model architecture: " + arch);
+        }
     }
     try {
         hm::add_checksums_to_manifest(opts.dst_dir);

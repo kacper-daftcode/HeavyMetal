@@ -50,11 +50,13 @@ public:
     LoadedTensor get_tensor(const std::string& name) const;
 
     // Verify a quantized tensor on GPU directly out of the zero-copy mmap MTLBuffer
-    // against CPU reference dequantization (returns number of mismatched BF16 elements).
+    // against CPU reference dequantization for rows [start_row, min(total_rows, start_row + max_rows))
+    // (returns number of mismatched BF16 elements).
     size_t verify_tensor_gpu_vs_cpu(
         const MetalContext& ctx,
         const std::string& name,
-        size_t max_rows = 256
+        size_t max_rows = 256,
+        size_t start_row = 0
     ) const;
 
     double last_load_ms() const noexcept;

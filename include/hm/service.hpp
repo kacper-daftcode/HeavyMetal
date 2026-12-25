@@ -44,6 +44,7 @@ bool service_uninstall(const std::string& label, const std::filesystem::path& pl
 bool service_start(const std::string& label, const std::filesystem::path& plist_path, std::string& out_msg);
 bool service_stop(const std::string& label, std::string& out_msg);
 bool service_restart(const std::string& label, const std::filesystem::path& plist_path, std::string& out_msg);
+std::string service_launchd_getenv(const std::string& var_name);
 ServiceStatus service_query_status(
     const std::string& label,
     const std::filesystem::path& plist_path,

@@ -848,6 +848,20 @@ void test_local_pull_and_aliases() {
         CHECK(q3_full.has_value());
         CHECK_EQ(q3_full->hf_repo, std::string("thepiratelab/Qwen4-35B-A3B-HMQ-3b"));
 
+        auto d2 = hm::resolve_builtin_alias("dory2");
+        CHECK(d2.has_value());
+        CHECK_EQ(d2->hf_repo, std::string("thepiratelab/Dory2.0-4B-HMQ"));
+        CHECK_EQ(d2->default_model_id, std::string("dory2-4b"));
+        CHECK(!d2->default_lite_only);
+
+        auto d2_full = hm::resolve_builtin_alias("DORY2-4B");
+        CHECK(d2_full.has_value());
+        CHECK_EQ(d2_full->hf_repo, std::string("thepiratelab/Dory2.0-4B-HMQ"));
+
+        auto d2_5b = hm::resolve_builtin_alias("dory2-5b6b");
+        CHECK(d2_5b.has_value());
+        CHECK_EQ(d2_5b->hf_repo, std::string("thepiratelab/Dory2.0-4B-HMQ"));
+
         CHECK(!hm::resolve_builtin_alias("nonexistent-alias").has_value());
     }
 

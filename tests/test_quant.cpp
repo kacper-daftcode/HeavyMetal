@@ -503,6 +503,243 @@ void test_rht_lloydmax_and_ple4b() {
     }
 }
 
+static void test_dory5b6b_quant_primitives() {
+    // 1. kLm5Codebook symmetry, monotonicity, midpoints, and bucketize_lm5
+    for (int i = 0; i < 16; ++i) {
+        HM_ASSERT(hm::kLm5Codebook[i] == -hm::kLm5Codebook[31 - i]);
+    }
+    for (int i = 0; i < 31; ++i) {
+        HM_ASSERT(hm::kLm5Codebook[i] < hm::kLm5Codebook[i + 1]);
+        const float expected_mid = 0.5f * (hm::kLm5Codebook[i] + hm::kLm5Codebook[i + 1]);
+        HM_ASSERT(std::fabs(hm::kLm5Midpoints[i] - expected_mid) < 1e-6f);
+    }
+    HM_ASSERT(hm::kLm5Midpoints[15] == 0.0f);
+    for (int i = 0; i < 32; ++i) {
+        HM_ASSERT(hm::bucketize_lm5(hm::kLm5Codebook[i]) == static_cast<uint8_t>(i));
+    }
+
+    // 2. float_to_fp16_rne / fp16_to_float exact IEEE-754 RNE (subnormals, zeros, 0.1732f, overflow, all 65536 bit patterns)
+    {
+        // Explicit subnormal & special cases
+        HM_ASSERT(hm::float_to_fp16_rne(0.0f) == 0x0000u);
+        HM_ASSERT(hm::fp16_to_float(0x0000u) == 0.0f);
+        HM_ASSERT(hm::float_to_fp16_rne(-0.0f) == 0x8000u);
+
+        for (uint16_t bits : {uint16_t(0x0000u), uint16_t(0x0001u), uint16_t(0x0200u), uint16_t(0x03FFu), uint16_t(0x0400u), uint16_t(0x7BFFu)}) {
+            const float f = hm::fp16_to_float(bits);
+            HM_ASSERT(hm::float_to_fp16_rne(f) == bits);
+            const _Float16 hw = static_cast<_Float16>(f);
+            HM_ASSERT(hm::float_to_fp16_rne(f) == std::bit_cast<uint16_t>(hw));
+        }
+
+        // Exact 0.1732f check against IEEE-754 _Float16
+        {
+            const uint16_t got = hm::float_to_fp16_rne(0.1732f);
+            const uint16_t exp = std::bit_cast<uint16_t>(static_cast<_Float16>(0.1732f));
+            HM_ASSERT(got == exp);
+            HM_ASSERT(std::fabs(hm::fp16_to_float(got) - 0.1732f) < 1e-4f);
+        }
+
+        // Subnormal RNE tie-to-even & subnormal->normal carry & overflow
+        {
+            const float tiny_samples[] = {
+                std::ldexp(1.0f, -26),                       // underflow -> 0x0000
+                std::ldexp(1.0f, -25),                       // exact half between 0 (even) and 1 -> 0x0000
+                std::ldexp(1.0f, -25) * 1.0001f,             // > half -> 0x0001
+                std::ldexp(1.0f, -24),                       // exact 0x0001
+                std::ldexp(1.5f, -24),                       // exact half between 1 (odd) and 2 -> 0x0002
+                std::ldexp(2.5f, -24),                       // exact half between 2 (even) and 3 -> 0x0002
+                std::ldexp(1.0f, -14) - std::ldexp(1.0f, -25), // 0x03FF + 0.5 ULP -> rounds up to 0x0400
+                65504.0f,                                    // max finite -> 0x7BFF
+                65519.0f,                                    // < 65520 -> 0x7BFF
+                65520.0f,                                    // exact half -> Inf 0x7C00
+                1.0e10f,                                     // overflow -> Inf 0x7C00
+                -1.0e10f,                                    // -overflow -> -Inf 0xFC00
+            };
+            for (float s : tiny_samples) {
+                const uint16_t got = hm::float_to_fp16_rne(s);
+                const uint16_t exp = std::bit_cast<uint16_t>(static_cast<_Float16>(s));
+                HM_ASSERT(got == exp);
+            }
+        }
+
+        // Exhaustive check across all 65536 FP16 patterns
+        for (uint32_t b = 0; b <= 0xFFFFu; ++b) {
+            const uint16_t h = static_cast<uint16_t>(b);
+            const float f = hm::fp16_to_float(h);
+            const uint16_t rt = hm::float_to_fp16_rne(f);
+            if ((h & 0x7C00u) == 0x7C00u && (h & 0x03FFu) != 0u) {
+                // NaN remains NaN
+                HM_ASSERT((rt & 0x7C00u) == 0x7C00u && (rt & 0x03FFu) != 0u);
+            } else {
+                HM_ASSERT(rt == h);
+            }
+        }
+    }
+
+    // 3. fwht128_inplace orthogonality & involution (H_128^2 = I to < 1e-6)
+    {
+        std::mt19937 rng(20261225);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (int trial = 0; trial < 32; ++trial) {
+            float v[128], orig[128];
+            double norm0 = 0.0;
+            for (int i = 0; i < 128; ++i) {
+                orig[i] = nd(rng);
+                v[i] = orig[i];
+                norm0 += double(orig[i]) * double(orig[i]);
+            }
+            hm::fwht128_inplace(v);
+            double norm1 = 0.0;
+            for (int i = 0; i < 128; ++i) norm1 += double(v[i]) * double(v[i]);
+            HM_ASSERT(std::fabs(norm0 - norm1) < 1e-4);
+
+            hm::fwht128_inplace(v);
+            for (int i = 0; i < 128; ++i) {
+                HM_ASSERT(std::fabs(v[i] - orig[i]) < 1e-6f);
+            }
+        }
+    }
+
+    // 4. dory2_rht128_seed determinism & non-zero distinctness across layers and sites
+    {
+        const hm::Dory2RhtSite sites[4] = {
+            hm::Dory2RhtSite::MixerIn,
+            hm::Dory2RhtSite::MixerOut,
+            hm::Dory2RhtSite::AdapterDown,
+            hm::Dory2RhtSite::AdapterUp,
+        };
+        for (int l = 14; l < 38; ++l) {
+            uint32_t s[4];
+            for (int k = 0; k < 4; ++k) {
+                s[k] = hm::dory2_rht128_seed(l, sites[k]);
+                HM_ASSERT(s[k] != 0u);
+                HM_ASSERT(s[k] == hm::dory2_rht128_seed(l, sites[k]));
+            }
+            for (int a = 0; a < 4; ++a) {
+                for (int b = a + 1; b < 4; ++b) {
+                    HM_ASSERT(s[a] != s[b]);
+                }
+            }
+        }
+    }
+
+    // 5. pack_rht128_lm5_group / unpack_rht128_lm5_group exact round-trip across all 32 codes
+    {
+        uint8_t in[128], out[128], packed[hm::kRhtLm5GroupBytes];
+        for (int offset = 0; offset < 32; ++offset) {
+            for (int i = 0; i < 128; ++i) {
+                in[i] = static_cast<uint8_t>((i + offset) & 31);
+            }
+            hm::pack_rht128_lm5_group(in, packed);
+            // Verify exact lo4 (bytes 0..63) and hi1 (bytes 64..79) ABI layout
+            for (int j = 0; j < 64; ++j) {
+                const uint8_t exp_lo = static_cast<uint8_t>((in[2 * j] & 0x0Fu) | ((in[2 * j + 1] & 0x0Fu) << 4u));
+                HM_ASSERT(packed[j] == exp_lo);
+            }
+            for (int j = 0; j < 16; ++j) {
+                uint8_t exp_hi = 0u;
+                for (int b = 0; b < 8; ++b) {
+                    exp_hi |= static_cast<uint8_t>(((in[8 * j + b] >> 4u) & 1u) << b);
+                }
+                HM_ASSERT(packed[64 + j] == exp_hi);
+            }
+            hm::unpack_rht128_lm5_group(packed, out);
+            for (int i = 0; i < 128; ++i) {
+                HM_ASSERT(out[i] == in[i]);
+            }
+        }
+
+        // Dequant zero-scale exact 0.0f & non-zero scale exact codebook lookup
+        float deq[128];
+        hm::dequantize_rht128_lm5_group_rot(packed, 0x0000u, deq);
+        for (int i = 0; i < 128; ++i) HM_ASSERT(deq[i] == 0.0f);
+
+        const uint16_t sc_h = hm::float_to_fp16_rne(0.1732f);
+        const float sc_f = hm::fp16_to_float(sc_h);
+        hm::dequantize_rht128_lm5_group_rot(packed, sc_h, deq);
+        for (int i = 0; i < 128; ++i) {
+            HM_ASSERT(deq[i] == sc_f * hm::kLm5Codebook[out[i]]);
+        }
+    }
+
+    // 6. quantize_rht128_lm5_group RTN SQNR + zero edge case
+    {
+        std::mt19937 rng(506070);
+        std::normal_distribution<float> nd(0.0f, 0.05f);
+        const uint32_t seed = hm::dory2_rht128_seed(14, hm::Dory2RhtSite::MixerIn);
+
+        hm::bf16_t zeros[128]{};
+        uint8_t qz[hm::kRhtLm5GroupBytes];
+        uint16_t sz = 0xFFFFu;
+        hm::quantize_rht128_lm5_group(zeros, 0u, seed, qz, &sz);
+        HM_ASSERT(sz == 0u);
+
+        double sig_sq = 0.0, err_sq = 0.0;
+        for (int g = 0; g < 64; ++g) {
+            hm::bf16_t w_bf[128];
+            float x[128], x_rot[128];
+            for (int i = 0; i < 128; ++i) {
+                w_bf[i] = hm::float_to_bf16_rne(nd(rng));
+                x[i] = nd(rng);
+                x_rot[i] = x[i] * hm::rht_sign(seed, static_cast<uint32_t>(g * 128 + i));
+            }
+            hm::fwht128_inplace(x_rot);
+
+            uint8_t q5[hm::kRhtLm5GroupBytes];
+            uint16_t sc5 = 0;
+            hm::quantize_rht128_lm5_group(w_bf, static_cast<uint32_t>(g * 128), seed, q5, &sc5);
+
+            float w_rot[128];
+            hm::dequantize_rht128_lm5_group_rot(q5, sc5, w_rot);
+            double dot_ref = 0.0, dot_q = 0.0;
+            for (int i = 0; i < 128; ++i) {
+                dot_ref += double(hm::bf16_to_float(w_bf[i])) * double(x[i]);
+                dot_q += double(w_rot[i]) * double(x_rot[i]);
+            }
+            sig_sq += dot_ref * dot_ref;
+            err_sq += (dot_q - dot_ref) * (dot_q - dot_ref);
+        }
+        const double sqnr_db = 10.0 * std::log10(sig_sq / std::max(err_sq, 1e-18));
+        std::printf("  [RHT128-LM5] dot SQNR: %.2f dB\n", sqnr_db);
+        HM_ASSERT(sqnr_db > 24.0);
+    }
+
+    // 7. pack_affine6_t_inline_tile / unpack_affine6_t_inline_tile / dequant exact round-trip across all 64 codes
+    {
+        uint8_t codes_in[256], codes_out[256];
+        hm::AffineScaleBias sb_in[4], sb_out[4];
+        uint8_t tile[hm::kAffine6TInlineTileBytes];
+
+        for (int g = 0; g < 4; ++g) {
+            sb_in[g].scale = hm::float_to_bf16_rne(0.01f * static_cast<float>(g + 1));
+            sb_in[g].bias = hm::float_to_bf16_rne(-0.25f * static_cast<float>(g + 1));
+        }
+        for (int offset = 0; offset < 64; ++offset) {
+            for (int i = 0; i < 256; ++i) {
+                codes_in[i] = static_cast<uint8_t>((i + offset) & 63);
+            }
+            hm::pack_affine6_t_inline_tile(codes_in, sb_in, tile);
+            hm::unpack_affine6_t_inline_tile(tile, codes_out, sb_out);
+            for (int i = 0; i < 256; ++i) {
+                HM_ASSERT(codes_out[i] == codes_in[i]);
+            }
+            for (int g = 0; g < 4; ++g) {
+                HM_ASSERT(sb_out[g].scale.bits == sb_in[g].scale.bits);
+                HM_ASSERT(sb_out[g].bias.bits == sb_in[g].bias.bits);
+            }
+            hm::bf16_t deq_tile[256], deq_ref[256];
+            hm::dequantize_affine6_t_inline_tile(tile, deq_tile);
+            for (int g = 0; g < 4; ++g) {
+                hm::dequantize_affine6_group(tile + g * hm::kAffine6GroupBytes, sb_in[g], deq_ref + g * 64);
+            }
+            for (int i = 0; i < 256; ++i) {
+                HM_ASSERT(deq_tile[i].bits == deq_ref[i].bits);
+            }
+        }
+    }
+}
+
 int main() {
     test_bf16_rne();
     test_pack_unpack_affine6();
@@ -511,6 +748,7 @@ int main() {
     test_progressive_v2_roundtrip();
     test_repack_routed_8b();
     test_rht_lloydmax_and_ple4b();
+    test_dory5b6b_quant_primitives();
     std::printf("[test_quant] ALL PASSED\n");
     return 0;
 }

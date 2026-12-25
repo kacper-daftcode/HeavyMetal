@@ -90,11 +90,13 @@ public:
     size_t page_bytes() const noexcept { return total_page_bytes_; }
     size_t idx_bytes_per_layer() const noexcept { return idx_bytes_per_layer_; }
 
-    uint8_t* idx_page_layer_ptr(uint32_t page_id, uint32_t layer) noexcept {
+    uint8_t* idx_page_layer_ptr(uint32_t page_id, uint32_t layer) {
+        check_idx_page(page_id, layer);
         return idx_k_pool_ + size_t(page_id) * idx_bytes_all_layers_ + size_t(layer) * idx_bytes_per_layer_;
     }
 
-    const uint8_t* idx_page_layer_ptr(uint32_t page_id, uint32_t layer) const noexcept {
+    const uint8_t* idx_page_layer_ptr(uint32_t page_id, uint32_t layer) const {
+        check_idx_page(page_id, layer);
         return idx_k_pool_ + size_t(page_id) * idx_bytes_all_layers_ + size_t(layer) * idx_bytes_per_layer_;
     }
 
@@ -129,6 +131,14 @@ public:
     }
 
 private:
+    void check_idx_page(uint32_t page_id, uint32_t layer) const {
+        if (page_id >= max_pages_ || layer >= num_layers_) {
+            throw std::out_of_range("TrellisKvStorageAdapter: page " + std::to_string(page_id) + " / layer " +
+                                    std::to_string(layer) + " outside pool (" + std::to_string(max_pages_) +
+                                    " pages, " + std::to_string(num_layers_) + " layers)");
+        }
+    }
+
     TrellisKvPool* pool_ = nullptr;
     uint32_t num_layers_ = 0;
     uint32_t max_pages_ = 0;
@@ -338,11 +348,14 @@ struct Qwen4Engine::Impl {
         const uint32_t need_blocks = std::max<uint32_t>((needed_tokens + 3u) / 4u, 64u);
         if (need_blocks <= idx_blocks_cap) return;
         const uint32_t max_blocks = std::max<uint32_t>((opts.max_seq_len + 3u) / 4u, 64u);
-        uint32_t new_cap = std::max<uint32_t>(idx_blocks_cap, 8192u);
-        while (new_cap < need_blocks && new_cap < max_blocks) {
-            new_cap = std::min<uint32_t>(new_cap * 2u, max_blocks);
+        if (need_blocks > max_blocks) {
+            throw std::out_of_range("QSA index needs " + std::to_string(need_blocks) + " blocks, but max_seq_len (" +
+                                    std::to_string(opts.max_seq_len) + ") allows " + std::to_string(max_blocks));
         }
-        new_cap = std::max(new_cap, need_blocks);
+        uint32_t new_cap = std::min<uint32_t>(std::max<uint32_t>(idx_blocks_cap, 8192u), max_blocks);
+        while (new_cap < need_blocks) {
+            new_cap = (new_cap > max_blocks / 2u) ? max_blocks : new_cap * 2u;
+        }
         id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx->mtl_device_raw();
         const uint32_t copy_blocks = preserve_existing
             ? std::min<uint32_t>((cur_seq_len + 3u) / 4u, idx_blocks_cap)
@@ -1468,14 +1481,23 @@ void Qwen4Engine::restore_recurrent_state(std::span<const uint8_t> blob) {
         hdr.num_gdn != impl_->gdn_states.size() || hdr.num_qsa != impl_->qsa_states.size()) {
         throw std::runtime_error("RecurrentStateSnapshot header mismatch");
     }
+    if (hdr.seq_len > impl_->opts.max_seq_len) {
+        throw std::runtime_error("RecurrentStateSnapshot seq_len exceeds max_seq_len");
+    }
+    // Check the whole payload before the first copy so a bad snapshot changes nothing.
+    size_t required = sizeof(AnchorHeader) + [impl_->ple_conv_state length];
+    for (const auto& st : impl_->gdn_states) {
+        required += [st.conv_state length] + [st.s_state length];
+    }
+    for (const auto& st : impl_->qsa_states) {
+        required += [st.idx_tail_k length] + [st.idx_tail_pos length];
+    }
+    if (blob.size() < required) {
+        throw std::runtime_error("RecurrentStateSnapshot payload truncated");
+    }
 
     const uint8_t* p = blob.data() + sizeof(hdr);
-    const uint8_t* end = blob.data() + blob.size();
-
     auto read_into = [&](void* dst, size_t n) {
-        if (static_cast<size_t>(end - p) < n) {
-            throw std::runtime_error("RecurrentStateSnapshot payload truncated");
-        }
         std::memcpy(dst, p, n);
         p += n;
     };
@@ -1664,20 +1686,32 @@ GenerateStats Qwen4Engine::generate_multimodal(
 
             if (match.matched_tokens > 0 && match.anchor_state) {
                 bool restored = false;
-                try {
-                    restore_recurrent_state(*match.anchor_state);
-                    restored = true;
-                } catch (const std::exception&) {
-                    restored = false;
+                AnchorHeader hdr{};
+                if (match.anchor_state->size() >= sizeof(hdr)) {
+                    std::memcpy(&hdr, match.anchor_state->data(), sizeof(hdr));
+                }
+                // host_page_table still describes the previous request here and is rebuilt below,
+                // so the restored pages are checked against the capacity of a full context.
+                const size_t max_pages = (size_t(impl_->opts.max_seq_len) + kKvPageTokens - 1u) / kKvPageTokens;
+                if (hdr.seq_len == match.matched_tokens &&
+                    match.matched_tokens <= impl_->opts.max_seq_len &&
+                    match.kv_page_ids.size() <= max_pages &&
+                    size_t(match.matched_tokens) == match.kv_page_ids.size() * kKvPageTokens) {
+                    try {
+                        // Load the compressed QSA indexer keys of the matched pages, then the
+                        // recurrent state. reset_state() below discards both if either fails.
+                        sync_idx_k_from_pages(match.kv_page_ids);
+                        restore_recurrent_state(*match.anchor_state);
+                        restored = true;
+                    } catch (const std::exception&) {
+                        restored = false;
+                    }
                 }
                 if (restored) {
                     matched_tokens = match.matched_tokens;
                     st.cached_prefix_tokens = matched_tokens;
                     held_cached_pages = std::move(match.kv_page_ids);
                     parent_hash = match.matched_page_hash;
-
-                    // Bind L1 compressed QSA indexer keys zero-copy
-                    sync_idx_k_from_pages(held_cached_pages);
                 } else {
                     if (!match.kv_page_ids.empty()) {
                         impl_->prefix_cache->release_pages(match.kv_page_ids);

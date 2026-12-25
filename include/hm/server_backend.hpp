@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hm/http_server.hpp"
+#include "hm/logging.hpp"
 #include "hm/mtp3.hpp"
 #include "hm/prefix_cache.hpp"
 #include "hm/scheduler.hpp"
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
@@ -18,6 +20,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace hm {
@@ -36,6 +39,97 @@ inline const char* format_log_timestamp(char (&buf)[16]) noexcept {
                   tm_local.tm_hour, tm_local.tm_min, tm_local.tm_sec, ms);
     return buf;
 }
+
+namespace detail {
+
+// snprintf into a std::string of the required size, for hm::Logger messages.
+__attribute__((format(printf, 1, 2)))
+inline std::string format_log_message(const char* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    va_list measure;
+    va_copy(measure, args);
+    const int n = std::vsnprintf(nullptr, 0, fmt, measure);
+    va_end(measure);
+    std::string out;
+    if (n > 0) {
+        out.resize(static_cast<size_t>(n));
+        std::vsnprintf(out.data(), out.size() + 1, fmt, args);
+    }
+    va_end(args);
+    return out;
+}
+
+// Logs an error that can recur on every scheduler step at most once per interval while its text
+// stays the same, and reports how many copies were dropped. Not thread-safe.
+class RepeatedErrorLog {
+public:
+    explicit RepeatedErrorLog(std::string component) : component_(std::move(component)) {}
+
+    void report(const std::string& message) {
+        const auto now = std::chrono::steady_clock::now();
+        if (logged_any_ && message == last_message_) {
+            if (now - last_logged_ < kInterval) {
+                ++suppressed_;
+                return;
+            }
+            log_error(component_, message + " (repeated " + std::to_string(suppressed_ + 1) + " times)");
+        } else {
+            if (suppressed_ > 0) {
+                log_error(component_, "Previous error repeated " + std::to_string(suppressed_) + " more times");
+            }
+            log_error(component_, message);
+            last_message_ = message;
+        }
+        logged_any_ = true;
+        last_logged_ = now;
+        suppressed_ = 0;
+    }
+
+private:
+    static constexpr std::chrono::seconds kInterval{5};
+    std::string component_;
+    std::string last_message_;
+    std::chrono::steady_clock::time_point last_logged_{};
+    uint64_t suppressed_ = 0;
+    bool logged_any_ = false;
+};
+
+inline size_t common_token_prefix(std::span<const int32_t> a, std::span<const int32_t> b) noexcept {
+    const size_t n = std::min(a.size(), b.size());
+    return static_cast<size_t>(std::mismatch(a.begin(), a.begin() + static_cast<ptrdiff_t>(n), b.begin()).first -
+                               a.begin());
+}
+
+// L1 anchor positions for a /v1/decide prompt: the end of the policy block, shared by requests with
+// the same policy, and the end of the whole context prefix, shared by every decision of a request.
+// `shared_tokens(text)` returns how many leading prompt tokens are the same when the user message
+// text is only `text`. Positions are page-aligned, sorted and unique.
+template <typename SharedTokensFn>
+std::vector<uint32_t> decision_anchor_hints(
+    const std::string& prefix,
+    size_t prompt_tokens,
+    SharedTokensFn&& shared_tokens
+) {
+    std::vector<uint32_t> hints;
+    auto add = [&](const std::string& text) {
+        const size_t hint = (shared_tokens(text) / kKvPageTokens) * kKvPageTokens;
+        if (hint >= kKvPageTokens && hint < prompt_tokens) {
+            hints.push_back(static_cast<uint32_t>(hint));
+        }
+    };
+    // Prefix layout: "<instruction>\n\n[Policy:\n<policy>\n\n]Context:\n<context>\n\n"
+    const size_t ctx_pos = prefix.find("\n\nContext:\n");
+    if (ctx_pos != std::string::npos && prefix.find("Policy:\n") < ctx_pos) {
+        add(prefix.substr(0, ctx_pos + 2));
+    }
+    add(prefix);
+    std::sort(hints.begin(), hints.end());
+    hints.erase(std::unique(hints.begin(), hints.end()), hints.end());
+    return hints;
+}
+
+} // namespace detail
 
 struct ServerEngineConfig {
     std::filesystem::path model_dir;     // Path to HMQ model directory (required)
@@ -277,6 +371,9 @@ public:
     IdleStatus idle_status() const noexcept override;
     void set_idle_timeout_sec(uint32_t timeout_sec);
     bool unload_if_idle() override;
+    // Unload when nothing is running and the backend has been idle for `required_idle_ms`.
+    // Returns true if the engine is unloaded afterwards; `reason` is written to the log.
+    bool unload_if_idle(const char* reason, int64_t required_idle_ms = 0);
     bool is_loaded() const noexcept override;
     void shutdown();
 

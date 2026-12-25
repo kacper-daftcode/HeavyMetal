@@ -155,10 +155,36 @@ bool detect_code_in_text(std::string_view text) noexcept {
     return false;
 }
 
+ModelArchitecture effective_architecture(const AutoRouterModelInfo& m) noexcept {
+    if (m.architecture != ModelArchitecture::Unknown) return m.architecture;
+    if (m.arch == "qwen4_moe") return ModelArchitecture::Qwen4Moe;
+    if (m.arch == "bailing_moe_v3") return ModelArchitecture::BailingMoeV3;
+    if (m.arch == "dory2") return ModelArchitecture::Dory2;
+    return ModelArchitecture::Unknown;
+}
+
+bool is_dory2_model(const AutoRouterModelInfo& m) noexcept {
+    const ModelArchitecture arch = effective_architecture(m);
+    if (arch == ModelArchitecture::Dory2) return true;
+    return arch == ModelArchitecture::Unknown && !m.is_lite && contains_ci(m.id, "dory");
+}
+
+bool is_vision_capable(const AutoRouterModelInfo& m) noexcept {
+    const ModelArchitecture arch = effective_architecture(m);
+    if (arch == ModelArchitecture::Dory2 || arch == ModelArchitecture::BailingMoeV3) {
+        return false; // Positive architecture guard: text-only engines never accept vision
+    }
+    if (is_dory2_model(m)) return false;
+    return m.supports_vision;
+}
+
 bool is_lightweight_model(const AutoRouterModelInfo& m) noexcept {
-    if (m.arch == "bailing_moe_v3") return true;
-    if (!m.is_lite && (contains_ci(m.id, "edge0") || contains_ci(m.id, "bailing"))) return true;
-    if (!m.is_lite && m.arch != "qwen4_moe" &&
+    const ModelArchitecture arch = effective_architecture(m);
+    if (arch == ModelArchitecture::BailingMoeV3 || arch == ModelArchitecture::Dory2) return true;
+    if (!m.is_lite && (contains_ci(m.id, "edge0") || contains_ci(m.id, "bailing") || contains_ci(m.id, "dory"))) {
+        return true;
+    }
+    if (!m.is_lite && arch != ModelArchitecture::Qwen4Moe &&
         m.estimated_memory_bytes > 0 && m.estimated_memory_bytes <= kLightweightMemoryCutoffBytes) {
         return true;
     }
@@ -222,6 +248,17 @@ const AutoRouterModelInfo* pick_full_preferred(
     }
     if (const auto* m = pick_best_matching(models, prompt_tokens, [](const AutoRouterModelInfo& x) {
             return is_lite_profile(x);
+        })) {
+        return m;
+    }
+    // When no heavy/lite model is registered, prefer Dory2 (elastic multi-loop reasoning) over Edge0.
+    if (const auto* m = pick_best_matching(models, prompt_tokens, [prompt_tokens](const AutoRouterModelInfo& x) {
+            return is_dory2_model(x) && fits_context(x, prompt_tokens);
+        })) {
+        return m;
+    }
+    if (const auto* m = pick_best_matching(models, prompt_tokens, [](const AutoRouterModelInfo& x) {
+            return is_dory2_model(x);
         })) {
         return m;
     }
@@ -340,6 +377,7 @@ AutoRouterSignals extract_router_signals(
     sig.force_empty_think = req.effective_force_empty_think();
     sig.tool_count = req.tools.size();
     sig.has_tools = !req.tools.empty();
+    sig.num_loops = req.num_loops;
 
     // Resolve normalized reasoning effort from explicit request fields or effective default.
     if (req.reasoning_effort.has_value() && !req.reasoning_effort->empty()) {
@@ -351,6 +389,9 @@ AutoRouterSignals extract_router_signals(
     } else {
         sig.reasoning_effort = "high";
     }
+    sig.wants_medium_effort = (sig.reasoning_effort == "medium" ||
+                               sig.reasoning_effort == "efficient" ||
+                               req.medium_effort.has_value());
 
     size_t image_count = 0;
     size_t extra_structured_chars = 0;
@@ -433,7 +474,7 @@ RouteDecision select_auto_model(
     }
     if (models.size() == 1) {
         std::string reason = "single_registered_model";
-        if (sig.has_images && !models[0].supports_vision) {
+        if (sig.has_images && !is_vision_capable(models[0])) {
             reason += " (no vision-capable model registered)";
         }
         return RouteDecision{models[0].id, std::move(reason)};
@@ -445,15 +486,16 @@ RouteDecision select_auto_model(
     const bool non_thinking = (effort == "off") || sig.force_empty_think;
 
     // Rule 1: Vision (has_images) -> MUST pick vision-capable model (Qwen4 Full, or Lite if prefer_eco).
+    // Positive architecture check guarantees Dory2 and Edge0 are NEVER selected for vision requests.
     if (sig.has_images) {
         const AutoRouterModelInfo* chosen = nullptr;
         if (eco_mode) {
             chosen = pick_best_matching(models, sig.estimated_prompt_tokens, [](const AutoRouterModelInfo& m) {
-                return m.supports_vision && is_lite_profile(m);
+                return is_vision_capable(m) && is_lite_profile(m);
             });
             if (!chosen) {
                 chosen = pick_best_matching(models, sig.estimated_prompt_tokens, [](const AutoRouterModelInfo& m) {
-                    return m.supports_vision;
+                    return is_vision_capable(m);
                 });
             }
             if (chosen) {
@@ -466,11 +508,11 @@ RouteDecision select_auto_model(
             }
         } else {
             chosen = pick_best_matching(models, sig.estimated_prompt_tokens, [](const AutoRouterModelInfo& m) {
-                return m.supports_vision && !is_lite_profile(m);
+                return is_vision_capable(m) && !is_lite_profile(m);
             });
             if (!chosen) {
                 chosen = pick_best_matching(models, sig.estimated_prompt_tokens, [](const AutoRouterModelInfo& m) {
-                    return m.supports_vision;
+                    return is_vision_capable(m);
                 });
             }
             if (chosen) {
@@ -482,11 +524,33 @@ RouteDecision select_auto_model(
                 };
             }
         }
-        const AutoRouterModelInfo* fallback = pick_full_preferred(models, sig.estimated_prompt_tokens);
+        const AutoRouterModelInfo* fallback = pick_best_matching(
+            models, sig.estimated_prompt_tokens, [](const AutoRouterModelInfo& m) {
+                return !is_dory2_model(m);
+            });
+        if (!fallback) fallback = pick_full_preferred(models, sig.estimated_prompt_tokens);
         return RouteDecision{
             fallback->id,
             "vision: no vision-capable model registered; falling back to default"
         };
+    }
+
+    // Rule 1b: Explicit Dory2 controls (num_loops or medium/efficient effort) on text requests ->
+    // route directly to Dory2 when available and within its 256K context limit.
+    const bool wants_dory2 = sig.num_loops.has_value() || sig.wants_medium_effort ||
+                             effort == "medium" || effort == "efficient";
+    if (wants_dory2) {
+        if (const auto* dory = pick_best_matching(
+                models, sig.estimated_prompt_tokens, [&](const AutoRouterModelInfo& m) {
+                    return is_dory2_model(m) && fits_context(m, sig.estimated_prompt_tokens);
+                })) {
+            return RouteDecision{
+                dory->id,
+                sig.num_loops.has_value()
+                    ? "dory2_controls: explicit num_loops requested"
+                    : "dory2_controls: medium/efficient reasoning effort requested"
+            };
+        }
     }
 
     // Rule 2: Long context (estimated_prompt_tokens > 32768) -> pick model with largest max_seq_len.

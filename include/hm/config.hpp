@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace hm {
@@ -42,6 +43,18 @@ struct ModelEntryConfig {
     bool mtp3_enabled = true;
     uint32_t mtp3_draft_vocab_shortlist = 98304;
     bool fast_i8_prefill = false;
+
+    // Dory 2.0 (Engine 7) execution knobs
+    uint32_t num_loops = 2;                           // Default recurrent loops in [1, max_loops]
+    uint32_t max_loops = 4;                           // Max allocated recurrent loops in [1, 4]
+    std::string recurrent_kv_cache_mode = "per_loop"; // "per_loop" | "last_loop"
+    std::string kv_quant = "bf16";                    // "bf16" | "q8_0"
+    bool loop_draft = false;                          // Experimental self-speculative loop drafting
+    uint32_t draft_loops = 1;                         // Draft loop count in [1, 3]
+    uint32_t loop_draft_k = 3;                        // Speculative draft tokens per step in [1, 3]
+    bool effort_scales_loops = false;                 // Optional policy: map reasoning_effort -> num_loops
+    bool sparse_mlp_down = true;                      // Lossless transposed BF16 sparse MLP down_proj (M <= 4)
+    bool int8_prefill = false;                        // Per-group-64 INT8 NAX prefill (false = lossless BF16 NAX)
 
     // Per-model cache & lifecycle overrides
     std::optional<bool> enable_prefix_cache;
@@ -107,6 +120,9 @@ AppConfig load_app_config(const std::filesystem::path& path);
 // Apply HM_* environment variable overrides on top of loaded config.
 void apply_env_overrides(AppConfig& cfg);
 
+// Check the effective credential after all environment and CLI overrides.
+void validate_server_auth(const AppConfig& cfg);
+
 // Serialize AppConfig to pretty JSON and atomically write it to disk.
 void save_app_config(const AppConfig& cfg, const std::filesystem::path& path);
 
@@ -131,11 +147,20 @@ ServerEngineConfig resolve_model_engine_config(
 
 // Estimate peak unified memory footprint (weights + PLE + KV pool + recurrent buffers) for a model.
 uint64_t estimate_model_memory_bytes(const ServerEngineConfig& cfg);
+uint64_t estimate_model_memory_bytes(const ServerEngineConfig& cfg, const ModelEntryConfig& entry);
 
 // Build a stable cache namespace fingerprint (architecture + quant + format + file sizes + fast_i8).
+// For Dory2, mixes content_blake3, converter_abi_version, quant_mode, kv_mode, kv_quant, max_loops,
+// effective int8_prefill, sparse_mlp_down, and BLAKE3 hashes of tokenizer.json + chat_template.jinja
+// (when model_dir is provided).
 std::string compute_model_cache_fingerprint(
     const HmqManifest& manifest,
-    bool fast_i8_prefill
+    bool fast_i8_prefill,
+    std::string_view dory2_kv_mode = "per_loop",
+    std::string_view dory2_kv_quant = "bf16",
+    uint32_t dory2_max_loops = 4,
+    const std::filesystem::path& model_dir = {},
+    bool dory2_sparse_mlp_down = true
 );
 
 } // namespace hm

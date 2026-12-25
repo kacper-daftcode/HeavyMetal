@@ -91,7 +91,9 @@ bool is_auto_model_alias(std::string_view model) noexcept {
 }
 
 bool is_fast_small_model(std::string_view model_id) noexcept {
-    return contains_ci(model_id, "edge0") || contains_ci(model_id, "bailing");
+    return contains_ci(model_id, "edge0") ||
+           contains_ci(model_id, "bailing") ||
+           contains_ci(model_id, "dory");
 }
 
 bool is_lite_model(std::string_view model_id) noexcept {
@@ -574,6 +576,36 @@ JevDecisionRequest parse_jev_decision_request(
         req.no_touch_idle = nti->as_bool();
     }
 
+    auto extract_jev_num_loops = [&](const JsonValue& container, std::string_view label) {
+        const JsonValue* v = container.find("num_loops");
+        if (!v || v->is_null()) return;
+        if (!v->is_int()) {
+            throw std::invalid_argument("'" + std::string(label) + "' must be an integer in [1, 4]");
+        }
+        const int64_t lv = v->as_int();
+        if (lv < 1 || lv > 4) {
+            throw std::invalid_argument("'" + std::string(label) + "' must be in [1, 4]");
+        }
+        const uint32_t ulv = static_cast<uint32_t>(lv);
+        if (req.num_loops.has_value() && *req.num_loops != ulv) {
+            throw std::invalid_argument("Conflicting 'num_loops' values in /v1/decide request");
+        }
+        req.num_loops = ulv;
+    };
+    extract_jev_num_loops(body, "num_loops");
+    if (const JsonValue* vx = body.find("vllm_xargs"); vx && !vx->is_null()) {
+        if (!vx->is_object()) throw std::invalid_argument("'vllm_xargs' must be a JSON object");
+        extract_jev_num_loops(*vx, "vllm_xargs.num_loops");
+    }
+    if (const JsonValue* eb = body.find("extra_body"); eb && !eb->is_null()) {
+        if (!eb->is_object()) throw std::invalid_argument("'extra_body' must be a JSON object");
+        extract_jev_num_loops(*eb, "extra_body.num_loops");
+        if (const JsonValue* vx = eb->find("vllm_xargs"); vx && !vx->is_null()) {
+            if (!vx->is_object()) throw std::invalid_argument("'extra_body.vllm_xargs' must be a JSON object");
+            extract_jev_num_loops(*vx, "extra_body.vllm_xargs.num_loops");
+        }
+    }
+
     const JsonValue* decs = body.find("decisions");
     if (!decs || !decs->is_array()) {
         throw std::invalid_argument("'decisions' must be a non-empty array");
@@ -751,7 +783,8 @@ Hash256 compute_prior_cache_key(
     std::string_view model_id,
     const JevDecisionSpec& dec,
     bool reversed_order,
-    std::string_view policy
+    std::string_view policy,
+    std::optional<uint32_t> num_loops
 ) {
     const std::vector<std::string> opts = effective_options(dec);
     Blake3Hasher hasher = Blake3Hasher::derive_key(kPriorHashDomain);
@@ -766,6 +799,11 @@ Hash256 compute_prior_cache_key(
         hash_length_prefixed(hasher, opt);
     }
     hasher.update_u32_le(reversed_order ? 1u : 0u);
+    if (num_loops.has_value()) {
+        static constexpr std::string_view kLoopsTag = "|num_loops=";
+        hasher.update(kLoopsTag);
+        hasher.update_u32_le(*num_loops);
+    }
     return hasher.finalize();
 }
 
@@ -1097,7 +1135,8 @@ JevDecisionResponse evaluate_jev_request(
     JevPriorCache& prior_cache,
     const JevScoreFn& score_fn,
     bool parallel_scoring,
-    const std::function<bool()>& is_cancelled
+    const std::function<bool()>& is_cancelled,
+    JevProgressStats* progress
 ) {
     if (!score_fn) {
         throw std::invalid_argument("evaluate_jev_request: score_fn must not be null");
@@ -1121,7 +1160,13 @@ JevDecisionResponse evaluate_jev_request(
         throw std::invalid_argument("evaluate_jev_request: escalate_below must be finite in [0, 1]");
     }
 
+    // Set when a parallel pass fails so its peers stop. Kept separate from the caller's own
+    // disconnect state, which must not change on an ordinary error.
+    std::atomic<bool> abort_peers{false};
     auto check_cancelled = [&]() {
+        if (abort_peers.load(std::memory_order_acquire)) {
+            throw std::runtime_error("Jev scoring aborted: another pass failed");
+        }
         if (is_cancelled && is_cancelled()) {
             throw std::runtime_error("Client disconnected during /v1/decide");
         }
@@ -1139,6 +1184,16 @@ JevDecisionResponse evaluate_jev_request(
     std::atomic<uint64_t> total_cached_tokens{0};
     const std::vector<std::string> empty_images;
 
+    auto record_pass = [&](const JevScoreOutput& out) {
+        total_prompt_tokens.fetch_add(out.prompt_tokens, std::memory_order_relaxed);
+        total_cached_tokens.fetch_add(out.cached_tokens, std::memory_order_relaxed);
+        if (progress != nullptr) {
+            progress->prompt_tokens.fetch_add(out.prompt_tokens, std::memory_order_relaxed);
+            progress->cached_tokens.fetch_add(out.cached_tokens, std::memory_order_relaxed);
+            progress->completed_passes.fetch_add(1, std::memory_order_relaxed);
+        }
+    };
+
     auto evaluate_subset = [&](const std::string& model,
                                const std::vector<size_t>& indices,
                                bool mark_escalated) {
@@ -1147,41 +1202,43 @@ JevDecisionResponse evaluate_jev_request(
         std::vector<std::vector<float>> priors;
         if (req.calibrate == JevCalibrationMode::Prior) {
             priors.resize(indices.size());
+            const std::string prior_prefix = build_jev_context_prefix("", req.policy);
             for (size_t k = 0; k < indices.size(); ++k) {
                 check_cancelled();
                 const JevDecisionSpec& dec = req.decisions[indices[k]];
                 const size_t expected_opts = effective_options(dec).size();
-                const Hash256 prior_key =
-                    compute_prior_cache_key(model, dec, /*reversed_order=*/false, req.policy);
+                const Hash256 prior_key = compute_prior_cache_key(
+                    model, dec, /*reversed_order=*/false, req.policy, req.num_loops);
 
                 auto cached = prior_cache.get(prior_key);
                 if (cached.has_value() && cached->size() == expected_opts) {
                     priors[k] = std::move(*cached);
                 } else {
                     const JevPromptParts prior_parts =
-                        build_jev_prior_prompt_parts(dec, /*reversed_order=*/false, req.policy);
+                        build_prompt_parts_with_prefix({}, dec, /*reversed_order=*/false);
                     JevScoreOutput prior_out = score_fn(
                         model,
-                        prior_parts.context_prefix,
+                        prior_prefix,
                         prior_parts.question_suffix,
                         empty_images,
                         prior_parts.option_labels
                     );
+                    record_pass(prior_out);
                     if (prior_out.candidate_logits.size() != prior_parts.option_labels.size()) {
                         throw std::runtime_error(
                             "Jev score_fn returned " + std::to_string(prior_out.candidate_logits.size()) +
                             " prior logits for decision '" + dec.id + "' on model '" + model +
                             "' (expected " + std::to_string(prior_parts.option_labels.size()) + ")");
                     }
-                    total_prompt_tokens.fetch_add(prior_out.prompt_tokens, std::memory_order_relaxed);
-                    total_cached_tokens.fetch_add(prior_out.cached_tokens, std::memory_order_relaxed);
                     prior_cache.put(prior_key, prior_out.candidate_logits);
                     priors[k] = std::move(prior_out.candidate_logits);
                 }
             }
         }
 
-        // Phase 2: Build all contextual passes (fwd, plus rev for Permute) sharing `context_prefix`.
+        // Phase 2: Build all contextual passes (fwd, plus rev for Permute) sharing one `context_prefix`
+        // string. `parts.context_prefix` stays empty so a long context is not copied per pass.
+        const std::string context_prefix = build_jev_context_prefix(req.context, req.policy);
         struct PassTask {
             size_t subset_idx = 0;
             bool is_rev = false;
@@ -1192,9 +1249,9 @@ JevDecisionResponse evaluate_jev_request(
         tasks.reserve(indices.size() * (is_perm ? 2u : 1u));
         for (size_t k = 0; k < indices.size(); ++k) {
             const JevDecisionSpec& dec = req.decisions[indices[k]];
-            tasks.push_back(PassTask{k, false, build_jev_prompt_parts(req, dec, /*reversed_order=*/false)});
+            tasks.push_back(PassTask{k, false, build_prompt_parts_with_prefix({}, dec, /*reversed_order=*/false)});
             if (is_perm) {
-                tasks.push_back(PassTask{k, true, build_jev_prompt_parts(req, dec, /*reversed_order=*/true)});
+                tasks.push_back(PassTask{k, true, build_prompt_parts_with_prefix({}, dec, /*reversed_order=*/true)});
             }
         }
 
@@ -1213,11 +1270,12 @@ JevDecisionResponse evaluate_jev_request(
             const JevDecisionSpec& dec = req.decisions[indices[tk.subset_idx]];
             JevScoreOutput out = score_fn(
                 model,
-                tk.parts.context_prefix,
+                context_prefix,
                 tk.parts.question_suffix,
                 req.images,
                 tk.parts.option_labels
             );
+            record_pass(out);
             if (out.candidate_logits.size() != tk.parts.option_labels.size()) {
                 throw std::runtime_error(
                     "Jev score_fn returned " + std::to_string(out.candidate_logits.size()) +
@@ -1225,8 +1283,6 @@ JevDecisionResponse evaluate_jev_request(
                     "' on model '" + model + "' (expected " +
                     std::to_string(tk.parts.option_labels.size()) + ")");
             }
-            total_prompt_tokens.fetch_add(out.prompt_tokens, std::memory_order_relaxed);
-            total_cached_tokens.fetch_add(out.cached_tokens, std::memory_order_relaxed);
             if (!tk.is_rev) fwd_outs[tk.subset_idx] = std::move(out);
             else rev_outs[tk.subset_idx] = std::move(out);
         };
@@ -1235,33 +1291,53 @@ JevDecisionResponse evaluate_jev_request(
             // Always run task 0 first to populate L1 PrefixCache & Vision ImageCache cleanly.
             run_task(0);
             if (tasks.size() > 1) {
-                if (parallel_scoring && tasks.size() >= 3) {
+                if (parallel_scoring && tasks.size() >= 2) {
+                    // Two workers leave scheduler slots free for other requests.
                     const size_t rem = tasks.size() - 1;
-                    const size_t n_workers = std::min<size_t>(4u, rem);
+                    const size_t n_workers = std::min<size_t>(2u, rem);
                     std::atomic<size_t> next_idx{1};
                     std::mutex err_mu;
                     std::exception_ptr first_err = nullptr;
-                    std::atomic<bool> failed{false};
 
                     std::vector<std::thread> workers;
+                    // Joins on every exit path. If starting a thread throws, the running workers
+                    // are told to stop first; an unjoined std::thread would call std::terminate.
+                    struct JoinGuard {
+                        std::vector<std::thread>& threads;
+                        std::atomic<bool>& abort;
+                        bool all_started = false;
+                        ~JoinGuard() {
+                            if (!all_started) abort.store(true, std::memory_order_release);
+                            join();
+                        }
+                        void join() {
+                            for (auto& th : threads) {
+                                if (th.joinable()) th.join();
+                            }
+                        }
+                    } guard{workers, abort_peers};
+
                     workers.reserve(n_workers);
                     for (size_t w = 0; w < n_workers; ++w) {
                         workers.emplace_back([&]() {
-                            while (!failed.load(std::memory_order_acquire)) {
+                            while (true) {
                                 const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
                                 if (i >= tasks.size()) break;
                                 try {
                                     run_task(i);
                                 } catch (...) {
-                                    failed.store(true, std::memory_order_release);
+                                    // Record the error before aborting peers, so their abort
+                                    // exceptions can never replace the original one.
                                     std::lock_guard<std::mutex> lk(err_mu);
                                     if (!first_err) first_err = std::current_exception();
+                                    abort_peers.store(true, std::memory_order_release);
                                     break;
                                 }
                             }
                         });
                     }
-                    for (auto& th : workers) th.join();
+                    guard.all_started = true;
+                    guard.join();
                     if (first_err) std::rethrow_exception(first_err);
                 } else {
                     for (size_t i = 1; i < tasks.size(); ++i) {
@@ -1374,10 +1450,12 @@ JevDecisionResponse JevRunner::run(
     const std::string& escalate_model,
     const JevScoreFn& score_fn,
     bool parallel_scoring,
-    const std::function<bool()>& is_cancelled
+    const std::function<bool()>& is_cancelled,
+    JevProgressStats* progress
 ) {
     return evaluate_jev_request(
-        req, primary_model, escalate_model, prior_cache_, score_fn, parallel_scoring, is_cancelled);
+        req, primary_model, escalate_model, prior_cache_, score_fn, parallel_scoring, is_cancelled,
+        progress);
 }
 
 } // namespace hm

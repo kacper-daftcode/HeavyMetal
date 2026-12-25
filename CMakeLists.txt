@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(HeavyMetal VERSION 0.2.0 LANGUAGES CXX OBJCXX ASM)
+project(HeavyMetal VERSION 0.3.0 LANGUAGES CXX OBJCXX ASM)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -61,6 +61,7 @@ set(HM_METAL_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/engine6_bailing_prefill_w3.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/engine6_bailing_decode_w3.metal
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/engine6_bailing_decode_w5.metal
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/engine7_dory.metal
 )
 set(HM_METAL_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/common.metal
@@ -123,6 +124,7 @@ add_library(hm_core STATIC
     src/core/prefix_cache.cpp
     src/convert/converter.cpp
     src/convert/bailing_converter.cpp
+    src/convert/dory_converter.cpp
     src/tokenizer/tokenizer.cpp
     src/tokenizer/bailing_tokenizer.cpp
     src/runtime/scheduler.cpp
@@ -147,14 +149,17 @@ add_library(hm_metal STATIC
     src/metal/loader.mm
     src/metal/kernels.mm
     src/metal/bailing_kernels.mm
+    src/metal/dory_kernels.mm
     src/metal/qsa_ple.mm
     src/metal/trellis_kv.mm
     src/metal/vision.mm
     src/runtime/mtp3.mm
     src/runtime/engine.mm
     src/runtime/bailing_engine.mm
+    src/runtime/dory_engine.mm
     src/runtime/server_backend.mm
     src/runtime/bailing_server_backend.mm
+    src/runtime/dory_server_backend.mm
     src/runtime/model_manager.mm
     src/runtime/serve_runner.cpp
     src/runtime/generate_runner.cpp
@@ -223,6 +228,10 @@ add_executable(bench_edge0_bailing tests/bench_edge0_bailing.mm)
 target_compile_options(bench_edge0_bailing PRIVATE -fobjc-arc)
 target_link_libraries(bench_edge0_bailing PRIVATE hm_metal)
 
+add_executable(bench_dory tests/bench_dory.mm)
+target_compile_options(bench_dory PRIVATE -fobjc-arc)
+target_link_libraries(bench_dory PRIVATE hm_metal)
+
 # Tests
 if(HM_ENABLE_TESTS)
     enable_testing()
@@ -238,6 +247,10 @@ if(HM_ENABLE_TESTS)
     add_executable(test_bailing_tokenizer tests/test_bailing_tokenizer.cpp)
     target_link_libraries(test_bailing_tokenizer PRIVATE hm_core)
     add_test(NAME test_bailing_tokenizer COMMAND test_bailing_tokenizer)
+
+    add_executable(test_dory_tokenizer tests/test_dory_tokenizer.cpp)
+    target_link_libraries(test_dory_tokenizer PRIVATE hm_core)
+    add_test(NAME test_dory_tokenizer COMMAND test_dory_tokenizer)
 
     add_executable(test_prefix_cache tests/test_prefix_cache.cpp)
     target_link_libraries(test_prefix_cache PRIVATE hm_core)
@@ -281,6 +294,20 @@ if(HM_ENABLE_TESTS)
     target_compile_options(test_bailing_kernels PRIVATE -fobjc-arc)
     target_link_libraries(test_bailing_kernels PRIVATE hm_metal)
     add_test(NAME test_bailing_kernels COMMAND test_bailing_kernels)
+
+    add_executable(test_dory_kernels tests/test_dory_kernels.mm)
+    target_compile_options(test_dory_kernels PRIVATE -fobjc-arc)
+    target_link_libraries(test_dory_kernels PRIVATE hm_metal)
+    add_test(NAME test_dory_kernels COMMAND test_dory_kernels)
+
+    add_executable(test_dory_integration tests/test_dory_integration.cpp)
+    target_link_libraries(test_dory_integration PRIVATE hm_core)
+    add_test(NAME test_dory_integration COMMAND test_dory_integration)
+
+    add_executable(test_dory_server_live tests/test_dory_server_live.mm)
+    target_compile_options(test_dory_server_live PRIVATE -fobjc-arc)
+    target_link_libraries(test_dory_server_live PRIVATE hm_metal)
+    add_test(NAME test_dory_server_live COMMAND test_dory_server_live)
 
     add_executable(test_production_readiness tests/test_production_readiness.cpp)
     target_link_libraries(test_production_readiness PRIVATE hm_metal)

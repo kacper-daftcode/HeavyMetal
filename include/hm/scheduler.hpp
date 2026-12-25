@@ -69,6 +69,8 @@ struct InferenceRequest {
     uint64_t request_id = 0; // Auto-assigned monotonically if 0
     RequestPriority priority = RequestPriority::Normal;
     ModelProfile profile = ModelProfile::Full;
+    Hash256 prefix_root_hash{}; // Optional explicit PrefixCache root hash (zero -> compute_profile_root_hash(profile))
+    uint8_t exec_variant = 0;   // Execution variant (0 = default; Dory2 encodes num_loops in 1..4)
     std::vector<int32_t> prompt_ids;
     std::vector<VisionSpan> vision_spans;
     SamplingParams sampling_params{};
@@ -81,6 +83,10 @@ struct InferenceRequest {
     uint32_t mtp_draft_k = 3;
     bool is_turn_boundary = true;      // Anchor GDN state at end of prompt prefill / completion
     bool pin_prefix_on_commit = false; // Pin prompt prefix in L1/L2 cache (e.g. Anthropic cache_control)
+    bool persist_l2 = true;            // false: keep this request's KV pages & anchors in L1 only
+    // Extra prompt positions (multiples of 64) to anchor in L1, e.g. the end of a prefix shared by
+    // several upcoming requests. Prefill chunks are split to land on them; invalid hints are ignored.
+    std::vector<uint32_t> anchor_hints;
     // Optional Jev single-pass decision mode: runs prefill only, extracts exact FP32 logits for
     // `decision_candidate_tokens` at the final prompt token, invokes `on_decision_logits`, and stops!
     std::vector<int32_t> decision_candidate_tokens;
@@ -99,6 +105,7 @@ struct SlotSnapshot {
     uint64_t request_id = 0;
     RequestPriority priority = RequestPriority::Normal;
     ModelProfile profile = ModelProfile::Full;
+    uint8_t exec_variant = 0;
     SlotPhase phase = SlotPhase::Empty;
 
     uint32_t prompt_len = 0;
@@ -131,6 +138,7 @@ struct SchedulerConfig {
     bool commit_generated_pages = true;            // Commit newly completed 64-tok pages during/after decode
     uint32_t mtp_max_active_slots = 8;             // Concurrency threshold above which MTP3 drafting is disabled
     bool mtp_adaptive_k = false;                   // Adaptive MTP3 draft depth by active decoders (C<=2: K<=3, C<=4: K<=1, C>=5: K=0)
+    bool mtp_same_variant_only = false;            // When true, count only Decoding peers sharing the same (profile, exec_variant)
 };
 
 struct SchedulerMetrics {
@@ -177,6 +185,7 @@ struct PrefillChunkRequest {
     uint32_t slot_id = 0;
     uint64_t request_id = 0;
     ModelProfile profile = ModelProfile::Full;
+    uint8_t exec_variant = 0;
     uint32_t past_len = 0;
     std::span<const int32_t> tokens;
     std::span<const int32_t> prompt_tokens; // Optional full prompt for dynamic shortlist tracking across PrefixCache hits
@@ -204,6 +213,7 @@ struct PrefillChunkOutput {
 struct DecodeVerifySlotInput {
     uint32_t slot_id = 0;
     ModelProfile profile = ModelProfile::Full;
+    uint8_t exec_variant = 0;
     uint32_t past_len = 0;
     int32_t committed_token = 0;
     std::span<const int32_t> draft_tokens; // Length K in [0, 3]
@@ -242,6 +252,7 @@ struct CommitVerifySlotInput {
 struct DraftMtp3Request {
     uint32_t slot_id = 0;
     ModelProfile profile = ModelProfile::Full;
+    uint8_t exec_variant = 0;
     uint32_t pos = 0;               // MTP KV position (seq_len - 1)
     int32_t committed_token = 0;
     uint32_t k = 3;
@@ -258,6 +269,7 @@ struct DraftMtp3Request {
 struct DecodeBurstInput {
     uint32_t slot_id = 0;
     ModelProfile profile = ModelProfile::Full;
+    uint8_t exec_variant = 0;
     uint32_t past_len = 0;
     int32_t committed_token = 0;
     uint32_t burst_k = 4;               // Sequential M=1 steps fused into ONE Metal CB
@@ -345,6 +357,19 @@ public:
         const std::vector<uint8_t>& anchor_blob
     ) = 0;
 
+    // Execution-variant-aware anchor restore (e.g. Dory2 verifies header.num_loops == exec_variant
+    // BEFORE mutating live slot state). Default forwards to 4-arg restore_gdn_anchor.
+    virtual bool restore_gdn_anchor(
+        uint32_t slot_id,
+        uint32_t seq_len,
+        std::span<const uint32_t> kv_page_ids,
+        const std::vector<uint8_t>& anchor_blob,
+        uint8_t exec_variant
+    ) {
+        (void)exec_variant;
+        return restore_gdn_anchor(slot_id, seq_len, kv_page_ids, anchor_blob);
+    }
+
     // Capture a GDN recurrent state anchor blob for `slot_id` at `seq_len` (multiple of 64).
     virtual std::vector<uint8_t> capture_gdn_anchor(
         uint32_t slot_id,
@@ -375,6 +400,11 @@ public:
     // Returns true if the request was found and cancelled.
     bool cancel_request(uint64_t request_id);
 
+    // Synchronously apply all pending cancellations and finalize every cancelled active slot
+    // and queued request, releasing backend slots & KV pages cleanly before invoking terminal
+    // callbacks outside all mutexes (used during shutdown after stopping the worker thread).
+    void drain_cancellations();
+
     // Execute one scheduling tick (admission + either 1 chunked prefill or 1 unified decode+MTP3 batch).
     StepSummary step();
 
@@ -398,6 +428,8 @@ private:
         uint64_t request_id = 0;
         RequestPriority priority = RequestPriority::Normal;
         ModelProfile profile = ModelProfile::Full;
+        Hash256 prefix_root_hash{};
+        uint8_t exec_variant = 0;
         SlotPhase phase = SlotPhase::Empty;
         bool cancel_requested = false;
         bool delta_finished_sent = false;
@@ -436,6 +468,8 @@ private:
         PrefixMatchCallback on_admitted;
         CompletionStatsCallback on_complete;
         bool pin_prefix_on_commit = false;
+        bool persist_l2 = true;
+        std::vector<uint32_t> anchor_hints;
         std::vector<int32_t> decision_candidate_tokens;
         DecisionLogitsCallback on_decision_logits;
         LogitMaskCallback apply_logit_mask;
@@ -463,6 +497,11 @@ private:
         void clear_for_reuse(uint32_t id);
         std::vector<uint32_t> all_page_ids() const;
         int32_t token_at(uint32_t idx) const;
+        Hash256 effective_prefix_root() const noexcept {
+            return !prefix_root_hash.is_zero()
+                       ? prefix_root_hash
+                       : compute_profile_root_hash(profile);
+        }
     };
 
     struct DeferredCallback {
@@ -497,7 +536,8 @@ private:
 
     void apply_pending_cancels_locked();
     void publish_state_locked();
-    void admit_pending_locked(std::vector<DeferredCallback>& callbacks,
+    void admit_pending_locked(StepSummary& summary,
+                              std::vector<DeferredCallback>& callbacks,
                               std::vector<DeferredAdmitCallback>& admit_callbacks,
                               std::vector<DeferredCompleteCallback>& complete_callbacks);
     bool ensure_slot_pages(Slot& slot, uint32_t target_seq_len);

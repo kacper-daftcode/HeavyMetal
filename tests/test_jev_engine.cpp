@@ -1,6 +1,7 @@
 #include "hm/jev_engine.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <iostream>
@@ -1056,6 +1057,103 @@ void test_parallel_scoring_and_cancellation() {
     CHECK(cancel_calls.load() <= 4);
 }
 
+void test_progress_stats_and_peer_abort() {
+    hm::JevDecisionRequest req;
+    req.context = "Shared context";
+    req.calibrate = hm::JevCalibrationMode::Permute;
+    for (int i = 0; i < 8; ++i) {
+        hm::JevDecisionSpec d;
+        d.id = "d" + std::to_string(i);
+        d.type = hm::JevDecisionType::Noul;
+        d.question = "Q" + std::to_string(i) + "?";
+        d.options = {"true", "false"};
+        req.decisions.push_back(d);
+    }
+    const hm::JevScoreOutput pass_out{{1.0f, 0.0f}, 30u, 0.9f, 100u};
+    auto check_progress = [](const hm::JevProgressStats& p, uint64_t passes) {
+        CHECK_EQ(p.completed_passes.load(), passes);
+        CHECK_EQ(p.prompt_tokens.load(), passes * 100u);
+        CHECK_EQ(p.cached_tokens.load(), passes * 30u);
+    };
+    hm::JevRunner runner(16);
+
+    // Full run: progress equals the response totals, and at most 2 passes overlap.
+    {
+        std::atomic<int> active{0};
+        std::atomic<int> max_active{0};
+        const std::string expected_prefix = hm::build_jev_context_prefix(req.context, req.policy);
+        hm::JevScoreFn score = [&](const std::string&, const std::string& prefix, const std::string&,
+                                   const std::vector<std::string>&, const std::vector<std::string>&) {
+            const int now = active.fetch_add(1) + 1;
+            int seen = max_active.load();
+            while (now > seen && !max_active.compare_exchange_weak(seen, now)) {}
+            if (prefix != expected_prefix) throw std::runtime_error("wrong context prefix");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            active.fetch_sub(1);
+            return pass_out;
+        };
+        hm::JevProgressStats progress;
+        const auto resp = runner.run(req, "edge0", "", score, true, {}, &progress);
+        check_progress(progress, 16);
+        CHECK_EQ(uint64_t(resp.prompt_tokens), progress.prompt_tokens.load());
+        CHECK_EQ(uint64_t(resp.cached_tokens), progress.cached_tokens.load());
+        CHECK(max_active.load() <= 2);
+    }
+
+    // Cancellation after 3 passes keeps their usage. Prior passes count too.
+    for (const auto mode : {hm::JevCalibrationMode::Permute, hm::JevCalibrationMode::Prior}) {
+        auto creq = req;
+        creq.calibrate = mode;
+        std::atomic<int> calls{0};
+        hm::JevScoreFn score = [&](const std::string&, const std::string&, const std::string&,
+                                   const std::vector<std::string>&, const std::vector<std::string>&) {
+            calls.fetch_add(1);
+            return pass_out;
+        };
+        hm::JevProgressStats progress;
+        bool threw = false;
+        try {
+            (void)runner.run(creq, "edge0", "", score, false, [&]() { return calls.load() >= 3; }, &progress);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+        CHECK_EQ(calls.load(), 3);
+        check_progress(progress, 3);
+    }
+
+    // One failing parallel pass stops its peer before the peer's next pass. The original error is
+    // reported and the failed pass is not counted.
+    {
+        std::atomic<int> calls{0};
+        std::atomic<bool> failing{false};
+        hm::JevScoreFn score = [&](const std::string&, const std::string&, const std::string&,
+                                   const std::vector<std::string>&, const std::vector<std::string>&) {
+            const int n = calls.fetch_add(1);
+            if (n == 2) {
+                failing.store(true);
+                throw std::runtime_error("backend exploded");
+            }
+            if (n == 1) {
+                // In flight while the peer fails
+                while (!failing.load()) std::this_thread::yield();
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            return pass_out;
+        };
+        hm::JevProgressStats progress;
+        std::string error;
+        try {
+            (void)runner.run(req, "edge0", "", score, true, {}, &progress);
+        } catch (const std::exception& e) {
+            error = e.what();
+        }
+        CHECK_EQ(error, std::string("backend exploded"));
+        CHECK_EQ(calls.load(), 3);
+        check_progress(progress, 2);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1071,6 +1169,7 @@ int main() {
     test_json_serialization_round_trip();
     test_isolation_and_cache_flags_parsing();
     test_parallel_scoring_and_cancellation();
+    test_progress_stats_and_peer_abort();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "\nFAILED: %d check(s) failed\n", g_failures);

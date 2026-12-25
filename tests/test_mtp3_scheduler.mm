@@ -21,8 +21,10 @@
 #include <filesystem>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 
@@ -2870,6 +2872,175 @@ static void test_continuous_batch_scheduler() {
         CHECK_TRUE(trailing_out == MockHeavyMetalBackend::reference_generate(trailing.prompt_ids, 24),
                    "4M trailing slot output diverged");
         CHECK_TRUE(sched.metrics().total_gen_tokens == 6 * 24, "4M lost generated tokens");
+    }
+
+    // 4N. persist_l2=false + anchor_hints: anchor the shared prefix in L1 with zero L2 writes, then
+    // promote it once a persistent request uses it.
+    {
+        const auto dir = std::filesystem::temp_directory_path() /
+                         ("hm_sched_l1only_" + std::to_string(::getpid()));
+        std::filesystem::remove_all(dir);
+        {
+            hm::PrefixCacheConfig pcfg{};
+            pcfg.max_l1_pages = 64;
+            pcfg.kv_page_bytes = 256;
+            pcfg.enable_l2 = true;
+            pcfg.cache_dir = dir;
+            hm::MemoryKvPageStorage storage(pcfg.max_l1_pages, pcfg.kv_page_bytes);
+            hm::PrefixCache pcache(pcfg, &storage);
+            MockHeavyMetalBackend backend(1);
+            hm::SchedulerConfig cfg{};
+            cfg.max_slots = 1;
+            hm::ContinuousBatchScheduler sched(&backend, &pcache, cfg);
+
+            const auto shared = make_prompt(256, 5000);
+            struct Admission { uint32_t matched = 0; bool l1 = false; bool l2 = false; };
+            auto run = [&](uint32_t suffix_seed, bool persist) {
+                hm::InferenceRequest req{};
+                req.prompt_ids = shared;
+                const auto suffix = make_prompt(74, suffix_seed);
+                req.prompt_ids.insert(req.prompt_ids.end(), suffix.begin(), suffix.end());
+                req.sampling_params.max_tokens = 70;
+                req.persist_l2 = persist;
+                req.anchor_hints = {100000, 100, 0, 256}; // Only 256 is valid
+                Admission adm{};
+                std::vector<int32_t> out;
+                req.on_admitted = [&](uint32_t n, bool l1, bool l2) { adm = {n, l1, l2}; };
+                req.on_delta = [&](int32_t tok, bool, hm::FinishReason) { if (tok >= 0) out.push_back(tok); };
+                const auto prompt = req.prompt_ids;
+                sched.submit(std::move(req));
+                sched.run_until_idle();
+                pcache.flush();
+                CHECK_TRUE(out == MockHeavyMetalBackend::reference_generate(prompt, 70), "4N output diverged");
+                CHECK_TRUE(pcache.stats().l1_pages_in_use == 0, "4N leaked L1 pages");
+                return adm;
+            };
+
+            CHECK_TRUE(run(5001, false).matched == 0, "4N unexpected hit on a cold cache");
+            CHECK_TRUE(backend.prefill_chunk_sizes == std::vector<uint32_t>({256, 64, 10}),
+                       "4N prefill did not stop at the anchor hint");
+            const auto second = run(5002, false);
+            CHECK_TRUE(second.matched == 256 && second.l1 && !second.l2, "4N shared prefix missed L1");
+            auto st = pcache.stats();
+            CHECK_TRUE(st.l2_pages_written == 0 && st.l2_anchors_written == 0, "4N ephemeral request wrote to L2");
+
+            const auto third = run(5003, true);
+            CHECK_TRUE(third.matched == 256 && third.l1 && !third.l2, "4N persistent request missed L1");
+            st = pcache.stats();
+            CHECK_TRUE(st.l2_pages_written >= 5 && st.l2_anchors_written >= 2, "4N persistent request skipped L2");
+            pcache.clear_l1();
+            const auto fourth = run(5004, true);
+            CHECK_TRUE(fourth.matched == 256 && fourth.l2, "4N promoted prefix missing from L2");
+        }
+        std::filesystem::remove_all(dir);
+        std::printf("  L1-only requests + anchor hints + promotion to L2: PASS\n");
+    }
+
+    // 4O. A throwing backend never leaks pages, strands a slot or swallows terminal callbacks.
+    {
+        enum class Fault { None, Reset, Restore, Capture, Prefill, Decode, Draft };
+        struct FaultyBackend final : MockHeavyMetalBackend {
+            Fault fault = Fault::None;
+            void trip(Fault f) {
+                if (fault != f) return;
+                fault = Fault::None; // Fail once
+                throw std::runtime_error("injected backend fault");
+            }
+            void reset_slot(uint32_t sid) override {
+                trip(Fault::Reset);
+                MockHeavyMetalBackend::reset_slot(sid);
+            }
+            bool restore_gdn_anchor(uint32_t sid, uint32_t len, std::span<const uint32_t> pages,
+                                    const std::vector<uint8_t>& blob) override {
+                const bool ok = MockHeavyMetalBackend::restore_gdn_anchor(sid, len, pages, blob);
+                trip(Fault::Restore); // After the slot state was already modified
+                return ok;
+            }
+            std::vector<uint8_t> capture_gdn_anchor(uint32_t sid, uint32_t len) override {
+                trip(Fault::Capture);
+                return MockHeavyMetalBackend::capture_gdn_anchor(sid, len);
+            }
+            hm::PrefillChunkOutput prefill_slot(const hm::PrefillChunkRequest& req) override {
+                trip(Fault::Prefill);
+                return MockHeavyMetalBackend::prefill_slot(req);
+            }
+            std::vector<hm::DecodeVerifySlotOutput> decode_verify_batch(
+                std::span<const hm::DecodeVerifySlotInput> batch) override {
+                if (batch.size() == 2) trip(Fault::Decode);
+                return MockHeavyMetalBackend::decode_verify_batch(batch);
+            }
+            hm::MtpDraftResult draft_mtp3(const hm::DraftMtp3Request& req) override {
+                trip(Fault::Draft);
+                return MockHeavyMetalBackend::draft_mtp3(req);
+            }
+        };
+        struct Outcome {
+            std::vector<int32_t> tokens;
+            hm::FinishReason reason = hm::FinishReason::None;
+            int terminal = 0;
+            int completed = 0;
+        };
+        struct Case { Fault fault; size_t expected_errors; };
+        for (const Case c : {Case{Fault::Reset, 1}, Case{Fault::Restore, 0}, Case{Fault::Capture, 0},
+                             Case{Fault::Prefill, 1}, Case{Fault::Decode, 2}, Case{Fault::Draft, 1}}) {
+            auto pcache = make_prefix_cache(64, 4096);
+            FaultyBackend backend;
+            hm::SchedulerConfig cfg{};
+            cfg.max_slots = 2;
+            hm::ContinuousBatchScheduler sched(&backend, pcache.get(), cfg);
+            auto submit = [&](const std::vector<int32_t>& prompt, Outcome& out, bool throwing_callback = false) {
+                hm::InferenceRequest req{};
+                req.prompt_ids = prompt;
+                req.sampling_params.max_tokens = 24;
+                req.on_complete = [&out](const hm::RequestCompletionStats&) { ++out.completed; };
+                req.on_delta = [&out, throwing_callback](int32_t tok, bool fin, hm::FinishReason reason) {
+                    if (tok >= 0) out.tokens.push_back(tok);
+                    if (fin) { ++out.terminal; out.reason = reason; }
+                    if (throwing_callback) throw std::runtime_error("injected callback fault");
+                };
+                sched.submit(std::move(req));
+            };
+
+            const auto warm = make_prompt(140, 6000);
+            Outcome warm_out;
+            submit(warm, warm_out);
+            sched.run_until_idle();
+            CHECK_TRUE(warm_out.reason == hm::FinishReason::Length, "4O warmup failed");
+
+            // Request 0 restores the warm anchor, request 1 is cold and adds a new one.
+            const std::vector<std::vector<int32_t>> prompts = {warm, make_prompt(150, 6001)};
+            std::array<Outcome, 2> outs;
+            backend.fault = c.fault;
+            for (size_t i = 0; i < 2; ++i) submit(prompts[i], outs[i]);
+            sched.run_until_idle();
+
+            CHECK_TRUE(backend.fault == Fault::None, "4O fault was never triggered");
+            size_t errors = 0;
+            for (size_t i = 0; i < 2; ++i) {
+                CHECK_TRUE(outs[i].terminal == 1 && outs[i].completed == 1, "4O terminal callbacks not fired exactly once");
+                if (outs[i].reason == hm::FinishReason::Error) {
+                    ++errors;
+                } else {
+                    CHECK_TRUE(outs[i].tokens == MockHeavyMetalBackend::reference_generate(prompts[i], 24),
+                               "4O surviving request diverged");
+                }
+            }
+            CHECK_TRUE(errors == c.expected_errors, "4O wrong number of failed requests");
+
+            // The scheduler stays usable, and a throwing callback does not block later ones.
+            std::array<Outcome, 2> after;
+            submit(prompts[1], after[0], /*throwing_callback=*/true);
+            submit(warm, after[1]);
+            sched.run_until_idle();
+            for (const auto& o : after) {
+                CHECK_TRUE(o.reason == hm::FinishReason::Length && o.tokens.size() == 24, "4O scheduler unusable after fault");
+            }
+            const auto st = pcache->stats();
+            CHECK_TRUE(st.l1_pages_in_use == 0 && st.l1_pages_free + st.l1_pages_cached == st.l1_pages_total,
+                       "4O leaked L1 pages");
+            CHECK_TRUE(!sched.has_work() && sched.metrics().active_slots == 0, "4O stranded a slot");
+        }
+        std::printf("  Backend faults (reset, restore, capture, prefill, decode, draft) + throwing callbacks: PASS\n");
     }
 }
 

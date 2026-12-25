@@ -3,6 +3,7 @@
 
 #include "hm/auto_router.hpp"
 #include "hm/bailing_server_backend.hpp"
+#include "hm/dory_server_backend.hpp"
 #include "hm/hmq_format.hpp"
 #include "hm/logging.hpp"
 #include "hm/metal_context.hpp"
@@ -15,9 +16,11 @@
 #include <chrono>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 
 namespace hm {
 
@@ -26,8 +29,8 @@ struct ModelManagerBackend::Impl {
         std::string id;
         std::vector<std::string> aliases;
         std::string arch;
-        bool is_bailing = false;
-        bool supports_vision = true;
+        ModelArchitecture architecture = ModelArchitecture::Unknown;
+        bool supports_vision = false;
         ServerEngineConfig engine_cfg;
         uint32_t base_idle_timeout_sec = 300;
         uint64_t estimated_memory_bytes = 0;
@@ -35,7 +38,38 @@ struct ModelManagerBackend::Impl {
         std::shared_ptr<InferenceBackend> backend;
         std::shared_ptr<LazyHeavyMetalHttpBackend> qwen;
         std::shared_ptr<LazyBailingHttpBackend> bailing;
+        std::shared_ptr<LazyDory2HttpBackend> dory2;
         std::atomic<int64_t> last_used_ms{0};
+
+        // Callers that are about to load or are using this model. Raised under budget_mu together
+        // with the budget check, so its memory counts before is_loaded() turns true.
+        std::atomic<uint32_t> budget_reservations{0};
+
+        bool unload(const char* reason, int64_t required_idle_ms = 0) {
+            if (qwen) return qwen->unload_if_idle(reason, required_idle_ms);
+            if (bailing) return bailing->unload_if_idle(reason, required_idle_ms);
+            if (dory2) return dory2->unload_if_idle(reason, required_idle_ms);
+            return backend->unload_if_idle();
+        }
+    };
+
+    // Keeps a model's memory counted against the budget for as long as the holder may load it.
+    class BudgetReservation {
+    public:
+        BudgetReservation() = default;
+        explicit BudgetReservation(ManagedModel& m) : model_(&m) {
+            m.budget_reservations.fetch_add(1, std::memory_order_acq_rel);
+        }
+        ~BudgetReservation() {
+            if (model_) model_->budget_reservations.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        BudgetReservation(BudgetReservation&& o) noexcept : model_(std::exchange(o.model_, nullptr)) {}
+        BudgetReservation& operator=(BudgetReservation&&) = delete;
+        BudgetReservation(const BudgetReservation&) = delete;
+        BudgetReservation& operator=(const BudgetReservation&) = delete;
+
+    private:
+        ManagedModel* model_ = nullptr;
     };
 
     void apply_power_policy(const PowerSnapshot& snap, const EffectivePowerPolicy& pol) {
@@ -47,6 +81,7 @@ struct ModelManagerBackend::Impl {
             }
             if (m->qwen) m->qwen->set_idle_timeout_sec(eff);
             if (m->bailing) m->bailing->set_idle_timeout_sec(eff);
+            if (m->dory2) m->dory2->set_idle_timeout_sec(eff);
         }
     }
 
@@ -54,7 +89,6 @@ struct ModelManagerBackend::Impl {
     std::unordered_map<std::string, size_t> alias_to_idx;
     size_t default_idx = 0;
     uint64_t max_loaded_memory_bytes = 0;
-    uint32_t default_idle_timeout_sec = 300;
     std::chrono::steady_clock::time_point start_time;
 
     mutable std::mutex budget_mu;
@@ -84,6 +118,7 @@ struct ModelManagerBackend::Impl {
             primary.loaded = loaded;
             primary.active_slots = active_slots;
             primary.estimated_memory_bytes = m->estimated_memory_bytes;
+            primary.architecture = m->architecture;
             out.push_back(std::move(primary));
 
             for (const auto& alias : m->aliases) {
@@ -96,6 +131,7 @@ struct ModelManagerBackend::Impl {
                 lite.loaded = loaded;
                 lite.active_slots = active_slots;
                 lite.estimated_memory_bytes = m->estimated_memory_bytes;
+                lite.architecture = m->architecture;
                 out.push_back(std::move(lite));
             }
         }
@@ -115,22 +151,35 @@ struct ModelManagerBackend::Impl {
         throw std::invalid_argument("Model not found: " + name);
     }
 
-    void ensure_memory_budget_for(size_t target_idx) {
-        if (max_loaded_memory_bytes == 0) return;
-        std::lock_guard<std::mutex> lk(budget_mu);
-        auto& target = *models[target_idx];
-        if (target.backend->is_loaded()) return;
+    // For calls that name one concrete model: "auto" only makes sense for routed requests.
+    size_t resolve_concrete_index(const std::string& name) const {
+        if (is_auto_model_name(name)) {
+            throw std::invalid_argument("'" + name + "' is a virtual routing model; specify a concrete model id");
+        }
+        return resolve_index(name);
+    }
 
+    // Makes room for a model by evicting idle ones, least recently used first, and reserves its
+    // memory. The caller holds the reservation until it is done with the model.
+    [[nodiscard]] BudgetReservation reserve_memory_budget_for(size_t target_idx) {
+        auto& target = *models[target_idx];
+        if (max_loaded_memory_bytes == 0) return {};
+        std::lock_guard<std::mutex> lk(budget_mu);
+        if (target.backend->is_loaded()) return BudgetReservation(target);
+
+        std::vector<bool> eviction_failed(models.size(), false);
         for (;;) {
-            uint64_t loaded_bytes = 0;
+            uint64_t committed_bytes = 0; // loaded, or being loaded by another caller
             size_t victim_idx = models.size();
             int64_t oldest_ms = std::numeric_limits<int64_t>::max();
 
             for (size_t i = 0; i < models.size(); ++i) {
                 if (i == target_idx) continue;
                 auto& m = *models[i];
-                if (!m.backend->is_loaded()) continue;
-                loaded_bytes += m.estimated_memory_bytes;
+                const bool reserved = m.budget_reservations.load(std::memory_order_acquire) > 0;
+                if (!reserved && !m.backend->is_loaded()) continue;
+                committed_bytes += m.estimated_memory_bytes;
+                if (reserved || eviction_failed[i]) continue;
                 auto ms = m.backend->get_metrics();
                 if (ms.active_slots == 0 && ms.queued == 0) {
                     const int64_t lu = m.last_used_ms.load(std::memory_order_acquire);
@@ -141,13 +190,13 @@ struct ModelManagerBackend::Impl {
                 }
             }
 
-            if (loaded_bytes + target.estimated_memory_bytes <= max_loaded_memory_bytes) {
+            if (committed_bytes + target.estimated_memory_bytes <= max_loaded_memory_bytes) {
                 break;
             }
             if (victim_idx >= models.size()) {
                 log_warn("model_manager",
                          "Loading '" + target.id + "' exceeds memory budget (" +
-                             std::to_string((loaded_bytes + target.estimated_memory_bytes) / (1024ULL * 1024 * 1024)) +
+                             std::to_string((committed_bytes + target.estimated_memory_bytes) / (1024ULL * 1024 * 1024)) +
                              " GiB > " + std::to_string(max_loaded_memory_bytes / (1024ULL * 1024 * 1024)) +
                              " GiB), but no idle models are available to evict");
                 break;
@@ -156,10 +205,11 @@ struct ModelManagerBackend::Impl {
             log_info("model_manager",
                      "Evicting idle model '" + victim.id + "' to stay within memory budget before waking '" +
                          target.id + "'");
-            if (!victim.backend->unload_if_idle()) {
-                break;
+            if (!victim.unload("memory budget eviction")) {
+                eviction_failed[victim_idx] = true; // became busy; try the next one
             }
         }
+        return BudgetReservation(target);
     }
 
     void handle_memory_pressure(unsigned long event_flags) {
@@ -169,16 +219,14 @@ struct ModelManagerBackend::Impl {
             log_warn("memory_pressure", "macOS CRITICAL memory pressure detected — unloading all idle models");
             for (auto& m : models) {
                 if (m->backend->is_loaded()) {
-                    (void)m->backend->unload_if_idle();
+                    (void)m->unload("memory pressure (critical)");
                 }
             }
         } else if ((event_flags & DISPATCH_MEMORYPRESSURE_WARN) != 0) {
-            // Unload idle models that have been idle for >= 30s
+            // Unload models idle for >= 30s; the backend re-checks the idle time under its own lock.
             uint32_t unloaded = 0;
             for (auto& m : models) {
-                if (!m->backend->is_loaded()) continue;
-                auto idle = m->backend->idle_status();
-                if (idle.idle_seconds >= 30.0 && m->backend->unload_if_idle()) {
+                if (m->backend->is_loaded() && m->unload("memory pressure (warn)", 30000)) {
                     ++unloaded;
                 }
             }
@@ -227,7 +275,6 @@ ModelManagerBackend::ModelManagerBackend(const AppConfig& app_cfg)
     }
 
     impl_->start_time = std::chrono::steady_clock::now();
-    impl_->default_idle_timeout_sec = app_cfg.idle_timeout_sec;
 
     const DeviceInfo dev = probe_metal_device();
     if (app_cfg.max_loaded_memory_bytes > 0) {
@@ -253,18 +300,31 @@ ModelManagerBackend::ModelManagerBackend(const AppConfig& app_cfg)
         auto managed = std::make_unique<Impl::ManagedModel>();
         managed->id = sc.model_id;
         managed->arch = manifest.model_type;
-        managed->is_bailing = manifest.is_bailing();
-        managed->supports_vision = !managed->is_bailing && (manifest.config.vision_depth > 0);
+        managed->architecture = manifest.architecture();
         managed->engine_cfg = sc;
         managed->base_idle_timeout_sec = sc.idle_timeout_sec;
-        managed->estimated_memory_bytes = estimate_model_memory_bytes(sc);
+        managed->estimated_memory_bytes = estimate_model_memory_bytes(sc, mcfg);
 
-        if (managed->is_bailing) {
-            managed->bailing = std::make_shared<LazyBailingHttpBackend>(sc);
-            managed->backend = managed->bailing;
-        } else {
-            managed->qwen = std::make_shared<LazyHeavyMetalHttpBackend>(sc);
-            managed->backend = managed->qwen;
+        switch (managed->architecture) {
+            case ModelArchitecture::BailingMoeV3:
+                managed->supports_vision = false;
+                managed->bailing = std::make_shared<LazyBailingHttpBackend>(sc);
+                managed->backend = managed->bailing;
+                break;
+            case ModelArchitecture::Qwen4Moe:
+                managed->supports_vision = (manifest.config.vision_depth > 0);
+                managed->qwen = std::make_shared<LazyHeavyMetalHttpBackend>(sc);
+                managed->backend = managed->qwen;
+                break;
+            case ModelArchitecture::Dory2: {
+                managed->supports_vision = false;
+                Dory2ServerConfig dcfg = make_dory2_server_config(sc, mcfg);
+                managed->dory2 = std::make_shared<LazyDory2HttpBackend>(dcfg);
+                managed->backend = managed->dory2;
+                break;
+            }
+            case ModelArchitecture::Unknown:
+                throw std::runtime_error("Unsupported model architecture in manifest: " + manifest.model_type);
         }
 
         const size_t idx = impl_->models.size();
@@ -307,39 +367,42 @@ ModelManagerBackend::ModelManagerBackend(const AppConfig& app_cfg)
         impl_->power_monitor->set_on_will_sleep([raw]() {
             if (raw->shutting_down.load(std::memory_order_acquire)) return;
             if (!raw->power_monitor->config().unload_on_sleep) return;
-            log_info("power", "macOS system sleep notification — unloading idle models & flushing L2 cache");
+            log_debug("power", "Unloading idle models & flushing L2 cache before system sleep");
             for (auto& m : raw->models) {
+                // Unloading can outlast the sleep budget; stop once the system is awake again.
+                if (raw->shutting_down.load(std::memory_order_acquire) ||
+                    raw->power_monitor->is_sleep_cancelled()) {
+                    log_debug("power", "Sleep unload stopped early (system woke or server is shutting down)");
+                    return;
+                }
                 if (m->backend->is_loaded()) {
-                    (void)m->backend->unload_if_idle();
+                    (void)m->unload("system sleep", 0);
                 }
             }
         });
         impl_->power_monitor->set_on_did_wake([]() {
-            log_info("power", "macOS system woke from sleep — HeavyMetal ready (auto-wake active)");
+            log_debug("power", "macOS system woke from sleep — HeavyMetal ready (auto-wake active)");
         });
         impl_->power_monitor->set_on_state_change([raw](const PowerSnapshot& snap, const EffectivePowerPolicy& pol) {
             if (raw->shutting_down.load(std::memory_order_acquire)) return;
-            bool significant_change = false;
             {
+                // Held while applying so this cannot interleave with the initial policy below.
                 std::lock_guard<std::mutex> lk(raw->power_policy_mu);
-                if (!raw->has_last_power_policy ||
-                    raw->last_on_battery != snap.on_battery ||
-                    raw->last_low_power_mode != snap.low_power_mode ||
-                    raw->last_thermal_state != snap.thermal_state ||
-                    raw->last_effective_policy != pol) {
-                    raw->has_last_power_policy = true;
-                    raw->last_on_battery = snap.on_battery;
-                    raw->last_low_power_mode = snap.low_power_mode;
-                    raw->last_thermal_state = snap.thermal_state;
-                    raw->last_effective_policy = pol;
-                    significant_change = true;
+                if (raw->has_last_power_policy &&
+                    raw->last_on_battery == snap.on_battery &&
+                    raw->last_low_power_mode == snap.low_power_mode &&
+                    raw->last_thermal_state == snap.thermal_state &&
+                    raw->last_effective_policy == pol) {
+                    // Routine 1% battery level tick with no policy or power-source change — skip log/watchdog churn.
+                    return;
                 }
+                raw->has_last_power_policy = true;
+                raw->last_on_battery = snap.on_battery;
+                raw->last_low_power_mode = snap.low_power_mode;
+                raw->last_thermal_state = snap.thermal_state;
+                raw->last_effective_policy = pol;
+                raw->apply_power_policy(snap, pol);
             }
-            if (!significant_change) {
-                // Routine 1% battery level tick with no policy or power-source change — skip log/watchdog churn.
-                return;
-            }
-            raw->apply_power_policy(snap, pol);
             std::ostringstream oss;
             oss << "Applied power policy: source=" << (snap.on_battery ? "battery" : "AC")
                 << " (" << snap.battery_percent << "%)"
@@ -347,20 +410,19 @@ ModelManagerBackend::ModelManagerBackend(const AppConfig& app_cfg)
                 << " thermal=" << thermal_state_name(snap.thermal_state)
                 << " -> eco=" << (pol.prefer_eco_model ? "ON" : "OFF")
                 << " idle_timeout=" << pol.idle_timeout_sec << "s";
-            log_info("power", oss.str());
+            log_debug("power", oss.str()); // PowerMonitor already logs the transition at INFO
         });
         impl_->power_monitor->start();
         {
+            std::lock_guard<std::mutex> lk(impl_->power_policy_mu);
             const PowerSnapshot init_snap = impl_->power_monitor->query_snapshot();
-            const EffectivePowerPolicy init_pol = impl_->power_monitor->current_policy();
-            {
-                std::lock_guard<std::mutex> lk(impl_->power_policy_mu);
-                impl_->has_last_power_policy = true;
-                impl_->last_on_battery = init_snap.on_battery;
-                impl_->last_low_power_mode = init_snap.low_power_mode;
-                impl_->last_thermal_state = init_snap.thermal_state;
-                impl_->last_effective_policy = init_pol;
-            }
+            const EffectivePowerPolicy init_pol =
+                PowerMonitor::compute_policy(init_snap, impl_->power_monitor->config());
+            impl_->has_last_power_policy = true;
+            impl_->last_on_battery = init_snap.on_battery;
+            impl_->last_low_power_mode = init_snap.low_power_mode;
+            impl_->last_thermal_state = init_snap.thermal_state;
+            impl_->last_effective_policy = init_pol;
             impl_->apply_power_policy(init_snap, init_pol);
         }
     }
@@ -455,7 +517,7 @@ JevScoreOutput ModelManagerBackend::score_decision_candidates_ex(
     std::atomic<bool>& client_disconnected,
     const JevScoreOptions& opts
 ) {
-    const size_t idx = impl_->resolve_index(model);
+    const size_t idx = impl_->resolve_concrete_index(model);
     auto& m = *impl_->models[idx];
     if (client_disconnected.load(std::memory_order_acquire) ||
         (opts.poll_disconnected && opts.poll_disconnected())) {
@@ -466,7 +528,7 @@ JevScoreOutput ModelManagerBackend::score_decision_candidates_ex(
         throw ModelSleepingError("Model '" + m.id + "' is currently unloaded (no_wake=true)");
     }
     PowerMonitor::ActiveWorkGuard work_guard(impl_->power_monitor.get());
-    impl_->ensure_memory_budget_for(idx);
+    const auto reservation = impl_->reserve_memory_budget_for(idx);
     if (!opts.no_touch_idle) {
         m.last_used_ms.store(impl_->now_ms(), std::memory_order_release);
     }
@@ -479,14 +541,14 @@ JevScoreOutput ModelManagerBackend::score_decision_candidates_ex(
 }
 
 bool ModelManagerBackend::uses_bailing_tool_format() const noexcept {
-    return impl_->models[impl_->default_idx]->is_bailing;
+    return impl_->models[impl_->default_idx]->architecture == ModelArchitecture::BailingMoeV3;
 }
 
 bool ModelManagerBackend::uses_bailing_tool_format_for_model(const std::string& model) const noexcept {
-    if (model.empty()) return impl_->models[impl_->default_idx]->is_bailing;
+    if (model.empty()) return impl_->models[impl_->default_idx]->architecture == ModelArchitecture::BailingMoeV3;
     auto it = impl_->alias_to_idx.find(model);
     if (it == impl_->alias_to_idx.end()) return false;
-    return impl_->models[it->second]->is_bailing;
+    return impl_->models[it->second]->architecture == ModelArchitecture::BailingMoeV3;
 }
 
 MetricsSnapshot ModelManagerBackend::get_metrics() {
@@ -531,29 +593,43 @@ WakeResult ModelManagerBackend::wake() {
 }
 
 WakeResult ModelManagerBackend::wake_model(const std::string& model) {
-    const size_t idx = impl_->resolve_index(model);
-    impl_->ensure_memory_budget_for(idx);
+    const size_t idx = impl_->resolve_concrete_index(model);
+    // Loading can take seconds; do not let the system idle-sleep in the middle of it.
+    PowerMonitor::ActiveWorkGuard work_guard(impl_->power_monitor.get());
+    const auto reservation = impl_->reserve_memory_budget_for(idx);
     auto& m = *impl_->models[idx];
     m.last_used_ms.store(impl_->now_ms(), std::memory_order_release);
     return m.backend->wake();
 }
 
 IdleStatus ModelManagerBackend::idle_status() const noexcept {
+    // Report the timeout the models actually use, with per-model settings and the power policy
+    // applied: 0 (pinned) if any considered model is pinned, otherwise the shortest positive timeout.
     IdleStatus out{};
-    if (impl_->power_monitor) {
-        out.idle_timeout_sec = impl_->power_monitor->current_policy().idle_timeout_sec;
-    } else {
-        out.idle_timeout_sec = impl_->default_idle_timeout_sec;
-    }
     double min_idle = std::numeric_limits<double>::max();
     bool any_loaded = false;
+    bool loaded_pinned = false;
+    bool any_pinned = false;
+    uint32_t loaded_timeout = 0;
+    uint32_t any_timeout = 0;
+    auto update_timeout = [](bool& pinned, uint32_t& cur, uint32_t t) {
+        if (t == 0) {
+            pinned = true;
+            cur = 0;
+        } else if (!pinned && (cur == 0 || t < cur)) {
+            cur = t;
+        }
+    };
     for (const auto& m : impl_->models) {
+        const IdleStatus st = m->backend->idle_status();
+        update_timeout(any_pinned, any_timeout, st.idle_timeout_sec);
         if (m->backend->is_loaded()) {
             any_loaded = true;
-            auto st = m->backend->idle_status();
+            update_timeout(loaded_pinned, loaded_timeout, st.idle_timeout_sec);
             min_idle = std::min(min_idle, st.idle_seconds);
         }
     }
+    out.idle_timeout_sec = any_loaded ? loaded_timeout : any_timeout;
     out.idle_seconds = any_loaded ? min_idle : 0.0;
     return out;
 }
@@ -571,7 +647,7 @@ bool ModelManagerBackend::unload_if_idle() {
 }
 
 bool ModelManagerBackend::unload_model_if_idle(const std::string& model) {
-    const size_t idx = impl_->resolve_index(model);
+    const size_t idx = impl_->resolve_concrete_index(model);
     return impl_->models[idx]->backend->unload_if_idle();
 }
 
@@ -624,7 +700,7 @@ void ModelManagerBackend::run_chat_completion(
         throw ModelSleepingError("Model '" + m.id + "' is currently unloaded (no_wake=true)");
     }
     PowerMonitor::ActiveWorkGuard work_guard(impl_->power_monitor.get());
-    impl_->ensure_memory_budget_for(idx);
+    const auto reservation = impl_->reserve_memory_budget_for(idx);
     if (!routed.no_touch_idle) {
         m.last_used_ms.store(impl_->now_ms(), std::memory_order_release);
     }
@@ -639,12 +715,21 @@ void ModelManagerBackend::run_completion(
     const StreamCallback& on_chunk,
     std::atomic<bool>& client_disconnected
 ) {
+    // Raw completions carry no messages for the router to inspect, so "auto" uses the default model.
+    std::optional<CompletionRequest> routed;
+    if (is_auto_model_name(req.model)) {
+        routed = req;
+        routed->model = model_id();
+        log_info("auto_router", "Routed 'auto' -> '" + routed->model + "' (raw completion default)");
+    }
+    const CompletionRequest& creq = routed ? *routed : req;
+
+    const size_t idx = impl_->resolve_index(creq.model);
     PowerMonitor::ActiveWorkGuard work_guard(impl_->power_monitor.get());
-    const size_t idx = impl_->resolve_index(req.model);
-    impl_->ensure_memory_budget_for(idx);
+    const auto reservation = impl_->reserve_memory_budget_for(idx);
     auto& m = *impl_->models[idx];
     m.last_used_ms.store(impl_->now_ms(), std::memory_order_release);
-    m.backend->run_completion(req, on_chunk, client_disconnected);
+    m.backend->run_completion(creq, on_chunk, client_disconnected);
     m.last_used_ms.store(impl_->now_ms(), std::memory_order_release);
 }
 
@@ -657,6 +742,7 @@ void ModelManagerBackend::shutdown() {
     for (auto& m : impl_->models) {
         if (m->bailing) m->bailing->shutdown();
         if (m->qwen) m->qwen->shutdown();
+        if (m->dory2) m->dory2->shutdown();
     }
 }
 

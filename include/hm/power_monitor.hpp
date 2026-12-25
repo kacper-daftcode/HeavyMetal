@@ -93,6 +93,8 @@ public:
 
     // Start / stop background IOKit & NSProcessInfo observers.
     // Idempotent; destructor automatically calls stop() and releases any held sleep assertion.
+    // stop() waits for a sleep callback that is still running, even one past its timeout, so
+    // slow callbacks should poll is_sleep_cancelled(). Never call stop() from a callback.
     void start();
     void stop();
     bool is_running() const noexcept;
@@ -114,6 +116,7 @@ public:
     ) noexcept;
 
     // Lifecycle & state-change callbacks (safe to set before or after start()).
+    // State changes are delivered one at a time, in the order they were observed.
     void set_on_will_sleep(SleepCallback fn);
     void set_on_did_wake(WakeCallback fn);
     void set_on_state_change(StateChangeCallback fn);
@@ -129,6 +132,16 @@ public:
     // Maximum duration to wait for on_will_sleep before calling IOAllowPowerChange.
     // macOS enforces ~30s hard limit; defaults to 5000 ms for responsive lid-close.
     void set_sleep_callback_timeout_ms(uint32_t timeout_ms) noexcept;
+
+    // For use inside on_will_sleep: true once the system has woken up or stop() was called
+    // after this callback was launched, so its remaining work should be skipped.
+    // On any other thread it only reports whether the monitor has been stopped.
+    bool is_sleep_cancelled() const noexcept;
+
+    // Run the same handling as the IOKit sleep / wake messages without a real power transition.
+    // simulate_will_sleep() returns when the callback finishes or its timeout expires.
+    void simulate_will_sleep();
+    void simulate_did_wake();
 
 private:
     struct Impl;

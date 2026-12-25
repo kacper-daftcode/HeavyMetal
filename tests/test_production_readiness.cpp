@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -206,6 +208,14 @@ public:
         last_model = req.model;
         last_pin_prefix = req.pin_prefix;
         hm::StreamChunk ch;
+        if (req.stream && req.raw_body.find("test_slow_stream")) {
+            ch.content_delta = "tick";
+            for (int i = 0; i < 10; ++i) {
+                if (req.poll_disconnected && req.poll_disconnected()) return;
+                on_chunk(ch);
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            }
+        }
         ch.content_delta = "served:" + req.model;
         ch.is_final = true;
         ch.finish_reason = "stop";
@@ -297,6 +307,12 @@ void test_config_and_env() {
     m.max_slots = 4;
     m.max_seq_len = 131072;
     m.kv_pool_pages = 4096;
+    m.lite_shortlist = 0;
+    m.lite_topk = 3;
+    m.mtp3_draft_vocab_shortlist = 12345;
+    c.max_l2_bytes = 1536ULL << 20;
+    c.max_loaded_memory_bytes = 3328ULL << 20;
+    m.max_l2_bytes = 768ULL << 20;
     c.models.push_back(m);
 
     hm::save_app_config(c, cfg_path);
@@ -312,6 +328,14 @@ void test_config_and_env() {
     CHECK_EQ(loaded.models.size(), static_cast<size_t>(1));
     CHECK_EQ(loaded.models[0].id, std::string("qwen4-35b-a3b"));
     CHECK_EQ(loaded.models[0].max_slots, 4u);
+    CHECK_EQ(loaded.models[0].lite_shortlist, m.lite_shortlist);
+    CHECK_EQ(loaded.models[0].lite_topk, m.lite_topk);
+    CHECK_EQ(loaded.models[0].mtp3_draft_vocab_shortlist, m.mtp3_draft_vocab_shortlist);
+    CHECK_EQ(loaded.max_l2_bytes, c.max_l2_bytes);
+    CHECK_EQ(loaded.max_loaded_memory_bytes, c.max_loaded_memory_bytes);
+    CHECK_EQ(loaded.models[0].max_l2_bytes, m.max_l2_bytes);
+    using Perms = std::filesystem::perms;
+    CHECK((std::filesystem::status(cfg_path).permissions() & (Perms::group_all | Perms::others_all)) == Perms::none);
 
     // Unknown key must throw
     const auto bad_path = tmp.path / "bad.json";
@@ -335,6 +359,49 @@ void test_config_and_env() {
     CHECK_EQ(loaded.api_key, std::string("env-key-999"));
     ::unsetenv("HM_PORT");
     ::unsetenv("HM_API_KEY");
+
+    for (const char* json : {R"({"server":{"api_key":false}})", R"({"server":{"api_key_env":7}})"}) {
+        std::ofstream(bad_path) << json;
+        threw = false;
+        try { (void)hm::load_app_config(bad_path); }
+        catch (const std::invalid_argument&) { threw = true; }
+        CHECK(threw);
+    }
+
+    ::unsetenv("HM_TEST_MISSING_KEY");
+    c.api_key.clear();
+    c.api_key_env = "HM_TEST_MISSING_KEY";
+    hm::save_app_config(c, cfg_path);
+    loaded = hm::load_app_config(cfg_path);
+    hm::apply_env_overrides(loaded);
+    CHECK_EQ(loaded.api_key_env, c.api_key_env);
+    CHECK(loaded.api_key.empty());
+    threw = false;
+    try { hm::validate_server_auth(loaded); }
+    catch (const std::invalid_argument& e) {
+        threw = std::string(e.what()).find(c.api_key_env) != std::string::npos;
+    }
+    CHECK(threw);
+    ::setenv("HM_TEST_MISSING_KEY", "from-env", 1);
+    loaded = hm::load_app_config(cfg_path);
+    hm::validate_server_auth(loaded);
+    CHECK_EQ(loaded.api_key, std::string("from-env"));
+    hm::save_app_config(loaded, cfg_path);
+    ::unsetenv("HM_TEST_MISSING_KEY");
+    CHECK(hm::load_app_config(cfg_path).api_key.empty());
+    loaded.api_key = "cli-override";
+    hm::validate_server_auth(loaded);
+
+    for (auto key : {"HM_PORT", "HM_IDLE_TIMEOUT", "HM_MAX_LOADED_MEM_GB"}) {
+        for (auto bad : {"-1", "12junk", "999999999999999999999999999", "nan", "inf"}) {
+            ::setenv(key, bad, 1);
+            threw = false;
+            try { hm::apply_env_overrides(loaded); }
+            catch (const std::invalid_argument&) { threw = true; }
+            ::unsetenv(key);
+            CHECK(threw);
+        }
+    }
 }
 
 void test_logger_and_rotation() {
@@ -369,6 +436,47 @@ void test_logger_and_rotation() {
     CHECK_EQ(parsed.at("level").as_string(), std::string("INFO"));
     CHECK_EQ(parsed.at("component").as_string(), std::string("test"));
 
+    lcfg.json_format = false;
+    lcfg.log_file = tmp.path / "text" / "access.log";
+    lcfg.max_file_bytes = 0;
+    auto& logger = hm::Logger::instance();
+    logger.configure(lcfg);
+    hm::AccessLogEntry entry;
+    entry.method = "POST";
+    entry.path = "/p\nfake";
+    entry.error = std::string(4096, 'z') + "\r\n\t\x01\x7f" "end";
+    logger.log_access(entry);
+    hm::log_error("c\r\n", "a\tb\nc");
+    std::ifstream text(lcfg.log_file);
+    CHECK(static_cast<bool>(std::getline(text, line)));
+    CHECK(line.find("/p\\nfake") != std::string::npos);
+    CHECK(line.ends_with(std::string(4096, 'z') + "\\r\\n\\t\\x01\\x7fend"));
+    CHECK(static_cast<bool>(std::getline(text, line)));
+    CHECK(line.ends_with("[c\\r\\n] a\\tb\\nc"));
+    CHECK(!std::getline(text, line));
+
+    // Replace the parent directory with a file so rotation cannot reopen, even as root.
+    std::filesystem::rename(tmp.path / "text", tmp.path / "moved");
+    std::ofstream(tmp.path / "text") << "block";
+    lcfg.max_file_bytes = 1;
+    logger.configure(lcfg);
+    const int saved = ::dup(STDERR_FILENO);
+    FILE* capture = std::tmpfile();
+    CHECK(saved >= 0 && capture != nullptr);
+    if (saved >= 0 && capture) {
+        std::fflush(stderr);
+        const int redirected = ::dup2(::fileno(capture), STDERR_FILENO);
+        hm::log_error("test", "rotation-fallback");
+        const int restored = ::dup2(saved, STDERR_FILENO);
+        CHECK(redirected >= 0 && restored >= 0);
+        std::rewind(capture);
+        char buf[256]{};
+        CHECK(std::fgets(buf, sizeof(buf), capture) != nullptr);
+        CHECK(std::string(buf).ends_with("rotation-fallback\n"));
+    }
+    if (capture) std::fclose(capture);
+    if (saved >= 0) ::close(saved);
+
     // Restore quiet stderr logger
     hm::LogConfig reset;
     reset.min_level = hm::LogLevel::Warn;
@@ -392,6 +500,11 @@ void test_launchd_plist_rendering() {
     CHECK(xml.find("<key>SuccessfulExit</key>\n    <false/>") != std::string::npos);
     CHECK(xml.find("<integer>8192</integer>") != std::string::npos);
     CHECK(xml.find("<string>serve</string>") != std::string::npos);
+    spec.binary_path = "bin/hm";
+    spec.config_path = "config.json";
+    xml = hm::render_launch_agent_plist(spec);
+    CHECK(xml.find(std::filesystem::absolute(spec.binary_path).string()) != std::string::npos);
+    CHECK(xml.find(std::filesystem::absolute(spec.config_path).string()) != std::string::npos);
 }
 
 void test_prefix_cache_namespace_and_flock() {
@@ -516,6 +629,11 @@ void test_http_hardening_and_dual_stack() {
     {
         auto r_no = hm::http_local_request("127.0.0.1", port, "GET", "/v1/models");
         CHECK_EQ(r_no.status_code, 401);
+        const auto no_auth = hm::http_local_request("127.0.0.1", port, "POST", "/v1/messages", "{}");
+        CHECK_EQ(no_auth.status_code, 401);
+        const auto envelope = hm::JsonValue::parse(no_auth.body);
+        CHECK_EQ(envelope.at("type").as_string(), std::string("error"));
+        CHECK_EQ(envelope.at("error").at("type").as_string(), std::string("authentication_error"));
         auto r_bad = hm::http_local_request("127.0.0.1", port, "GET", "/v1/models", {}, "wrong");
         CHECK_EQ(r_bad.status_code, 401);
         auto r_ok = hm::http_local_request("127.0.0.1", port, "GET", "/v1/models", {}, "hm-secret-token");
@@ -672,6 +790,15 @@ void test_http_hardening_and_dual_stack() {
         CHECK(dj.at("results").as_array()[0].at("confidence").as_double() > 0.9);
         CHECK(dj.at("results").as_array()[1].find("expected") != nullptr);
     }
+
+    // Repeated successful reads must not restart the local client's timeout.
+    const auto slow = hm::http_local_request(
+        "127.0.0.1", port, "POST", "/v1/chat/completions",
+        R"({"stream":true,"test_slow_stream":true,"messages":[{"role":"user","content":"hi"}]})",
+        "hm-secret-token", 100);
+    CHECK(slow.connected);
+    CHECK_EQ(slow.status_code, 0);
+    CHECK(slow.error.find("timed out") != std::string::npos);
 
     server.stop();
 }

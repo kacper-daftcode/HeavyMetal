@@ -260,7 +260,25 @@ void test_batch_restore_anchor_validation(const std::filesystem::path& model_dir
     std::memcpy(other_blob.data() + 12, &seq320, sizeof(seq320));
     CHECK(!engine.restore_gdn_anchor(0, 320, pages2, other_blob));
 
+    // A bad page after a valid one must be rejected before the table or KDA state changes.
+    std::memcpy(other_blob.data() + 12, &seq128, sizeof(seq128));
+    const std::vector<uint32_t> second_page_oob{1, 4};
+    CHECK(!engine.restore_gdn_anchor(0, 128, second_page_oob, other_blob));
+    // Invalid slot and truncated payload.
+    CHECK(!engine.restore_gdn_anchor(1, 128, pages2, other_blob));
+    auto truncated = valid_blob;
+    truncated.pop_back();
+    CHECK(!engine.restore_gdn_anchor(0, 64, pages1, truncated));
+
     // Slot 0 state must remain byte-exact with the original captured anchor.
+    CHECK(engine.capture_gdn_anchor(0, 64) == valid_blob);
+
+    // The same modified state is accepted once the page table is valid, so the checks above
+    // compared against state that a restore really would have replaced.
+    CHECK(engine.restore_gdn_anchor(0, 128, pages2, other_blob));
+    CHECK(engine.capture_gdn_anchor(0, 128) == other_blob);
+    // Uncached mode: no explicit pages, bounded by the slot's own partition.
+    CHECK(engine.restore_gdn_anchor(0, 64, {}, valid_blob));
     CHECK(engine.capture_gdn_anchor(0, 64) == valid_blob);
     std::printf("[PASS] BailingBatchEngine restore_gdn_anchor validation & atomicity\n");
 }

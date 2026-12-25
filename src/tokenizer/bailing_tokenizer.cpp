@@ -248,6 +248,226 @@ size_t next_bailing_piece_end(std::string_view s, size_t pos) noexcept {
     return p1;
 }
 
+// Exact O(1)-amortized scanner implementing Tekken / Dory 2.0 pre_tokenizer regex:
+//   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+//   |[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+//   |\p{N}
+//   | ?[^\s\p{L}\p{N}]+[\r\n/]*
+//   |\s*[\r\n]+
+//   |\s+(?!\S)
+//   |\s+
+inline bool is_tekken_A(uint32_t cp) noexcept {
+    // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] = (L \ Ll) U M
+    return (unicode::is_letter(cp) && !unicode::is_lower(cp)) || unicode::is_mark(cp);
+}
+
+inline bool is_tekken_B(uint32_t cp) noexcept {
+    // [\p{Ll}\p{Lm}\p{Lo}\p{M}] = (L \ (Lu U Lt)) U M
+    return (unicode::is_letter(cp) && !unicode::is_upper_or_title(cp)) || unicode::is_mark(cp);
+}
+
+inline bool is_tekken_P(uint32_t cp) noexcept {
+    // [^\r\n\p{L}\p{N}] (note: \p{M} IS included in P!)
+    return cp != '\r' && cp != '\n' && !unicode::is_letter(cp) && !unicode::is_number(cp);
+}
+
+inline bool is_tekken_Q(uint32_t cp) noexcept {
+    // [^\s\p{L}\p{N}]
+    return !unicode::is_whitespace(cp) && !unicode::is_letter(cp) && !unicode::is_number(cp);
+}
+
+// Exact PCRE/fancy-regex greedy match for A* B+ starting at `start`.
+// Returns end offset on match, or std::string_view::npos on failure.
+size_t try_tekken_A_star_B_plus(std::string_view s, size_t start) noexcept {
+    const size_t n = s.size();
+    if (start >= n) return std::string_view::npos;
+
+    size_t cur = start;
+    size_t last_in_B_end = 0;
+    uint32_t stop_cp = 0;
+    size_t stop_nxt = cur;
+    bool have_stop = false;
+
+    while (cur < n) {
+        size_t nxt = cur;
+        const uint32_t cp = decode_utf8(s, cur, nxt);
+        if (!is_tekken_A(cp)) {
+            stop_cp = cp;
+            stop_nxt = nxt;
+            have_stop = true;
+            break;
+        }
+        if (is_tekken_B(cp)) {
+            last_in_B_end = nxt;
+        }
+        cur = nxt;
+    }
+
+    // If the codepoint right after A* is in B (i.e. B \ A = Ll), B+ starts there greedily.
+    if (have_stop && is_tekken_B(stop_cp)) {
+        cur = stop_nxt;
+        while (cur < n) {
+            size_t nxt = cur;
+            const uint32_t cp = decode_utf8(s, cur, nxt);
+            if (!is_tekken_B(cp)) break;
+            cur = nxt;
+        }
+        return cur;
+    }
+
+    // Otherwise greedy A* backtracks to the rightmost codepoint in [start, endA) belonging to B
+    // (i.e. A ∩ B = Lm|Lo|M). Every following codepoint in [start, endA) is in A \ B (not in B),
+    // and the stopping codepoint (if any) is also not in B, so B+ matches that single codepoint.
+    if (last_in_B_end > 0) {
+        return last_in_B_end;
+    }
+    return std::string_view::npos;
+}
+
+// Exact PCRE/fancy-regex greedy match for A+ B* starting at `start`.
+// Returns end offset on match, or std::string_view::npos on failure.
+size_t try_tekken_A_plus_B_star(std::string_view s, size_t start) noexcept {
+    const size_t n = s.size();
+    if (start >= n) return std::string_view::npos;
+
+    size_t cur = start;
+    size_t nxt0 = cur;
+    const uint32_t cp0 = decode_utf8(s, cur, nxt0);
+    if (!is_tekken_A(cp0)) return std::string_view::npos;
+
+    cur = nxt0;
+    while (cur < n) {
+        size_t nxt = cur;
+        const uint32_t cp = decode_utf8(s, cur, nxt);
+        if (!is_tekken_A(cp)) break;
+        cur = nxt;
+    }
+    while (cur < n) {
+        size_t nxt = cur;
+        const uint32_t cp = decode_utf8(s, cur, nxt);
+        if (!is_tekken_B(cp)) break;
+        cur = nxt;
+    }
+    return cur;
+}
+
+size_t next_tekken_piece_end(std::string_view s, size_t pos) noexcept {
+    const size_t n = s.size();
+    if (pos >= n) return n;
+
+    size_t p1 = pos;
+    const uint32_t cp0 = decode_utf8(s, pos, p1);
+    const bool p0 = is_tekken_P(cp0);
+
+    // Branch 1: P? A* B+ (greedy P? tries consuming cp0 first, then backtracks to 0)
+    if (p0) {
+        const size_t e1 = try_tekken_A_star_B_plus(s, p1);
+        if (e1 != std::string_view::npos) return e1;
+    }
+    {
+        const size_t e0 = try_tekken_A_star_B_plus(s, pos);
+        if (e0 != std::string_view::npos) return e0;
+    }
+
+    // Branch 2: P? A+ B*
+    if (p0) {
+        const size_t e1 = try_tekken_A_plus_B_star(s, p1);
+        if (e1 != std::string_view::npos) return e1;
+    }
+    {
+        const size_t e0 = try_tekken_A_plus_B_star(s, pos);
+        if (e0 != std::string_view::npos) return e0;
+    }
+
+    // Branch 3: \p{N}
+    if (unicode::is_number(cp0)) {
+        return p1;
+    }
+
+    // Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    {
+        size_t cur = pos;
+        if (s[cur] == ' ') ++cur;
+        if (cur < n) {
+            size_t nxt = cur;
+            const uint32_t cp = decode_utf8(s, cur, nxt);
+            if (is_tekken_Q(cp)) {
+                cur = nxt;
+                while (cur < n) {
+                    size_t n2 = cur;
+                    const uint32_t c2 = decode_utf8(s, cur, n2);
+                    if (!is_tekken_Q(c2)) break;
+                    cur = n2;
+                }
+                while (cur < n && (s[cur] == '\r' || s[cur] == '\n' || s[cur] == '/')) ++cur;
+                return cur;
+            }
+        }
+    }
+
+    // Branches 5, 6, 7: \s*[\r\n]+ | \s+(?!\S) | \s+
+    if (unicode::is_whitespace(cp0)) {
+        size_t cur = pos;
+        size_t last_nl_end = 0;
+        size_t prev_ws_end = pos;
+        size_t ws_count = 0;
+        while (cur < n) {
+            size_t nxt = cur;
+            const uint32_t cp = decode_utf8(s, cur, nxt);
+            if (!unicode::is_whitespace(cp)) break;
+            prev_ws_end = cur;
+            cur = nxt;
+            ++ws_count;
+            if (cp == '\r' || cp == '\n') last_nl_end = cur;
+        }
+        if (last_nl_end > 0) return last_nl_end;
+        if (cur == n) return n;
+        if (ws_count >= 2) return prev_ws_end;
+        return cur;
+    }
+
+    return p1;
+}
+
+bool normalizer_has_nfc(const JsonValue* norm) noexcept {
+    if (!norm || norm->is_null() || !norm->is_object()) return false;
+    if (const auto* ty = norm->find("type"); ty && ty->is_string()) {
+        if (ty->as_string() == "NFC") return true;
+        if (ty->as_string() == "Sequence") {
+            if (const auto* arr = norm->find("normalizers"); arr && arr->is_array()) {
+                for (const auto& sub : arr->as_array()) {
+                    if (normalizer_has_nfc(&sub)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool pretokenizer_is_tekken(const JsonValue* pre) noexcept {
+    if (!pre || pre->is_null() || !pre->is_object()) return false;
+    if (const auto* ty = pre->find("type"); ty && ty->is_string()) {
+        if (ty->as_string() == "Split") {
+            if (const auto* pat = pre->find("pattern"); pat && pat->is_object()) {
+                if (const auto* rx = pat->find("Regex"); rx && rx->is_string()) {
+                    const std::string& r = rx->as_string();
+                    if (r.find("\\p{Lu}") != std::string::npos ||
+                        r.find("\\p{Lt}") != std::string::npos) {
+                        return true;
+                    }
+                }
+            }
+        } else if (ty->as_string() == "Sequence") {
+            if (const auto* arr = pre->find("pretokenizers"); arr && arr->is_array()) {
+                for (const auto& sub : arr->as_array()) {
+                    if (pretokenizer_is_tekken(&sub)) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 uint32_t next_pow2_u32(size_t n) noexcept {
     uint32_t p = 1024u;
     while (p < n && p < (1u << 26)) p <<= 1u;
@@ -273,13 +493,29 @@ void BailingTokenizer::load(const std::filesystem::path& model_dir_or_file) {
     const auto& model_obj = root.at("model").as_object();
     const JsonValue* vocab_val = nullptr;
     const JsonValue* merges_val = nullptr;
+    ignore_merges_ = false;
     for (const auto& [k, v] : model_obj) {
         if (k == "vocab") vocab_val = &v;
         else if (k == "merges") merges_val = &v;
+        else if (k == "ignore_merges" && v.is_bool()) ignore_merges_ = v.as_bool();
     }
     if (!vocab_val || !vocab_val->is_object() || !merges_val || !merges_val->is_array()) {
         throw std::runtime_error("Invalid BPE model section in tokenizer.json: " + tok_path.string());
     }
+
+    // Auto-detect normalizer ("normalizer": null -> skip CoreFoundation NFC; NFC -> keep NFC for Edge0)
+    const JsonValue* norm_val = root.find("normalizer");
+    if (!norm_val || norm_val->is_null()) {
+        normalizer_mode_ = NormalizerMode::None;
+    } else {
+        normalizer_mode_ = normalizer_has_nfc(norm_val) ? NormalizerMode::NFC : NormalizerMode::None;
+    }
+
+    // Auto-detect pre_tokenizer regex (Tekken/Dory2 case-splitting vs Edge0/Bailing contractions)
+    const JsonValue* pre_val = root.find("pre_tokenizer");
+    pre_tokenizer_mode_ = pretokenizer_is_tekken(pre_val)
+                              ? PreTokenizerMode::TekkenCaseSplit
+                              : PreTokenizerMode::Bailing;
 
     const auto& vocab_entries = vocab_val->as_object();
     const auto& merge_entries = merges_val->as_array();
@@ -301,13 +537,25 @@ void BailingTokenizer::load(const std::filesystem::path& model_dir_or_file) {
         }
     }
 
+    // Track added token IDs so they are never placed into the ordinary BPE piece_table_ or byte_to_id_
+    // (in Dory2, added_tokens 0..999 also appear inside model.vocab).
+    std::vector<uint8_t> id_is_added(static_cast<size_t>(max_all_id + 1), 0u);
+    if (added_val && added_val->is_array()) {
+        for (const auto& item : added_val->as_array()) {
+            const int32_t id = static_cast<int32_t>(item.at("id").as_int());
+            if (id >= 0 && static_cast<size_t>(id) < id_is_added.size()) {
+                id_is_added[static_cast<size_t>(id)] = 1u;
+            }
+        }
+    }
+
     byte_pool_.clear();
     byte_pool_.reserve(4 * 1024 * 1024);
     id_to_slice_.assign(static_cast<size_t>(max_all_id + 1), ByteSlice{0, 0});
     id_is_special_.assign(static_cast<size_t>(max_all_id + 1), 0u);
     for (int i = 0; i < 256; ++i) byte_to_id_[i] = -1;
 
-    // Build piece lookup table (raw bytes -> token_id) for base vocab
+    // Build piece lookup table (raw bytes -> token_id) for non-added base vocab entries
     const uint32_t p_cap = next_pow2_u32(vocab_entries.size() * 3u);
     piece_table_.assign(p_cap, PieceSlot{0, -1});
     piece_mask_ = p_cap - 1u;
@@ -332,6 +580,7 @@ void BailingTokenizer::load(const std::filesystem::path& model_dir_or_file) {
         const int32_t id = static_cast<int32_t>(id_v.as_int());
         if (id < 0 || id > max_base_id) continue;
         str_to_id.emplace(tok_str, id);
+        if (id_is_added[static_cast<size_t>(id)] != 0u) continue;
 
         decode_gpt2_bytelevel_token(tok_str, tmp_bytes);
         const uint32_t off = static_cast<uint32_t>(byte_pool_.size());
@@ -383,6 +632,14 @@ void BailingTokenizer::load(const std::filesystem::path& model_dir_or_file) {
         combined.append(b_sv);
         auto itm = str_to_id.find(combined);
         if (itm == str_to_id.end()) continue;
+
+        // Defensive P1 guard: never allow ordinary BPE merges to consume or produce any
+        // added-token ID (protects encode_literal anti-injection against future tokenizer artifacts).
+        if (id_is_added[static_cast<size_t>(ita->second)] != 0u ||
+            id_is_added[static_cast<size_t>(itb->second)] != 0u ||
+            id_is_added[static_cast<size_t>(itm->second)] != 0u) {
+            continue;
+        }
 
         const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(ita->second)) << 32) |
                              static_cast<uint32_t>(itb->second);
@@ -440,13 +697,80 @@ void BailingTokenizer::load(const std::filesystem::path& model_dir_or_file) {
     for (auto& v : all_added_by_lead_) sort_longest(v);
     for (auto& v : non_special_added_by_lead_) sort_longest(v);
 
+    bos_id_ = -1;
+    pad_id_ = -1;
+    eos_id_ = -1;
+    im_start_id_ = -1;
+    im_end_id_ = -1;
+    role_open_id_ = -1;
+    role_close_id_ = -1;
+    think_open_id_ = -1;
+    think_close_id_ = -1;
+    tool_call_open_id_ = -1;
+    tool_call_close_id_ = -1;
+    tool_response_open_id_ = -1;
+    tool_response_close_id_ = -1;
+    eos_ids_.clear();
+
     if (int32_t id = find_special("<|startoftext|>"); id >= 0) bos_id_ = id;
-    if (int32_t id = find_special("<|endoftext|>"); id >= 0) pad_id_ = id;
+    else if (int32_t id = find_special("<s>"); id >= 0) bos_id_ = id;
+
+    if (int32_t id = find_special("<|im_start|>"); id >= 0) im_start_id_ = id;
+    if (int32_t id = find_special("<|im_end|>"); id >= 0) im_end_id_ = id;
+
     if (int32_t id = find_special("<|role_end|>"); id >= 0) eos_id_ = id;
+    else if (im_end_id_ >= 0) eos_id_ = im_end_id_;
+    else if (int32_t id = find_special("</s>"); id >= 0) eos_id_ = id;
+
+    if (int32_t id = find_special("<|endoftext|>"); id >= 0) pad_id_ = id;
+    else if (im_end_id_ >= 0) pad_id_ = im_end_id_;
+
     if (int32_t id = find_special("<role>"); id >= 0) role_open_id_ = id;
     if (int32_t id = find_special("</role>"); id >= 0) role_close_id_ = id;
     if (int32_t id = find_special("<think>"); id >= 0) think_open_id_ = id;
     if (int32_t id = find_special("</think>"); id >= 0) think_close_id_ = id;
+    if (int32_t id = find_special("<tool_call>"); id >= 0) tool_call_open_id_ = id;
+    if (int32_t id = find_special("</tool_call>"); id >= 0) tool_call_close_id_ = id;
+    if (int32_t id = find_special("<tool_response>"); id >= 0) tool_response_open_id_ = id;
+    if (int32_t id = find_special("</tool_response>"); id >= 0) tool_response_close_id_ = id;
+
+    auto push_eos_unique = [&](int32_t id) {
+        if (id < 0 || static_cast<size_t>(id) >= id_to_slice_.size()) return;
+        if (std::find(eos_ids_.begin(), eos_ids_.end(), id) == eos_ids_.end()) {
+            eos_ids_.push_back(id);
+        }
+    };
+
+    // Load multi-EOS list from sibling generation_config.json when present (e.g. Dory2 [2, 11])
+    const std::filesystem::path gen_cfg_path = tok_path.parent_path() / "generation_config.json";
+    if (std::filesystem::exists(gen_cfg_path)) {
+        try {
+            std::ifstream gfs(gen_cfg_path, std::ios::binary);
+            if (gfs) {
+                std::string graw((std::istreambuf_iterator<char>(gfs)), std::istreambuf_iterator<char>());
+                JsonValue gcfg = JsonValue::parse(graw);
+                if (const auto* ev = gcfg.find("eos_token_id")) {
+                    if (ev->is_array()) {
+                        for (const auto& item : ev->as_array()) {
+                            if (item.is_int()) push_eos_unique(static_cast<int32_t>(item.as_int()));
+                        }
+                    } else if (ev->is_int()) {
+                        push_eos_unique(static_cast<int32_t>(ev->as_int()));
+                    }
+                }
+            }
+        } catch (...) {
+            // Fall back cleanly to tokenizer metadata if generation_config.json is malformed
+        }
+    }
+    if (eos_ids_.empty()) {
+        if (role_open_id_ < 0 && im_end_id_ >= 0) {
+            if (int32_t s_end = find_special("</s>"); s_end >= 0) push_eos_unique(s_end);
+            push_eos_unique(im_end_id_);
+        } else if (eos_id_ >= 0) {
+            push_eos_unique(eos_id_);
+        }
+    }
 
     const auto t1 = std::chrono::steady_clock::now();
     last_load_ms_ = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -526,11 +850,17 @@ void BailingTokenizer::bpe_encode_piece(std::string_view piece, std::vector<int3
         return;
     }
 
-    // Fast path for single-token whole pieces? Wait: in BPE with explicit merge ranks,
-    // a multi-byte vocab entry is ALWAYS produced iff the merge tree builds it — for standard
-    // BPE trained from single bytes (no ignore_merges), a vocab entry exists iff merges produce it.
-    // Still, exact merge-rank simulation is ultra-fast (stack path <= 64 bytes) and guarantees 100.00%
-    // bit-identical parity with HuggingFace `tokenizers` even on edge-case tie-breaks!
+    // HuggingFace BPE `ignore_merges = true`: check direct whole-piece vocab hit BEFORE merges.
+    if (ignore_merges_) {
+        const int32_t whole_id = lookup_whole_piece(piece);
+        if (whole_id >= 0) {
+            out.push_back(whole_id);
+            return;
+        }
+    }
+
+    // Exact merge-rank simulation matching Rust `tokenizers::bpe::word::Word::merge_all`
+    // (always merges the single leftmost occurrence of the globally lowest-rank adjacent pair).
     constexpr int32_t kInf = std::numeric_limits<int32_t>::max();
 
     if (n <= 64) {
@@ -554,19 +884,11 @@ void BailingTokenizer::bpe_encode_piece(std::string_view piece, std::vector<int3
             }
             if (best_rank == kInf) break;
 
-            // HF tokenizers merges ALL non-overlapping occurrences of the winning pair left-to-right
-            const int32_t left_id = ids[best_i];
-            const int32_t right_id = ids[best_i + 1];
-            size_t w = 0;
-            for (size_t i = 0; i < count; ) {
-                if (i + 1 < count && ids[i] == left_id && ids[i + 1] == right_id) {
-                    ids[w++] = best_merged;
-                    i += 2;
-                } else {
-                    ids[w++] = ids[i++];
-                }
+            ids[best_i] = best_merged;
+            if (best_i + 2 < count) {
+                std::memmove(ids + best_i + 1, ids + best_i + 2, (count - best_i - 2) * sizeof(int32_t));
             }
-            count = w;
+            --count;
         }
         for (size_t i = 0; i < count; ++i) out.push_back(ids[i]);
         return;
@@ -643,46 +965,47 @@ void BailingTokenizer::bpe_encode_piece(std::string_view piece, std::vector<int3
 void BailingTokenizer::encode_ordinary(std::string_view text, std::vector<int32_t>& out) const {
     if (text.empty()) return;
 
-    // Fast-path ASCII check: skip CoreFoundation NFC normalization when text is pure ASCII.
-    bool has_non_ascii = false;
-    for (unsigned char b : text) {
-        if (b >= 0x80u) {
-            has_non_ascii = true;
-            break;
-        }
-    }
-
     std::string nfc_storage;
     std::string_view src = text;
-    if (has_non_ascii) {
-        CFStringRef cf_in = CFStringCreateWithBytes(
-            kCFAllocatorDefault,
-            reinterpret_cast<const UInt8*>(text.data()),
-            static_cast<CFIndex>(text.size()),
-            kCFStringEncodingUTF8,
-            false);
-        if (cf_in != nullptr) {
-            CFMutableStringRef cf_mut = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, cf_in);
-            CFRelease(cf_in);
-            if (cf_mut != nullptr) {
-                CFStringNormalize(cf_mut, kCFStringNormalizationFormC);
-                CFIndex max_len = CFStringGetMaximumSizeForEncoding(
-                    CFStringGetLength(cf_mut), kCFStringEncodingUTF8) + 1;
-                nfc_storage.resize(static_cast<size_t>(max_len));
-                CFIndex used = 0;
-                CFIndex converted = CFStringGetBytes(
-                    cf_mut,
-                    CFRangeMake(0, CFStringGetLength(cf_mut)),
-                    kCFStringEncodingUTF8,
-                    0,
-                    false,
-                    reinterpret_cast<UInt8*>(nfc_storage.data()),
-                    max_len,
-                    &used);
-                CFRelease(cf_mut);
-                if (converted > 0 || used == 0) {
-                    nfc_storage.resize(static_cast<size_t>(used));
-                    src = nfc_storage;
+    if (normalizer_mode_ == NormalizerMode::NFC) {
+        // Fast-path ASCII check: skip CoreFoundation NFC normalization when text is pure ASCII.
+        bool has_non_ascii = false;
+        for (unsigned char b : text) {
+            if (b >= 0x80u) {
+                has_non_ascii = true;
+                break;
+            }
+        }
+        if (has_non_ascii) {
+            CFStringRef cf_in = CFStringCreateWithBytes(
+                kCFAllocatorDefault,
+                reinterpret_cast<const UInt8*>(text.data()),
+                static_cast<CFIndex>(text.size()),
+                kCFStringEncodingUTF8,
+                false);
+            if (cf_in != nullptr) {
+                CFMutableStringRef cf_mut = CFStringCreateMutableCopy(kCFAllocatorDefault, 0, cf_in);
+                CFRelease(cf_in);
+                if (cf_mut != nullptr) {
+                    CFStringNormalize(cf_mut, kCFStringNormalizationFormC);
+                    CFIndex max_len = CFStringGetMaximumSizeForEncoding(
+                        CFStringGetLength(cf_mut), kCFStringEncodingUTF8) + 1;
+                    nfc_storage.resize(static_cast<size_t>(max_len));
+                    CFIndex used = 0;
+                    CFIndex converted = CFStringGetBytes(
+                        cf_mut,
+                        CFRangeMake(0, CFStringGetLength(cf_mut)),
+                        kCFStringEncodingUTF8,
+                        0,
+                        false,
+                        reinterpret_cast<UInt8*>(nfc_storage.data()),
+                        max_len,
+                        &used);
+                    CFRelease(cf_mut);
+                    if (converted > 0 || used == 0) {
+                        nfc_storage.resize(static_cast<size_t>(used));
+                        src = nfc_storage;
+                    }
                 }
             }
         }
@@ -690,11 +1013,27 @@ void BailingTokenizer::encode_ordinary(std::string_view text, std::vector<int32_
 
     size_t pos = 0;
     const size_t n = src.size();
-    while (pos < n) {
-        const size_t end = next_bailing_piece_end(src, pos);
-        bpe_encode_piece(src.substr(pos, end - pos), out);
-        pos = end;
+    if (pre_tokenizer_mode_ == PreTokenizerMode::TekkenCaseSplit) {
+        while (pos < n) {
+            const size_t end = next_tekken_piece_end(src, pos);
+            bpe_encode_piece(src.substr(pos, end - pos), out);
+            pos = end;
+        }
+    } else {
+        while (pos < n) {
+            const size_t end = next_bailing_piece_end(src, pos);
+            bpe_encode_piece(src.substr(pos, end - pos), out);
+            pos = end;
+        }
     }
+}
+
+std::vector<int32_t> BailingTokenizer::encode_literal(std::string_view text) const {
+    std::vector<int32_t> out;
+    out.reserve(text.size() / 3 + 8);
+    if (text.empty()) return out;
+    encode_ordinary(text, out);
+    return out;
 }
 
 std::vector<int32_t> BailingTokenizer::encode(std::string_view text, bool allow_special) const {

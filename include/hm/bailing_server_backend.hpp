@@ -179,6 +179,9 @@ public:
     IdleStatus idle_status() const noexcept override;
     void set_idle_timeout_sec(uint32_t timeout_sec);
     bool unload_if_idle() override;
+    // Unload when nothing is running and the backend has been idle for `required_idle_ms`.
+    // Returns true if the engine is unloaded afterwards; `reason` is written to the log.
+    bool unload_if_idle(const char* reason, int64_t required_idle_ms = 0);
     bool is_loaded() const noexcept override;
     void shutdown();
 

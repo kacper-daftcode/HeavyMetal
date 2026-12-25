@@ -18,6 +18,10 @@ inline constexpr uint32_t kAffine4GroupBytes = 32; // 64 weights * 4b = 256b = 3
 inline constexpr uint32_t kAffine6GroupBytes = 48; // 64 weights * 6b = 384b = 48 B = 3 x uint4
 inline constexpr uint32_t kAffine8GroupBytes = 64; // 64 weights * 8b = 512b = 64 B = 4 x uint4
 inline constexpr uint32_t kPleQ4RowBytes = 68;     // 128 PLE weights @ 4-bit (64 B nibbles) + 4 B BF16 (scale, bias)
+inline constexpr uint32_t kRhtLm5GroupSize = 128;         // Dory2 RHT-128 LM5 group size
+inline constexpr uint32_t kRhtLm5GroupBytes = 80;         // 128 weights * 5b = 640b = 80 B = lo4 (64 B) + hi1 (16 B) = 5 x uint4
+inline constexpr uint32_t kAffine6TInlineTileRows = 256;  // 4 x 64 output rows per inline transposed tile
+inline constexpr uint32_t kAffine6TInlineTileBytes = 208; // 192 B (4 x 48 B lo4+hi2) + 16 B (4 x AffineScaleBias)
 
 // Raw IEEE-754 bfloat16 representation (upper 16 bits of float32)
 struct bf16_t {
@@ -69,6 +73,8 @@ enum class DType : uint8_t {
     RHT_LM3_G64 = 10,     // 1D Hadamard-64 + 3-bit Gaussian Lloyd-Max: 24 B (lo2 16B + hi1 8B) + 2 B BF16 scale / 64 weights
     RHT_LM2_G64 = 11,     // 1D Hadamard-64 + 2-bit Gaussian Lloyd-Max: 16 B (lo2 16B) + 2 B BF16 scale / 64 weights
     AFFINE4_G128 = 12,    // Interleaved 4-bit affine g=128 per row: 64 B nibbles + 4 B BF16 (scale, bias) = 68 B/row (PLE)
+    RHT128_LM5_G128 = 13, // Dory2 ABI v2: 1D Hadamard-128 + 5-bit Gaussian Lloyd-Max: 80 B (lo4 64B + hi1 16B) + 2 B FP16 scale / 128 weights
+    AFFINE6_G64_T_INLINE = 14, // Dory2 ABI v2: Transposed inline-scale 6-bit affine g=64 along N: K x (N/256) x 208 B
 };
 
 inline std::string_view dtype_name(DType dt) noexcept {
@@ -86,6 +92,8 @@ inline std::string_view dtype_name(DType dt) noexcept {
         case DType::RHT_LM3_G64: return "rht_lm3_g64";
         case DType::RHT_LM2_G64: return "rht_lm2_g64";
         case DType::AFFINE4_G128: return "affine4_g128";
+        case DType::RHT128_LM5_G128: return "rht128_lm5_g128";
+        case DType::AFFINE6_G64_T_INLINE: return "affine6_g64_t_inline";
     }
     return "unknown";
 }
@@ -104,6 +112,8 @@ inline bool parse_dtype(std::string_view s, DType& out) noexcept {
     if (s == "rht_lm3_g64") { out = DType::RHT_LM3_G64; return true; }
     if (s == "rht_lm2_g64") { out = DType::RHT_LM2_G64; return true; }
     if (s == "affine4_g128") { out = DType::AFFINE4_G128; return true; }
+    if (s == "rht128_lm5_g128") { out = DType::RHT128_LM5_G128; return true; }
+    if (s == "affine6_g64_t_inline") { out = DType::AFFINE6_G64_T_INLINE; return true; }
     return false;
 }
 
@@ -121,11 +131,14 @@ inline size_t align_up(size_t value, size_t alignment) noexcept {
 }
 
 enum class QuantMode : uint8_t {
-    Affine6b8b = 0, // Pareto winner: routed MoE 6b, dense + head 8b, tiny + ViT + PLE BF16
-    Affine8bAll = 1, // Ultra-precision mode: routed MoE 8b, dense + head 8b, tiny + ViT + PLE BF16
+    Affine6b8b = 0, // Qwen4 Pareto winner; Dory2 Cand B (MLP 6b, rest 8b)
+    Affine8bAll = 1, // Ultra-precision mode: 8b dense + head (Dory2 Cand A)
     Affine4b = 2,    // Native 4-bit MLX affine g=64 (+ Recover-LoRA for Edge0 / BailingMoeV3)
     Rht3b = 3,       // Low-RAM 24 GB Mac winner: routed MoE RHT-64 Lloyd-Max 3-bit, dense/head 8b, 4-bit PLE, CPU-mmap embed
-    Rht2b3b = 4      // Ultra-Low-RAM: gate_up RHT-64 Lloyd-Max 2-bit + down RHT-64 Lloyd-Max 3-bit, 4-bit PLE, CPU-mmap embed
+    Rht2b3b = 4,     // Ultra-Low-RAM: gate_up RHT-64 Lloyd-Max 2-bit + down RHT-64 Lloyd-Max 3-bit, 4-bit PLE, CPU-mmap embed
+    BF16 = 5,        // Exact lossless BF16 weights (e.g. Dory2-4B parity reference)
+    Dory6b8bV6 = 6,  // Dory2 Cand B+: MLP + GDP v_proj at 6-bit, GDP kqz/out + GQA + adapters + head at 8-bit
+    Dory5b6b = 7,    // Dory2 ABI v2: Recurrent RHT-128 LM5 (5b), Input/Output/head AFFINE6_G64 (6b), MLP down AFFINE6_G64_T_INLINE (6b)
 };
 
 inline std::string_view quant_mode_name(QuantMode m) noexcept {
@@ -135,8 +148,23 @@ inline std::string_view quant_mode_name(QuantMode m) noexcept {
         case QuantMode::Affine4b: return "4b";
         case QuantMode::Rht3b: return "3b";
         case QuantMode::Rht2b3b: return "2b3b";
+        case QuantMode::BF16: return "bf16";
+        case QuantMode::Dory6b8bV6: return "6b8b_v6";
+        case QuantMode::Dory5b6b: return "5b6b";
     }
     return "unknown";
+}
+
+inline bool parse_quant_mode(std::string_view s, QuantMode& out) noexcept {
+    if (s == "6b8b") { out = QuantMode::Affine6b8b; return true; }
+    if (s == "8b") { out = QuantMode::Affine8bAll; return true; }
+    if (s == "4b") { out = QuantMode::Affine4b; return true; }
+    if (s == "3b") { out = QuantMode::Rht3b; return true; }
+    if (s == "2b3b") { out = QuantMode::Rht2b3b; return true; }
+    if (s == "bf16") { out = QuantMode::BF16; return true; }
+    if (s == "6b8b_v6") { out = QuantMode::Dory6b8bV6; return true; }
+    if (s == "5b6b") { out = QuantMode::Dory5b6b; return true; }
+    return false;
 }
 
 } // namespace hm

@@ -12,6 +12,7 @@
 #include <cstring>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -626,6 +627,155 @@ void test_nsprocessinfo_observer_wiring() {
     }
 }
 
+int64_t elapsed_ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - t0)
+        .count();
+}
+
+// A sleep callback that outlives its budget must not delay the sleep acknowledgement, and
+// stop()/destruction must wait for it instead of leaving a thread that uses freed state.
+void test_slow_sleep_callback_is_joined() {
+    constexpr auto kGiveUp = std::chrono::seconds(5);
+
+    // stop() on a running monitor cancels and joins the timed-out callback.
+    {
+        std::atomic<int> entered{0};
+        std::atomic<int> exited{0};
+        std::atomic<bool> saw_cancel{false};
+        hm::PowerMonitor pm;
+        pm.set_sleep_callback_timeout_ms(50);
+        pm.set_on_will_sleep([&] {
+            ++entered;
+            const auto t0 = std::chrono::steady_clock::now();
+            while (!pm.is_sleep_cancelled() && std::chrono::steady_clock::now() - t0 < kGiveUp) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            saw_cancel.store(pm.is_sleep_cancelled());
+            // Outlive the cancellation: only a real join makes `exited` visible after stop().
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            ++exited;
+        });
+        pm.start();
+
+        const auto t0 = std::chrono::steady_clock::now();
+        pm.simulate_will_sleep();
+        const auto ack_ms = elapsed_ms_since(t0);
+        CHECK(ack_ms >= 50);
+        CHECK(ack_ms < 2000);
+        CHECK_EQ(exited.load(), 0);
+
+        pm.stop();
+        CHECK(!pm.is_running());
+        CHECK_EQ(entered.load(), 1);
+        CHECK_EQ(exited.load(), 1);
+        CHECK(saw_cancel.load());
+        CHECK(elapsed_ms_since(t0) < 4000);
+    }
+
+    // The destructor joins callbacks that never check for cancellation, even without start().
+    {
+        std::atomic<int> exited{0};
+        {
+            hm::PowerMonitor pm;
+            pm.set_sleep_callback_timeout_ms(20);
+            pm.set_on_will_sleep([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                ++exited;
+            });
+            pm.simulate_will_sleep();
+            pm.simulate_will_sleep();
+            CHECK_EQ(exited.load(), 0);
+        }
+        CHECK_EQ(exited.load(), 2);
+    }
+
+    // Waking up cancels a callback that is still running; the next sleep starts uncancelled.
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        int cancelled = 0;
+        std::atomic<bool> quick{false};
+        std::atomic<bool> quick_saw_cancel{true};
+        hm::PowerMonitor pm;
+        pm.set_sleep_callback_timeout_ms(30);
+        pm.set_on_will_sleep([&] {
+            if (quick.load()) {
+                quick_saw_cancel.store(pm.is_sleep_cancelled());
+                return;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            while (!pm.is_sleep_cancelled() && std::chrono::steady_clock::now() - t0 < kGiveUp) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            std::lock_guard<std::mutex> lk(mu);
+            if (pm.is_sleep_cancelled()) ++cancelled;
+            cv.notify_all();
+        });
+        pm.simulate_will_sleep();
+        pm.simulate_did_wake();
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            CHECK(cv.wait_for(lk, std::chrono::seconds(3), [&] { return cancelled == 1; }));
+        }
+
+        quick.store(true);
+        pm.set_sleep_callback_timeout_ms(2000);
+        pm.simulate_will_sleep();
+        CHECK(!quick_saw_cancel.load());
+    }
+
+    // An exception in the callback is contained, with and without a timeout.
+    {
+        hm::PowerMonitor pm;
+        std::atomic<int> calls{0};
+        pm.set_on_will_sleep([&] {
+            ++calls;
+            throw std::runtime_error("expected test exception");
+        });
+        pm.set_sleep_callback_timeout_ms(1000);
+        pm.simulate_will_sleep();
+        pm.set_sleep_callback_timeout_ms(0);
+        pm.simulate_will_sleep();
+        CHECK_EQ(calls.load(), 2);
+    }
+}
+
+// Notifications arrive on different threads, but callbacks must never overlap.
+void test_state_notifications_are_serialized() {
+    hm::PowerMonitor pm;
+    std::atomic<int> inside{0};
+    std::atomic<int> max_inside{0};
+    std::atomic<int> calls{0};
+    pm.set_on_state_change([&](const hm::PowerSnapshot&, const hm::EffectivePowerPolicy&) {
+        const int now = ++inside;
+        int seen = max_inside.load();
+        while (now > seen && !max_inside.compare_exchange_weak(seen, now)) {}
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        --inside;
+        ++calls;
+    });
+    pm.start();
+    std::thread waker([&] {
+        for (int i = 0; i < 20; ++i) pm.simulate_did_wake();
+    });
+    for (int i = 0; i < 20; ++i) {
+        @autoreleasepool {
+            [[NSNotificationCenter defaultCenter]
+                postNotificationName:NSProcessInfoThermalStateDidChangeNotification
+                              object:[NSProcessInfo processInfo]];
+        }
+    }
+    waker.join();
+    const auto t0 = std::chrono::steady_clock::now();
+    while (calls.load() < 20 && elapsed_ms_since(t0) < 3000) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    pm.stop();
+    CHECK(calls.load() >= 20);
+    CHECK_EQ(max_inside.load(), 1);
+}
+
 } // namespace
 
 int main() {
@@ -642,6 +792,8 @@ int main() {
     test_sleep_assertion_refcount_and_os_verification();
     test_start_stop_lifecycle_and_no_hangs();
     test_nsprocessinfo_observer_wiring();
+    test_slow_sleep_callback_is_joined();
+    test_state_notifications_are_serialized();
 
     if (g_failures == 0) {
         std::printf("ALL PowerMonitor TESTS PASSED.\n");

@@ -1,4 +1,5 @@
 #include "hm/anthropic_api.hpp"
+#include "hm/structured_output.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -394,6 +395,7 @@ AnthropicRequest parse_anthropic_messages_request(
             }
             req.disable_parallel_tool_use = dptu->as_bool();
         }
+        (void)parse_tool_choice(*tc, &req.tools);
         req.tool_choice = *tc;
     }
 
@@ -515,11 +517,109 @@ ChatCompletionRequest anthropic_to_chat_completion_request(
     creq.sampling.temperature = areq.temperature.value_or(1.0f);
     creq.sampling.top_p = areq.top_p.value_or(0.95f);
     creq.sampling.top_k = areq.top_k.value_or(20);
+    creq.has_top_k = areq.top_k.has_value();
     creq.sampling.presence_penalty = 0.0f;
     creq.sampling.repetition_penalty = 1.0f;
     creq.sampling.max_tokens = areq.max_tokens;
     creq.sampling.seed = next_random_seed();
     creq.has_seed = false;
+
+    // Optional Dory 2.0 controls forwarded from raw Anthropic JSON body
+    if (areq.raw_body.is_object()) {
+        auto parse_num_loops = [&](const JsonValue& container, std::string_view label) {
+            const auto* v = container.find("num_loops");
+            if (!v || v->is_null()) return;
+            if (!v->is_int()) {
+                throw std::invalid_argument("'" + std::string(label) + "' must be an integer in [1, 4]");
+            }
+            const int64_t lv = v->as_int();
+            if (lv < 1 || lv > 4) {
+                throw std::invalid_argument("'" + std::string(label) + "' must be in [1, 4]");
+            }
+            const int ilv = static_cast<int>(lv);
+            if (creq.num_loops.has_value() && *creq.num_loops != ilv) {
+                throw std::invalid_argument("Conflicting 'num_loops' values in request");
+            }
+            creq.num_loops = ilv;
+        };
+        auto parse_ctk = [&](const JsonValue& ctk, std::string_view prefix) {
+            if (const auto* re = ctk.find("reasoning_effort"); re && !re->is_null()) {
+                if (!re->is_string()) {
+                    throw std::invalid_argument("'" + std::string(prefix) + "reasoning_effort' must be a string");
+                }
+                creq.reasoning_effort = re->as_string();
+            }
+            if (const auto* me = ctk.find("medium_effort"); me && !me->is_null()) {
+                if (!me->is_bool()) {
+                    throw std::invalid_argument("'" + std::string(prefix) + "medium_effort' must be a boolean");
+                }
+                creq.medium_effort = me->as_bool();
+            }
+            if (const auto* tht = ctk.find("truncate_history_thinking"); tht && !tht->is_null()) {
+                if (!tht->is_bool()) {
+                    throw std::invalid_argument(
+                        "'" + std::string(prefix) + "truncate_history_thinking' must be a boolean");
+                }
+                creq.truncate_history_thinking = tht->as_bool();
+            }
+            parse_num_loops(ctk, std::string(prefix) + "num_loops");
+        };
+
+        if (const auto* re = areq.raw_body.find("reasoning_effort"); re && !re->is_null()) {
+            if (!re->is_string()) throw std::invalid_argument("'reasoning_effort' must be a string");
+            creq.reasoning_effort = re->as_string();
+        }
+        if (const auto* me = areq.raw_body.find("medium_effort"); me && !me->is_null()) {
+            if (!me->is_bool()) throw std::invalid_argument("'medium_effort' must be a boolean");
+            creq.medium_effort = me->as_bool();
+        }
+        parse_num_loops(areq.raw_body, "num_loops");
+        if (const auto* vx = areq.raw_body.find("vllm_xargs"); vx && !vx->is_null()) {
+            if (!vx->is_object()) throw std::invalid_argument("'vllm_xargs' must be an object");
+            parse_num_loops(*vx, "vllm_xargs.num_loops");
+        }
+        if (const auto* eb = areq.raw_body.find("extra_body"); eb && !eb->is_null()) {
+            if (!eb->is_object()) throw std::invalid_argument("'extra_body' must be an object");
+            parse_num_loops(*eb, "extra_body.num_loops");
+            if (const auto* vx = eb->find("vllm_xargs"); vx && !vx->is_null()) {
+                if (!vx->is_object()) throw std::invalid_argument("'extra_body.vllm_xargs' must be an object");
+                parse_num_loops(*vx, "extra_body.vllm_xargs.num_loops");
+            }
+            if (const auto* ectk = eb->find("chat_template_kwargs"); ectk && !ectk->is_null()) {
+                if (!ectk->is_object()) {
+                    throw std::invalid_argument("'extra_body.chat_template_kwargs' must be an object");
+                }
+                parse_ctk(*ectk, "extra_body.chat_template_kwargs.");
+            }
+        }
+        if (const auto* ctk = areq.raw_body.find("chat_template_kwargs"); ctk && !ctk->is_null()) {
+            if (!ctk->is_object()) throw std::invalid_argument("'chat_template_kwargs' must be an object");
+            parse_ctk(*ctk, "chat_template_kwargs.");
+        }
+        if (const auto* oc = areq.raw_body.find("output_config"); oc && !oc->is_null()) {
+            if (!oc->is_object()) throw std::invalid_argument("'output_config' must be an object");
+            if (const auto* eff = oc->find("effort"); eff && !eff->is_null()) {
+                if (!eff->is_string()) {
+                    throw std::invalid_argument("'output_config.effort' must be a string");
+                }
+                const std::string& eff_str = eff->as_string();
+                auto to_lower = [](std::string_view sv) {
+                    std::string out;
+                    out.reserve(sv.size());
+                    for (char c : sv) out.push_back(ascii_lower(c));
+                    return out;
+                };
+                if (creq.reasoning_effort.has_value()) {
+                    if (to_lower(*creq.reasoning_effort) != to_lower(eff_str)) {
+                        throw std::invalid_argument(
+                            "Conflicting 'output_config.effort' and 'reasoning_effort' values");
+                    }
+                } else {
+                    creq.reasoning_effort = eff_str;
+                }
+            }
+        }
+    }
 
     // Leading system message
     if (!areq.system_text.empty()) {
@@ -789,9 +889,12 @@ ChatCompletionRequest anthropic_to_chat_completion_request(
         }
     }
 
-    // Validate thinking settings and message normalization upfront
-    creq.effective_reasoning_effort = Qwen4ChatRenderer::normalize_thinking_controls(
-        creq.enable_thinking, creq.reasoning_effort);
+    // Validate superset thinking settings and message normalization upfront
+    {
+        const Dory2ThinkingControls ctrl = Dory2ChatRenderer::normalize_thinking_controls(
+            creq.enable_thinking, creq.reasoning_effort, creq.medium_effort);
+        creq.effective_reasoning_effort = ctrl.effective_reasoning_effort;
+    }
     (void)Qwen4ChatRenderer::normalize_messages(creq.messages, creq.preserve_thinking, false);
 
     return creq;

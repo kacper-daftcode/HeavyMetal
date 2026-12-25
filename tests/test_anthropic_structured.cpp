@@ -349,6 +349,7 @@ void test_anthropic_tools_thinking_and_multiturn() {
         "model": "qwen4",
         "max_tokens": 100,
         "thinking": {"type": "disabled"},
+        "tools": [{"name": "get_weather"}],
         "tool_choice": {"type": "any"},
         "messages": [{"role": "user", "content": "hi"}]
     })");
@@ -360,6 +361,8 @@ void test_anthropic_tools_thinking_and_multiturn() {
 }
 
 void test_anthropic_validation_errors() {
+    CHECK_THROWS(hm::parse_anthropic_messages_request(hm::JsonValue::parse(R"({"tools":[],"tool_choice":{"type":"any"},"messages":[{"role":"user","content":"x"}]})"), "m"));
+    CHECK_THROWS(hm::parse_anthropic_messages_request(hm::JsonValue::parse(R"({"tools":[],"tool_choice":{"type":"tool","name":"x"},"messages":[{"role":"user","content":"x"}]})"), "m"));
     CHECK_THROWS(hm::parse_anthropic_messages_request(hm::JsonValue::parse(R"([])"), "m"));
     CHECK_THROWS(hm::parse_anthropic_messages_request(hm::JsonValue::parse(R"({"messages":[]})"), "m"));
     CHECK_THROWS(hm::parse_anthropic_messages_request(hm::JsonValue::parse(R"({"messages":[{"role":"system","content":"x"}]})"), "m"));

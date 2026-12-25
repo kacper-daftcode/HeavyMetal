@@ -6,6 +6,7 @@
 #include "hm/bailing_server_backend.hpp"
 #include "hm/chat_template.hpp"
 #include "hm/config.hpp"
+#include "hm/logging.hpp"
 #include "hm/ngram_drafter.hpp"
 #include "hm/structured_output.hpp"
 
@@ -436,6 +437,7 @@ struct BailingBatchEngine::Impl {
         sc.sh_out          = (__bridge void*)sc_sh_out;
     }
 
+    // Throws before changing anything when the request does not fit.
     void write_slot_page_table(uint32_t slot_id, uint64_t needed_tokens, std::span<const uint32_t> pages) {
         if (slot_id >= max_slots || needed_tokens > max_seq_len) {
             throw std::out_of_range("Edge0 KV request exceeds slot capacity");
@@ -455,12 +457,12 @@ struct BailingBatchEngine::Impl {
         if (needed_tokens > uint64_t(pages.size()) * kBailingKvPageTokens) {
             throw std::out_of_range("Incomplete Edge0 KV page table");
         }
-        written = 0;
         const size_t n = std::min(pages.size(), size_t(max_pages));
         for (size_t i = 0; i < n; ++i) {
             if (pages[i] >= kv_pool_pages) throw std::out_of_range("Edge0 KV page outside pool");
-            dst[i] = static_cast<int32_t>(pages[i]);
         }
+        written = 0;
+        for (size_t i = 0; i < n; ++i) dst[i] = static_cast<int32_t>(pages[i]);
     }
 
     void cancel_pending_rollback(uint32_t slot_id) {
@@ -1689,6 +1691,14 @@ bool BailingBatchEngine::restore_gdn_anchor(
         }
     }
 
+    // The page table is the last step that can fail; only plain copies follow, so a rejected
+    // anchor never leaves partial KDA state behind.
+    try {
+        impl_->write_slot_page_table(slot_id, seq_len, kv_page_ids);
+    } catch (...) {
+        return false;
+    }
+
     impl_->cancel_pending_rollback(slot_id);
     impl_->slot_conv_bank[slot_id] = 0u;
     std::memcpy(static_cast<uint8_t*>(impl_->kda_conv_pool[0].contents) + size_t(slot_id) * kKdaConvSlotBytes,
@@ -1697,7 +1707,6 @@ bool BailingBatchEngine::restore_gdn_anchor(
     std::memcpy(static_cast<uint8_t*>(impl_->kda_state_pool.contents) + size_t(slot_id) * kKdaStateSlotBytes,
                 anchor_blob.data() + sizeof(hdr) + kKdaConvSlotBytes,
                 kKdaStateSlotBytes);
-    impl_->write_slot_page_table(slot_id, seq_len, kv_page_ids);
     return true;
 }
 
@@ -1747,6 +1756,8 @@ struct BailingHttpBackend::Impl {
         return vocab_pieces_cache;
     }
 
+    detail::RepeatedErrorLog step_errors{"HeavyMetal/Edge0"}; // worker_thread only
+
     void worker_loop() {
         while (!stop_worker.load(std::memory_order_acquire)) {
             if (!scheduler->has_work()) {
@@ -1761,17 +1772,11 @@ struct BailingHttpBackend::Impl {
             try {
                 s = scheduler->step();
             } catch (const std::exception& e) {
-                char ts[16];
-                std::fprintf(stderr, "%s [HeavyMetal/Edge0] ERROR in scheduler step: %s\n",
-                             format_log_timestamp(ts), e.what());
-                std::fflush(stderr);
+                step_errors.report(std::string("ERROR in scheduler step: ") + e.what());
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
             } catch (...) {
-                char ts[16];
-                std::fprintf(stderr, "%s [HeavyMetal/Edge0] ERROR: unknown exception in scheduler step\n",
-                             format_log_timestamp(ts));
-                std::fflush(stderr);
+                step_errors.report("ERROR: unknown exception in scheduler step");
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
             }
@@ -1945,7 +1950,8 @@ void BailingHttpBackend::run_chat_completion(
     }
     ireq.mtp_enabled = !constraint->is_active();
     ireq.mtp_draft_k = ireq.mtp_enabled ? kMaxSpecDrafts : 0u;
-    ireq.is_turn_boundary = req.persist_cache;
+    ireq.is_turn_boundary = true;
+    ireq.persist_l2 = req.persist_cache;
     ireq.pin_prefix_on_commit = req.pin_prefix && req.persist_cache;
 
     ireq.on_admitted = [sync](uint32_t matched_tokens, bool, bool) {
@@ -2007,11 +2013,8 @@ void BailingHttpBackend::run_chat_completion(
                           static_cast<unsigned long long>(s_dr),
                           100.0 * double(s_ac) / double(s_dr));
         }
-        char ts[16];
-        std::fprintf(
-            stderr,
-            "%s [HeavyMetal/Edge0] req=%s prompt=%u cached=%u gen=%u ttft=%.0fms total=%.2fs tok_s=%.1f%s finish=%s\n",
-            format_log_timestamp(ts),
+        log_info("HeavyMetal/Edge0", detail::format_log_message(
+            "req=%s prompt=%u cached=%u gen=%u ttft=%.0fms total=%.2fs tok_s=%.1f%s finish=%s",
             req.request_id.c_str(),
             prompt_token_count,
             sync->cached_tokens.load(std::memory_order_acquire),
@@ -2020,8 +2023,7 @@ void BailingHttpBackend::run_chat_completion(
             total_s,
             tok_s,
             spec_buf,
-            finish_label);
-        std::fflush(stderr);
+            finish_label));
     };
 
     auto check_disc = [&]() -> bool {
@@ -2135,6 +2137,10 @@ void BailingHttpBackend::run_completion(
     if (prompt_ids.empty()) prompt_ids.push_back(impl_->engine.tokenizer().eos_id());
     const uint32_t prompt_token_count = static_cast<uint32_t>(prompt_ids.size());
 
+    const auto req_t0 = std::chrono::steady_clock::now();
+    auto first_tok_at = req_t0;
+    bool has_first_tok = false;
+
     struct ReqSync {
         std::mutex mu;
         std::condition_variable cv;
@@ -2187,12 +2193,37 @@ void BailingHttpBackend::run_completion(
     for (const auto& s : req.stop) max_stop_len = std::max(max_stop_len, s.size());
     bool hit_user_stop = false;
 
+    auto log_summary = [&](const char* finish_label) {
+        const auto now = std::chrono::steady_clock::now();
+        const double total_s = std::chrono::duration<double>(now - req_t0).count();
+        const double ttft_ms = has_first_tok
+            ? std::chrono::duration<double, std::milli>(first_tok_at - req_t0).count()
+            : total_s * 1000.0;
+        const double gen_s = has_first_tok
+            ? std::chrono::duration<double>(now - first_tok_at).count()
+            : 0.0;
+        const double tok_s = (completion_tokens > 1 && gen_s > 0.0)
+            ? (static_cast<double>(completion_tokens - 1u) / gen_s)
+            : 0.0;
+        log_info("HeavyMetal/Edge0", detail::format_log_message(
+            "req=%s prompt=%u cached=%u gen=%u ttft=%.0fms total=%.2fs tok_s=%.1f finish=%s",
+            req.request_id.c_str(),
+            prompt_token_count,
+            sync->cached_tokens.load(std::memory_order_acquire),
+            completion_tokens,
+            ttft_ms,
+            total_s,
+            tok_s,
+            finish_label));
+    };
+
     while (true) {
         if (client_disconnected.load(std::memory_order_acquire) ||
             (req.poll_disconnected && req.poll_disconnected())) {
             client_disconnected.store(true, std::memory_order_release);
             impl_->scheduler->cancel_request(req_id);
             impl_->wake_cv.notify_one();
+            log_summary("cancelled");
             return;
         }
         std::vector<std::pair<int32_t, bool>> batch;
@@ -2209,6 +2240,10 @@ void BailingHttpBackend::run_completion(
             reason = sync->finish_reason;
         }
         for (const auto& [tid, _] : batch) {
+            if (!has_first_tok) {
+                first_tok_at = std::chrono::steady_clock::now();
+                has_first_tok = true;
+            }
             std::string_view piece = impl_->engine.tokenizer().token_bytes(tid);
             ++completion_tokens;
             if (!req.stop.empty()) {
@@ -2258,6 +2293,7 @@ void BailingHttpBackend::run_completion(
             else if (reason == FinishReason::Length) fin.finish_reason = "length";
             else if (reason == FinishReason::Error) fin.error_message = "Inference error in Edge0 backend";
             else fin.finish_reason = "stop";
+            log_summary(fin.error_message.empty() ? fin.finish_reason.c_str() : "error");
             on_chunk(fin);
             return;
         }
@@ -2310,6 +2346,21 @@ JevScoreOutput BailingHttpBackend::score_decision_candidates_ex(
     ctr.force_empty_think = true;
 
     RenderedTokens rendered = BailingChatRenderer::render_tokens(impl_->engine.tokenizer(), ctr);
+
+    std::vector<uint32_t> anchor_hints;
+    if (impl_->engine.prefix_cache() != nullptr) {
+        anchor_hints = detail::decision_anchor_hints(
+            prefix, rendered.token_ids.size(), [&](const std::string& text) -> size_t {
+                JsonValue msg = JsonValue::object();
+                msg.set("role", JsonValue("user"));
+                msg.set("content", JsonValue(text));
+                ChatTemplateRequest hint_req = ctr;
+                hint_req.messages.assign(1, std::move(msg));
+                return detail::common_token_prefix(
+                    rendered.token_ids,
+                    BailingChatRenderer::render_tokens(impl_->engine.tokenizer(), hint_req).token_ids);
+            });
+    }
 
     // Expand each candidate label into single-token lexical variants (exact, leading space,
     // and lowercase for multi-char semantic labels like "Yes"/"No") and reduce via log-sum-exp.
@@ -2378,7 +2429,9 @@ JevScoreOutput BailingHttpBackend::score_decision_candidates_ex(
     ireq.sampling_params.max_tokens = 1;
     ireq.mtp_enabled = false;
     ireq.mtp_draft_k = 0;
-    ireq.is_turn_boundary = opts.persist_cache;
+    ireq.is_turn_boundary = true;
+    ireq.persist_l2 = opts.persist_cache;
+    ireq.anchor_hints = std::move(anchor_hints);
     const size_t flat_count = cand_ids.size();
     ireq.decision_candidate_tokens = std::move(cand_ids);
     ireq.on_decision_logits = [sync](std::vector<float> logits, uint32_t cached, float mass) {
@@ -2414,6 +2467,9 @@ JevScoreOutput BailingHttpBackend::score_decision_candidates_ex(
                 lk.unlock();
                 impl_->scheduler->cancel_request(rid);
                 impl_->wake_cv.notify_one();
+                // Give a cancelled slot a moment to finish so it is not still busy for the next call.
+                lk.lock();
+                sync->cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return sync->done; });
                 throw std::runtime_error("Client disconnected during /v1/decide");
             }
             sync->cv.wait_for(lk, std::chrono::milliseconds(10), [&] {
@@ -2451,6 +2507,7 @@ struct LazyBailingHttpBackend::Impl {
     std::atomic<uint32_t> inflight{0};
     std::atomic<int64_t> last_activity_ms{0};
     std::atomic<uint32_t> idle_timeout_sec{0};
+    std::atomic<uint64_t> policy_rev{0}; // bumped when idle_timeout_sec changes, to wake the watchdog
 
     mutable std::mutex metrics_mu;
     MetricsSnapshot cached_metrics{};
@@ -2479,10 +2536,7 @@ struct LazyBailingHttpBackend::Impl {
         if (!active) {
             out_was_loaded = false;
             const auto t0 = std::chrono::steady_clock::now();
-            char ts[16];
-            std::fprintf(stderr, "%s [HeavyMetal/Edge0] Waking engine on %s...\n",
-                         format_log_timestamp(ts), trigger);
-            std::fflush(stderr);
+            log_info("HeavyMetal/Edge0", detail::format_log_message("Waking engine on %s...", trigger));
             @autoreleasepool {
                 ServerEngineConfig wake_cfg = cfg;
                 wake_cfg.warmup = false;
@@ -2491,17 +2545,14 @@ struct LazyBailingHttpBackend::Impl {
             loaded_flag.store(true, std::memory_order_release);
             out_wake_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t0).count();
-            std::fprintf(
-                stderr,
-                "%s [HeavyMetal/Edge0] Awake in %.0f ms! Slots=%u | MaxSeq=%u | MLA-KV=%u pages (%.2f GiB) | PrefixCache=%s\n",
-                format_log_timestamp(ts),
+            log_info("HeavyMetal/Edge0", detail::format_log_message(
+                "Awake in %.0f ms! Slots=%u | MaxSeq=%u | MLA-KV=%u pages (%.2f GiB) | PrefixCache=%s",
                 out_wake_ms,
                 active->engine().config().max_slots,
                 active->engine().config().max_seq_len,
                 active->engine().config().kv_pool_pages,
                 double(active->engine().config().kv_pool_pages) * double(kBailingKvPageBytes) / (1024.0 * 1024.0 * 1024.0),
-                active->engine().config().enable_prefix_cache ? "L1+L2 NVMe" : "OFF");
-            std::fflush(stderr);
+                active->engine().config().enable_prefix_cache ? "L1+L2 NVMe" : "OFF"));
         } else {
             out_was_loaded = true;
             out_wake_ms = 0.0;
@@ -2528,15 +2579,23 @@ struct LazyBailingHttpBackend::Impl {
         return active;
     }
 
-    bool unload_if_idle_impl(const char* reason, int64_t required_idle_ms = 0) {
+    // The watchdog passes from_watchdog so the idle timeout is re-read under lifecycle_mu: a
+    // battery timeout sampled just before a switch to AC power must not evict the engine.
+    bool unload_if_idle_impl(const char* reason, int64_t required_idle_ms = 0, bool from_watchdog = false) {
         std::lock_guard<std::mutex> lk(lifecycle_mu);
         if (!active) return true;
         if (inflight.load(std::memory_order_acquire) > 0) return false;
+        if (from_watchdog) {
+            const uint32_t timeout_s = idle_timeout_sec.load(std::memory_order_acquire);
+            if (timeout_s == 0) return false;
+            required_idle_ms = std::max(required_idle_ms, int64_t(timeout_s) * 1000LL);
+        }
         if (required_idle_ms > 0) {
             const int64_t elapsed = now_ms() - last_activity_ms.load(std::memory_order_acquire);
             if (elapsed < required_idle_ms) return false;
         }
-        auto m = active->get_metrics();
+        const MetricsSnapshot m = active->get_metrics();
+        if (m.active_slots > 0 || m.queued > 0) return false;
         {
             std::lock_guard<std::mutex> mlk(metrics_mu);
             cum_requests += m.total_requests;
@@ -2552,31 +2611,70 @@ struct LazyBailingHttpBackend::Impl {
             cached_metrics.total_prompt_tokens = cum_prompt_tokens;
             cached_metrics.total_completion_tokens = cum_completion_tokens;
         }
-        char ts[16];
-        std::fprintf(stderr, "%s [HeavyMetal/Edge0] Unloading engine (%s) — releasing GPU/KV RAM...\n",
-                     format_log_timestamp(ts), reason);
-        std::fflush(stderr);
         @autoreleasepool {
             active->shutdown();
             active.reset();
         }
         loaded_flag.store(false, std::memory_order_release);
         ::malloc_zone_pressure_relief(nullptr, 0);
+        log_info("HeavyMetal/Edge0", detail::format_log_message(
+            "Engine unloaded (%s) — GPU/KV RAM released; L2 NVMe cache persisted (auto-wake active)", reason));
         return true;
     }
 
     void watchdog_loop() {
-        while (true) {
-            std::unique_lock<std::mutex> lk(watchdog_mu);
-            watchdog_cv.wait_for(lk, std::chrono::seconds(5), [&] { return stop_watchdog; });
-            if (stop_watchdog) break;
-            lk.unlock();
+        std::unique_lock<std::mutex> lk(watchdog_mu);
+        while (!stop_watchdog && !shutting_down.load(std::memory_order_acquire)) {
+            // Read the revision before the timeout so a change in between ends the wait below.
+            const uint64_t rev = policy_rev.load(std::memory_order_acquire);
             const uint32_t timeout_s = idle_timeout_sec.load(std::memory_order_acquire);
-            if (timeout_s > 0 && loaded_flag.load(std::memory_order_acquire)) {
-                unload_if_idle_impl("idle timeout", int64_t(timeout_s) * 1000LL);
+            int64_t wait_ms = 5000LL;
+            if (timeout_s > 0 &&
+                loaded_flag.load(std::memory_order_acquire) &&
+                inflight.load(std::memory_order_acquire) == 0) {
+                const int64_t timeout_ms = int64_t(timeout_s) * 1000LL;
+                const int64_t idle_ms = now_ms() - last_activity_ms.load(std::memory_order_acquire);
+                if (idle_ms >= timeout_ms) {
+                    lk.unlock();
+                    char reason[64];
+                    std::snprintf(reason, sizeof(reason), "idle %.0fs", double(idle_ms) / 1000.0);
+                    const bool unloaded = unload_if_idle_impl(reason, 0, /*from_watchdog=*/true);
+                    lk.lock();
+                    if (unloaded) continue;
+                    wait_ms = 250LL; // e.g. a cancelled slot is still draining
+                } else {
+                    wait_ms = std::clamp<int64_t>(timeout_ms - idle_ms, 50LL, 5000LL);
+                }
             }
+            watchdog_cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] {
+                return stop_watchdog || shutting_down.load(std::memory_order_acquire) ||
+                       policy_rev.load(std::memory_order_acquire) != rev;
+            });
         }
     }
+
+    // One in-flight request. Drops its backend reference before leaving `inflight`, so an unload
+    // that sees inflight == 0 owns the last reference and finishes teardown (including the L2
+    // cache lock) before a later wake can start.
+    struct ActiveLease {
+        Impl& impl;
+        const bool touch_idle;
+        std::shared_ptr<BailingHttpBackend> backend;
+
+        ActiveLease(Impl& owner, bool no_wake, bool no_touch_idle)
+            : impl(owner),
+              touch_idle(!no_touch_idle),
+              backend(owner.acquire_or_wake(no_wake, no_touch_idle)) {}
+        ~ActiveLease() {
+            @autoreleasepool {
+                backend.reset();
+            }
+            if (touch_idle) impl.touch_activity();
+            impl.inflight.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        ActiveLease(const ActiveLease&) = delete;
+        ActiveLease& operator=(const ActiveLease&) = delete;
+    };
 };
 
 LazyBailingHttpBackend::LazyBailingHttpBackend(const ServerEngineConfig& cfg)
@@ -2650,16 +2748,8 @@ void LazyBailingHttpBackend::run_chat_completion(
     const StreamCallback& on_chunk,
     std::atomic<bool>& client_disconnected
 ) {
-    auto b = impl_->acquire_or_wake(req.no_wake, req.no_touch_idle);
-    struct Guard {
-        Impl* p;
-        bool touch_idle;
-        ~Guard() {
-            if (touch_idle) p->touch_activity();
-            p->inflight.fetch_sub(1, std::memory_order_acq_rel);
-        }
-    } g{impl_.get(), !req.no_touch_idle};
-    b->run_chat_completion(req, on_chunk, client_disconnected);
+    Impl::ActiveLease lease(*impl_, req.no_wake, req.no_touch_idle);
+    lease.backend->run_chat_completion(req, on_chunk, client_disconnected);
 }
 
 void LazyBailingHttpBackend::run_completion(
@@ -2667,12 +2757,8 @@ void LazyBailingHttpBackend::run_completion(
     const StreamCallback& on_chunk,
     std::atomic<bool>& client_disconnected
 ) {
-    auto b = impl_->acquire_or_wake();
-    struct Guard {
-        Impl* p;
-        ~Guard() { p->touch_activity(); p->inflight.fetch_sub(1, std::memory_order_acq_rel); }
-    } g{impl_.get()};
-    b->run_completion(req, on_chunk, client_disconnected);
+    Impl::ActiveLease lease(*impl_, /*no_wake=*/false, /*no_touch_idle=*/false);
+    lease.backend->run_completion(req, on_chunk, client_disconnected);
 }
 
 JevScoreOutput LazyBailingHttpBackend::score_decision_candidates(
@@ -2704,16 +2790,8 @@ JevScoreOutput LazyBailingHttpBackend::score_decision_candidates_ex(
         client_disconnected.store(true, std::memory_order_release);
         throw std::runtime_error("Client disconnected during /v1/decide");
     }
-    auto b = impl_->acquire_or_wake(opts.no_wake, opts.no_touch_idle);
-    struct Guard {
-        Impl* p;
-        bool touch_idle;
-        ~Guard() {
-            if (touch_idle) p->touch_activity();
-            p->inflight.fetch_sub(1, std::memory_order_acq_rel);
-        }
-    } g{impl_.get(), !opts.no_touch_idle};
-    return b->score_decision_candidates_ex(
+    Impl::ActiveLease lease(*impl_, opts.no_wake, opts.no_touch_idle);
+    return lease.backend->score_decision_candidates_ex(
         model, prefix, suffix, images, candidate_labels, allow_local_file_images, client_disconnected, opts);
 }
 
@@ -2739,6 +2817,7 @@ IdleStatus LazyBailingHttpBackend::idle_status() const noexcept {
 void LazyBailingHttpBackend::set_idle_timeout_sec(uint32_t timeout_sec) {
     impl_->idle_timeout_sec.store(timeout_sec, std::memory_order_release);
     std::lock_guard<std::mutex> lk(impl_->watchdog_mu);
+    impl_->policy_rev.fetch_add(1, std::memory_order_acq_rel);
     if (timeout_sec > 0 && !impl_->stop_watchdog &&
         !impl_->shutting_down.load(std::memory_order_acquire) &&
         !impl_->watchdog_thread.joinable()) {
@@ -2748,7 +2827,11 @@ void LazyBailingHttpBackend::set_idle_timeout_sec(uint32_t timeout_sec) {
 }
 
 bool LazyBailingHttpBackend::unload_if_idle() {
-    return impl_->unload_if_idle_impl("manual /unload", 0);
+    return unload_if_idle("manual /unload", 0);
+}
+
+bool LazyBailingHttpBackend::unload_if_idle(const char* reason, int64_t required_idle_ms) {
+    return impl_->unload_if_idle_impl(reason ? reason : "unspecified", required_idle_ms);
 }
 
 bool LazyBailingHttpBackend::is_loaded() const noexcept {

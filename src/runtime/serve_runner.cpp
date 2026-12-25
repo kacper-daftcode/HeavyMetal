@@ -74,6 +74,14 @@ void print_serve_usage(const char* prog) {
         "  --mtp3 / --no-mtp3         Enable/disable Qwen4 MTP3 speculative decoding\n"
         "  --mtp-shortlist <N>        MTP3 draft vocab shortlist (0=full)\n"
         "  --fast-i8                  Enable INT8 dynamic prefill\n"
+        "  --loops <1..4>             Dory 2.0 default recurrent loops (alias: --num-loops; default: 2)\n"
+        "  --max-loops <1..4>         Dory 2.0 max allocated loops (default: 4)\n"
+        "  --kv-mode <mode>           Dory 2.0 KV cache mode: per_loop | last_loop (alias: --kv-cache-mode)\n"
+        "  --kv-quant <dtype>         Dory 2.0 KV quant: bf16 | q8_0 (default: bf16)\n"
+        "  --loop-draft / --no-loop-draft  Toggle experimental Dory 2.0 loop self-speculation (default: OFF)\n"
+        "  --draft-loops <1..3>       Dory 2.0 loop_draft draft loop count (default: 1)\n"
+        "  --loop-draft-k <1..3>      Dory 2.0 loop_draft draft tokens per verify (default: 3)\n"
+        "  --effort-scales-loops      Dory 2.0 policy: map reasoning_effort -> num_loops when num_loops omitted\n"
         "  --cache-dir <dir>          L2 persistent NVMe prefix cache directory\n"
         "  --max-l2-gb <GB>           Max L2 NVMe cache budget in GiB\n"
         "  --no-prefix-cache          Disable L1/L2 prefix cache\n"
@@ -156,6 +164,14 @@ int run_serve_cli(int argc, char** argv, const char* prog_name) {
         bool explicit_mtp3 = false;
         bool explicit_mtp_shortlist = false;
         bool explicit_fast_i8 = false;
+        bool explicit_num_loops = false;
+        bool explicit_max_loops = false;
+        bool explicit_kv_mode = false;
+        bool explicit_kv_quant = false;
+        bool explicit_loop_draft = false;
+        bool explicit_draft_loops = false;
+        bool explicit_loop_draft_k = false;
+        bool explicit_effort_scales_loops = false;
         bool explicit_cache_dir = false;
         bool explicit_max_l2 = false;
         bool explicit_no_prefix_cache = false;
@@ -250,6 +266,49 @@ int run_serve_cli(int argc, char** argv, const char* prog_name) {
             } else if (a == "--fast-i8") {
                 cli_model.fast_i8_prefill = true;
                 explicit_fast_i8 = true;
+            } else if (a == "--loops" || a == "--num-loops") {
+                cli_model.num_loops = static_cast<uint32_t>(parse_u64(a, need_val(a, i), 1, 4));
+                explicit_num_loops = true;
+            } else if (a == "--max-loops") {
+                cli_model.max_loops = static_cast<uint32_t>(parse_u64(a, need_val(a, i), 1, 4));
+                explicit_max_loops = true;
+            } else if (a == "--kv-mode" || a == "--kv-cache-mode") {
+                std::string m = need_val(a, i);
+                if (m == "per_loop" || m == "per-loop") {
+                    cli_model.recurrent_kv_cache_mode = "per_loop";
+                } else if (m == "last_loop" || m == "last-loop") {
+                    cli_model.recurrent_kv_cache_mode = "last_loop";
+                } else {
+                    throw std::invalid_argument(
+                        "Invalid " + a + ": '" + m + "' (expected per_loop or last_loop)");
+                }
+                explicit_kv_mode = true;
+            } else if (a == "--kv-quant") {
+                std::string q = need_val(a, i);
+                if (q == "bf16" || q == "BF16") {
+                    cli_model.kv_quant = "bf16";
+                } else if (q == "q8_0" || q == "Q8_0" || q == "q8_0_g64" || q == "Q8_0_G64") {
+                    cli_model.kv_quant = "q8_0";
+                } else {
+                    throw std::invalid_argument(
+                        "Invalid --kv-quant: '" + q + "' (expected bf16 or q8_0)");
+                }
+                explicit_kv_quant = true;
+            } else if (a == "--loop-draft") {
+                cli_model.loop_draft = true;
+                explicit_loop_draft = true;
+            } else if (a == "--no-loop-draft") {
+                cli_model.loop_draft = false;
+                explicit_loop_draft = true;
+            } else if (a == "--draft-loops") {
+                cli_model.draft_loops = static_cast<uint32_t>(parse_u64(a, need_val(a, i), 1, 3));
+                explicit_draft_loops = true;
+            } else if (a == "--loop-draft-k") {
+                cli_model.loop_draft_k = static_cast<uint32_t>(parse_u64(a, need_val(a, i), 1, 3));
+                explicit_loop_draft_k = true;
+            } else if (a == "--effort-scales-loops") {
+                cli_model.effort_scales_loops = true;
+                explicit_effort_scales_loops = true;
             } else if (a == "--cache-dir") {
                 const auto cdir = expand_user_path(need_val(a, i));
                 app.cache_dir = cdir;
@@ -301,21 +360,32 @@ int run_serve_cli(int argc, char** argv, const char* prog_name) {
             }
         }
 
+        validate_server_auth(app);
+
         // Configure global structured logger first so startup messages go to file & stderr.
         Logger::instance().configure(app.logging);
 
         if (has_single_model_flag) {
+            if (explicit_max_loops && !explicit_num_loops && cli_model.num_loops > cli_model.max_loops) {
+                cli_model.num_loops = cli_model.max_loops;
+            }
+            if (cli_model.num_loops > cli_model.max_loops) {
+                throw std::invalid_argument(
+                    "--loops (" + std::to_string(cli_model.num_loops) +
+                    ") must be <= --max-loops (" + std::to_string(cli_model.max_loops) + ")");
+            }
             // Auto-detect model_id if user didn't pass --model-id
+            const auto dm = inspect_hmq_dir(cli_model.path);
             if (!explicit_model_id) {
-                const auto dm = inspect_hmq_dir(cli_model.path);
                 cli_model.id = dm.valid ? dm.id : "qwen4-35b-a3b";
             }
             cli_model.is_default = true;
             // Preserve backward-compatible default cache dirs if not explicitly set
             if (!explicit_cache_dir) {
-                const auto dm = inspect_hmq_dir(cli_model.path);
                 if (dm.valid && dm.model_type == "bailing_moe_v3") {
                     cli_model.cache_dir = default_cache_dir().parent_path() / "kv_l2_edge0_8b_q8";
+                } else if (dm.valid && dm.model_type == "dory2") {
+                    cli_model.cache_dir = default_cache_dir().parent_path() / "kv_l2_dory2_4b";
                 } else {
                     cli_model.cache_dir = default_cache_dir();
                 }
@@ -337,6 +407,22 @@ int run_serve_cli(int argc, char** argv, const char* prog_name) {
                 if (explicit_mtp3) m.mtp3_enabled = cli_model.mtp3_enabled;
                 if (explicit_mtp_shortlist) m.mtp3_draft_vocab_shortlist = cli_model.mtp3_draft_vocab_shortlist;
                 if (explicit_fast_i8) m.fast_i8_prefill = true;
+                if (explicit_max_loops) m.max_loops = cli_model.max_loops;
+                if (explicit_num_loops) m.num_loops = cli_model.num_loops;
+                if (explicit_max_loops && !explicit_num_loops && m.num_loops > m.max_loops) {
+                    m.num_loops = m.max_loops;
+                }
+                if (m.num_loops > m.max_loops) {
+                    throw std::invalid_argument(
+                        "Model '" + m.id + "' num_loops (" + std::to_string(m.num_loops) +
+                        ") exceeds max_loops (" + std::to_string(m.max_loops) + ")");
+                }
+                if (explicit_kv_mode) m.recurrent_kv_cache_mode = cli_model.recurrent_kv_cache_mode;
+                if (explicit_kv_quant) m.kv_quant = cli_model.kv_quant;
+                if (explicit_loop_draft) m.loop_draft = cli_model.loop_draft;
+                if (explicit_draft_loops) m.draft_loops = cli_model.draft_loops;
+                if (explicit_loop_draft_k) m.loop_draft_k = cli_model.loop_draft_k;
+                if (explicit_effort_scales_loops) m.effort_scales_loops = true;
                 if (explicit_max_l2) m.max_l2_bytes = cli_model.max_l2_bytes;
                 if (explicit_no_prefix_cache) m.enable_prefix_cache = false;
                 if (explicit_no_warmup) m.warmup = false;

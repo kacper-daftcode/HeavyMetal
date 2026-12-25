@@ -8,6 +8,7 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -127,7 +128,11 @@ void escape_json_string(std::string& out, std::string_view s) {
     out.push_back('"');
 }
 
-// Shortest round-trip decimal format for finite doubles matching Python repr(float).
+// Exact shortest round-trip decimal format matching Python repr(float) / json.dumps(float):
+//   - Fixed-point notation for 1e-4 <= |x| < 1e16 (adding ".0" for integer-valued floats when
+//     force_decimal_point is true, e.g. 1e15 -> "1000000000000000.0")
+//   - Scientific notation for |x| < 1e-4 or |x| >= 1e16 (e.g. 1e-5 -> "1e-05", 1e16 -> "1e+16")
+//   - Preserves signed zero (-0.0 -> "-0.0")
 void format_double_python(std::string& out, double d, bool force_decimal_point) {
     if (!std::isfinite(d)) {
         out += "null";
@@ -141,23 +146,64 @@ void format_double_python(std::string& out, double d, bool force_decimal_point) 
         }
         return;
     }
+    if (std::signbit(d)) {
+        out.push_back('-');
+        d = -d;
+    }
+
     char buf[64];
-    for (int prec = 15; prec <= 17; ++prec) {
-        std::snprintf(buf, sizeof(buf), "%.*g", prec, d);
-        char* end = nullptr;
-        double parsed = std::strtod(buf, &end);
-        if (end && *end == '\0' && parsed == d) {
-            break;
+    auto res = std::to_chars(buf, buf + sizeof(buf), d, std::chars_format::scientific);
+    if (res.ec != std::errc{}) {
+        int n = std::snprintf(buf, sizeof(buf), "%.17e", d);
+        res.ptr = buf + (n > 0 ? n : 0);
+    }
+    std::string_view sci(buf, static_cast<size_t>(res.ptr - buf));
+    const size_t e_pos = sci.find('e');
+    if (e_pos == std::string_view::npos) {
+        out.append(sci.data(), sci.size());
+        return;
+    }
+
+    std::string digits;
+    digits.reserve(e_pos);
+    for (size_t i = 0; i < e_pos; ++i) {
+        if (sci[i] != '.') digits.push_back(sci[i]);
+    }
+    while (digits.size() > 1 && digits.back() == '0') digits.pop_back();
+
+    int exp = 0;
+    const size_t exp_start = e_pos + 1 + ((e_pos + 1 < sci.size() && sci[e_pos + 1] == '+') ? 1u : 0u);
+    std::from_chars(sci.data() + exp_start, sci.data() + sci.size(), exp);
+
+    if (exp >= -4 && exp < 16) {
+        if (exp >= 0) {
+            const size_t int_digits = static_cast<size_t>(exp + 1);
+            if (digits.size() <= int_digits) {
+                out += digits;
+                out.append(int_digits - digits.size(), '0');
+                if (force_decimal_point) out += ".0";
+            } else {
+                out.append(digits.data(), int_digits);
+                out.push_back('.');
+                out.append(digits.data() + int_digits, digits.size() - int_digits);
+            }
+        } else {
+            out += "0.";
+            out.append(static_cast<size_t>(-exp - 1), '0');
+            out += digits;
         }
+    } else {
+        out.push_back(digits[0]);
+        if (digits.size() > 1) {
+            out.push_back('.');
+            out.append(digits.data() + 1, digits.size() - 1);
+        }
+        out.push_back('e');
+        out.push_back(exp < 0 ? '-' : '+');
+        const int abs_exp = (exp < 0) ? -exp : exp;
+        if (abs_exp < 10) out.push_back('0');
+        out += std::to_string(abs_exp);
     }
-    std::string s(buf);
-    if (force_decimal_point &&
-        s.find('.') == std::string::npos &&
-        s.find('e') == std::string::npos &&
-        s.find('E') == std::string::npos) {
-        s += ".0";
-    }
-    out += s;
 }
 
 void dump_json_impl(const JsonValue& v, std::string& out, bool python_style) {
@@ -1652,6 +1698,706 @@ RenderedTokens BailingChatRenderer::render_tokens(
         req.enable_thinking, req.reasoning_effort);
     auto segs = encode(req);
     result.token_ids = to_tokens(tokenizer, segs);
+    return result;
+}
+
+// ============================================================================
+// Dory2ChatRenderer (exact C++20 port of NVIDIA Dory 2.0 chat_template.jinja)
+// ============================================================================
+
+namespace {
+
+void dory2_python_repr_string(std::string& out, std::string_view s) {
+    const bool has_single = (s.find('\'') != std::string_view::npos);
+    const bool has_double = (s.find('"') != std::string_view::npos);
+    const char quote = (has_single && !has_double) ? '"' : '\'';
+    out.push_back(quote);
+    for (unsigned char c : s) {
+        if (c == '\\') {
+            out += "\\\\";
+        } else if (static_cast<char>(c) == quote) {
+            out.push_back('\\');
+            out.push_back(quote);
+        } else if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else if (c == '\t') {
+            out += "\\t";
+        } else if (c < 0x20u || c == 0x7Fu) {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "\\x%02x", static_cast<unsigned>(c));
+            out += buf;
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    out.push_back(quote);
+}
+
+void dory2_python_repr(const JsonValue& v, std::string& out) {
+    if (v.is_string()) {
+        dory2_python_repr_string(out, v.as_string());
+        return;
+    }
+    if (v.is_int()) {
+        out += std::to_string(v.as_int());
+        return;
+    }
+    if (v.is_bool()) {
+        out += v.as_bool() ? "True" : "False";
+        return;
+    }
+    if (v.is_double()) {
+        format_double_python(out, v.as_double(), true);
+        return;
+    }
+    if (v.is_null()) {
+        out += "None";
+        return;
+    }
+    if (v.is_array()) {
+        const auto& a = v.as_array();
+        out.push_back('[');
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (i > 0) out += ", ";
+            dory2_python_repr(a[i], out);
+        }
+        out.push_back(']');
+        return;
+    }
+    if (v.is_object()) {
+        const auto& o = v.as_object();
+        out.push_back('{');
+        for (size_t i = 0; i < o.size(); ++i) {
+            if (i > 0) out += ", ";
+            dory2_python_repr_string(out, o[i].first);
+            out += ": ";
+            dory2_python_repr(o[i].second, out);
+        }
+        out.push_back('}');
+    }
+}
+
+// Matches Jinja2 `| string` filter (Python `str(v)`).
+std::string dory2_python_str(const JsonValue& v) {
+    if (v.is_string()) return v.as_string();
+    std::string out;
+    dory2_python_repr(v, out);
+    return out;
+}
+
+std::string dory2_message_content(const JsonValue& msg) {
+    const auto* cv = msg.find("content");
+    if (!cv || cv->is_null()) return {};
+    if (cv->is_string()) return cv->as_string();
+    if (cv->is_array()) {
+        std::string out;
+        for (const auto& part : cv->as_array()) {
+            if (part.is_object()) {
+                if (const auto* t = part.find("text"); t && t->is_string()) {
+                    out += t->as_string();
+                }
+            } else if (part.is_string()) {
+                out += part.as_string();
+            }
+        }
+        return out;
+    }
+    return dory2_python_str(*cv);
+}
+
+void dory2_render_extra_keys(
+    std::string& out,
+    const JsonValue& obj,
+    std::initializer_list<std::string_view> handled
+) {
+    if (!obj.is_object()) return;
+    for (const auto& [k, v] : obj.as_object()) {
+        bool is_handled = false;
+        for (std::string_view hk : handled) {
+            if (k == hk) {
+                is_handled = true;
+                break;
+            }
+        }
+        if (is_handled) continue;
+        out += "\n<";
+        out += k;
+        out.push_back('>');
+        if (v.is_object() || v.is_array()) {
+            out += dump_json_python(v);
+        } else {
+            out += dory2_python_str(v);
+        }
+        out += "</";
+        out += k;
+        out.push_back('>');
+    }
+}
+
+void dory2_push_sp(std::vector<EncodeSegment>& segs, std::string_view s, const char* tag) {
+    if (!s.empty()) segs.push_back(EncodeSegment{std::string(s), true, false, tag});
+}
+
+void dory2_push_dt(std::vector<EncodeSegment>& segs, std::string s, const char* tag) {
+    if (!s.empty()) segs.push_back(EncodeSegment{std::move(s), false, false, tag});
+}
+
+// Emit assistant text splitting ONLY exact `<think>` and `</think>` delimiters into
+// allow_special=true segments while keeping all other text allow_special=false.
+// Strictly O(N): caches next `<think>` and `</think>` positions so each byte is scanned at most once per tag.
+void dory2_emit_with_think_tags(
+    std::vector<EncodeSegment>& segs,
+    std::string_view text,
+    const char* tag
+) {
+    size_t pos = 0;
+    const size_t n = text.size();
+    size_t open_p = text.find(kThinkOpen, 0);
+    size_t close_p = text.find(kThinkClose, 0);
+    while (pos < n) {
+        if (open_p != std::string_view::npos && open_p < pos) {
+            open_p = text.find(kThinkOpen, pos);
+        }
+        if (close_p != std::string_view::npos && close_p < pos) {
+            close_p = text.find(kThinkClose, pos);
+        }
+        size_t hit = std::string_view::npos;
+        std::string_view hit_tag;
+        if (open_p != std::string_view::npos &&
+            (close_p == std::string_view::npos || open_p < close_p)) {
+            hit = open_p;
+            hit_tag = kThinkOpen;
+        } else if (close_p != std::string_view::npos) {
+            hit = close_p;
+            hit_tag = kThinkClose;
+        }
+        if (hit == std::string_view::npos) {
+            dory2_push_dt(segs, std::string(text.substr(pos)), tag);
+            break;
+        }
+        if (hit > pos) {
+            dory2_push_dt(segs, std::string(text.substr(pos, hit - pos)), tag);
+        }
+        dory2_push_sp(segs, hit_tag, "asst/think");
+        pos = hit + hit_tag.size();
+    }
+}
+
+bool dory2_is_safe_tool_identifier(std::string_view s) noexcept {
+    if (s.empty() || s.size() > 128u) return false;
+    for (unsigned char c : s) {
+        const bool ok =
+            (c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') ||
+            c == '_' || c == '.' || c == '-' || c == ':';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+// Explicit documented precedence for `medium_effort_override`:
+//   1. Validate `(enable_thinking, reasoning_effort)` first (conflicting pairs throw std::invalid_argument).
+//   2. If `medium_effort_override` is provided, it takes explicit precedence over the medium_effort flag
+//      derived from `reasoning_effort`, AND reconciles `effective_reasoning_effort` so reported effort
+//      always matches the rendered prompt:
+//        - When `enable_thinking == true`:
+//            * `medium_effort_override == true`  -> `medium_effort = true`,  `effective_reasoning_effort = "medium"`
+//              (prompt appends "\n\n{reasoning effort: efficient}" to last user turn).
+//            * `medium_effort_override == false` -> `medium_effort = false`, and if derived effort was `"medium"`
+//              it is normalized to `"high"` (prompt omits the efficient suffix; non-medium `"low"`/`"high"`/`"xhigh"`
+//              are preserved).
+//        - When `enable_thinking == false`:
+//            * `medium_effort = *medium_effort_override` (preserving exact Jinja2 template parity when callers pass
+//              `enable_thinking=false, medium_effort=true`), while `effective_reasoning_effort` remains `"off"`
+//              because thinking is disabled (`<think></think>`).
+Dory2ThinkingControls Dory2ChatRenderer::normalize_thinking_controls(
+    std::optional<bool> enable_thinking,
+    const std::optional<std::string>& reasoning_effort,
+    std::optional<bool> medium_effort_override
+) {
+    bool has_effort = reasoning_effort.has_value();
+    bool effort_is_off = false;
+    bool effort_is_medium = false;
+    std::string canonical = "high";
+
+    if (has_effort) {
+        const std::string& e = *reasoning_effort;
+        if (e == "off" || e == "none") {
+            effort_is_off = true;
+            canonical = "off";
+        } else if (e == "medium" || e == "efficient") {
+            effort_is_medium = true;
+            canonical = "medium";
+        } else if (e == "high" || e == "max" || e == "on") {
+            canonical = "high";
+        } else if (e == "xhigh") {
+            canonical = "xhigh";
+        } else if (e == "low") {
+            canonical = "low";
+        } else {
+            throw std::invalid_argument(
+                "unsupported Dory2 reasoning_effort value: '" + e +
+                "', expected one of ('off', 'none', 'low', 'medium', 'efficient', 'high', 'max', 'on', 'xhigh')");
+        }
+    }
+
+    Dory2ThinkingControls ctrl;
+    if (!enable_thinking.has_value()) {
+        ctrl.enable_thinking = has_effort ? !effort_is_off : true;
+        ctrl.medium_effort = has_effort ? effort_is_medium : false;
+        ctrl.effective_reasoning_effort = canonical;
+    } else if (*enable_thinking == false) {
+        if (!has_effort || effort_is_off) {
+            ctrl.enable_thinking = false;
+            ctrl.medium_effort = false;
+            ctrl.effective_reasoning_effort = "off";
+        } else {
+            throw std::invalid_argument(
+                "conflict thinking settings: enable_thinking=false reasoning_effort='" +
+                *reasoning_effort + "'");
+        }
+    } else {
+        // *enable_thinking == true
+        if (has_effort && effort_is_off) {
+            throw std::invalid_argument(
+                "conflict thinking settings: enable_thinking=true reasoning_effort='" +
+                *reasoning_effort + "'");
+        }
+        ctrl.enable_thinking = true;
+        ctrl.medium_effort = has_effort ? effort_is_medium : false;
+        ctrl.effective_reasoning_effort = canonical;
+    }
+
+    if (medium_effort_override.has_value()) {
+        ctrl.medium_effort = *medium_effort_override;
+        if (ctrl.enable_thinking) {
+            if (ctrl.medium_effort) {
+                ctrl.effective_reasoning_effort = "medium";
+            } else if (ctrl.effective_reasoning_effort == "medium") {
+                ctrl.effective_reasoning_effort = "high";
+            }
+        } else {
+            ctrl.effective_reasoning_effort = "off";
+        }
+    }
+    return ctrl;
+}
+
+std::vector<EncodeSegment> Dory2ChatRenderer::encode(const ChatTemplateRequest& req) {
+    const Dory2ThinkingControls ctrl = normalize_thinking_controls(
+        req.enable_thinking, req.reasoning_effort, req.medium_effort);
+    const bool enable_thinking = ctrl.enable_thinking;
+    const bool medium_effort = ctrl.medium_effort;
+    const bool truncate_history_thinking = req.truncate_history_thinking.value_or(true);
+
+    std::vector<JsonValue> msgs = req.messages;
+    for (auto& m : msgs) {
+        if (!m.is_object()) {
+            throw std::invalid_argument("each message must be a JSON object");
+        }
+        const auto* r = m.find("role");
+        if (!r || !r->is_string()) {
+            throw std::invalid_argument("message missing string 'role'");
+        }
+        if (r->as_string() == "developer") {
+            m.set("role", JsonValue("system"));
+        }
+        if (m.find("reasoning_content") == nullptr) {
+            if (const auto* reasoning = m.find("reasoning")) {
+                m.set("reasoning_content", *reasoning);
+            }
+        }
+    }
+
+    // Strip leading system message (exact match to chat_template.jinja lines 22-28)
+    std::string system_message;
+    size_t loop_start = 0;
+    if (!msgs.empty() && msgs[0].at("role").as_string() == "system") {
+        system_message = dory2_message_content(msgs[0]);
+        loop_start = 1;
+    }
+
+    // Compute last_user_idx over loop_messages (AFTER stripping leading system message)
+    int64_t last_user_idx = -1;
+    for (size_t i = loop_start; i < msgs.size(); ++i) {
+        if (msgs[i].at("role").as_string() == "user") {
+            last_user_idx = static_cast<int64_t>(i - loop_start);
+        }
+    }
+
+    std::vector<EncodeSegment> segs;
+    segs.reserve(msgs.size() * 6 + 12);
+
+    // Always emit leading system block (matching `system_message is defined` in chat_template.jinja)
+    dory2_push_sp(segs, kImStart, "sys/role");
+    dory2_push_dt(segs, "system\n", "sys/role");
+    dory2_push_dt(segs, system_message, "sys/content");
+
+    if (!req.tools.empty()) {
+        if (!system_message.empty()) {
+            dory2_push_dt(segs, "\n\n", "sys/sep");
+        }
+        std::string tools_xml;
+        tools_xml.reserve(req.tools.size() * 256 + 256);
+        tools_xml += "# Tools\n\nYou have access to the following functions:\n\n<tools>";
+        for (const auto& raw_tool : req.tools) {
+            if (!raw_tool.is_object()) {
+                throw std::invalid_argument("unsupported tool spec: expected JSON object");
+            }
+            const JsonValue* tool_ptr = &raw_tool;
+            if (const auto* fn = raw_tool.find("function"); fn && fn->is_object()) {
+                tool_ptr = fn;
+            }
+            const JsonValue& tool = *tool_ptr;
+
+            const auto* nv = tool.find("name");
+            if (!nv || !nv->is_string() || !dory2_is_safe_tool_identifier(nv->as_string())) {
+                throw std::invalid_argument(
+                    "Invalid Dory2 tool function name: must be 1..128 ASCII [A-Za-z0-9_.-:] characters");
+            }
+            const std::string& fn_name = nv->as_string();
+            tools_xml += "\n<function>\n<name>";
+            tools_xml += fn_name;
+            tools_xml += "</name>";
+            if (const auto* desc = tool.find("description")) {
+                tools_xml += "\n<description>";
+                tools_xml += utf8_strip(dory2_python_str(*desc));
+                tools_xml += "</description>";
+            }
+            tools_xml += "\n<parameters>";
+            if (const auto* params = tool.find("parameters"); params && params->is_object()) {
+                if (const auto* props = params->find("properties"); props && props->is_object()) {
+                    for (const auto& [param_name, param_fields] : props->as_object()) {
+                        if (!dory2_is_safe_tool_identifier(param_name)) {
+                            throw std::invalid_argument(
+                                "Invalid Dory2 tool parameter name in function '" + fn_name +
+                                "': must be 1..128 ASCII [A-Za-z0-9_.-:] characters");
+                        }
+                        tools_xml += "\n<parameter>\n<name>";
+                        tools_xml += param_name;
+                        tools_xml += "</name>";
+                        if (param_fields.is_object()) {
+                            if (const auto* ptype = param_fields.find("type")) {
+                                tools_xml += "\n<type>";
+                                tools_xml += dory2_python_str(*ptype);
+                                tools_xml += "</type>";
+                            }
+                            if (const auto* pdesc = param_fields.find("description")) {
+                                tools_xml += "\n<description>";
+                                tools_xml += utf8_strip(dory2_python_str(*pdesc));
+                                tools_xml += "</description>";
+                            }
+                            if (const auto* penum = param_fields.find("enum")) {
+                                tools_xml += "\n<enum>";
+                                tools_xml += dump_json_python(*penum);
+                                tools_xml += "</enum>";
+                            }
+                            dory2_render_extra_keys(
+                                tools_xml, param_fields, {"name", "type", "description", "enum"});
+                        }
+                        tools_xml += "\n</parameter>";
+                    }
+                }
+                dory2_render_extra_keys(
+                    tools_xml, *params, {"type", "properties", "required"});
+                if (const auto* req_val = params->find("required")) {
+                    tools_xml += "\n<required>";
+                    tools_xml += dump_json_python(*req_val);
+                    tools_xml += "</required>";
+                }
+            }
+            tools_xml += "\n</parameters>";
+            dory2_render_extra_keys(
+                tools_xml, tool, {"type", "name", "description", "parameters"});
+            tools_xml += "\n</function>";
+        }
+        tools_xml +=
+            "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n";
+        dory2_push_dt(segs, std::move(tools_xml), "tools/schema");
+
+        dory2_push_sp(segs, kToolCallOpen, "tools/ex");
+        dory2_push_dt(
+            segs,
+            "\n<function=example_function_name>\n"
+            "<parameter=example_parameter_1>\n"
+            "value_1\n"
+            "</parameter>\n"
+            "<parameter=example_parameter_2>\n"
+            "This is the value for the second parameter\n"
+            "that can span\n"
+            "multiple lines\n"
+            "</parameter>\n"
+            "</function>\n",
+            "tools/ex");
+        dory2_push_sp(segs, kToolCallClose, "tools/ex");
+        dory2_push_dt(
+            segs,
+            "\n\n<IMPORTANT>\nReminder:\n"
+            "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within ",
+            "tools/important");
+        dory2_push_sp(segs, kToolCallOpen, "tools/important");
+        dory2_push_sp(segs, kToolCallClose, "tools/important");
+        dory2_push_dt(
+            segs,
+            " XML tags\n"
+            "- Required parameters MUST be specified\n"
+            "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
+            "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+            "</IMPORTANT>",
+            "tools/important");
+    }
+
+    dory2_push_sp(segs, kImEnd, "sys/role");
+    dory2_push_dt(segs, "\n", "sys/role");
+
+    // Render loop_messages (exact match to chat_template.jinja lines 97-187)
+    for (size_t i = loop_start; i < msgs.size(); ++i) {
+        const int64_t idx = static_cast<int64_t>(i - loop_start);
+        const auto& m = msgs[i];
+        const std::string& role = m.at("role").as_string();
+
+        if (role == "assistant") {
+            const auto* rc = m.find("reasoning_content");
+            const bool has_rc = (rc && rc->is_string() && !utf8_strip(rc->as_string()).empty());
+            const std::string raw_content = dory2_message_content(m);
+            std::string content;
+            if (has_rc) {
+                content = "<think>\n" + rc->as_string() + "</think>" + raw_content;
+            } else {
+                content = raw_content;
+                if (content.find(kThinkOpen) == std::string::npos &&
+                    content.find(kThinkClose) == std::string::npos) {
+                    content = "<think></think>" + content;
+                }
+            }
+
+            const auto* tcs = m.find("tool_calls");
+            const bool has_tool_calls = (tcs && tcs->is_array() && !tcs->as_array().empty());
+            const bool do_truncate = truncate_history_thinking && (idx < last_user_idx);
+
+            dory2_push_sp(segs, kImStart, "asst/role");
+            dory2_push_dt(segs, "assistant\n", "asst/role");
+
+            if (has_tool_calls) {
+                std::string trimmed = utf8_strip(content);
+                if (!trimmed.empty()) {
+                    if (!do_truncate) {
+                        dory2_emit_with_think_tags(segs, trimmed + "\n", "asst/content");
+                    } else {
+                        std::string c = content;
+                        if (const size_t close_pos = c.rfind(kThinkClose); close_pos != std::string::npos) {
+                            c = c.substr(close_pos + kThinkClose.size());
+                        } else if (const size_t open_pos = c.find(kThinkOpen); open_pos != std::string::npos) {
+                            c = c.substr(0, open_pos);
+                        }
+                        c = "<think></think>" + c;
+                        if (!c.empty()) {
+                            dory2_emit_with_think_tags(segs, c + "\n", "asst/content");
+                        }
+                    }
+                } else {
+                    dory2_push_sp(segs, kThinkOpen, "asst/think");
+                    dory2_push_sp(segs, kThinkClose, "asst/think");
+                }
+
+                for (const auto& tc_item : tcs->as_array()) {
+                    if (!tc_item.is_object()) continue;
+                    const JsonValue* tc = &tc_item;
+                    if (const auto* fn = tc->find("function"); fn && fn->is_object()) {
+                        tc = fn;
+                    }
+                    const auto* nv = tc->find("name");
+                    if (!nv || !nv->is_string() || !dory2_is_safe_tool_identifier(nv->as_string())) {
+                        throw std::invalid_argument(
+                            "Invalid Dory2 tool_call function name: must be 1..128 ASCII [A-Za-z0-9_.-:] characters");
+                    }
+                    const std::string& fn_name = nv->as_string();
+                    dory2_push_sp(segs, kToolCallOpen, "tc/open");
+                    std::string body;
+                    body.reserve(64 + fn_name.size());
+                    body += "\n<function=";
+                    body += fn_name;
+                    body += ">\n";
+
+                    if (const auto* av = tc->find("arguments"); av && !av->is_null()) {
+                        JsonValue parsed_args;
+                        const JsonValue* args_obj = nullptr;
+                        if (av->is_object()) {
+                            args_obj = av;
+                        } else if (av->is_string()) {
+                            const std::string trimmed_args = utf8_strip(av->as_string());
+                            if (!trimmed_args.empty()) {
+                                try {
+                                    parsed_args = JsonValue::parse(trimmed_args);
+                                } catch (const std::exception& e) {
+                                    throw std::invalid_argument(
+                                        "Dory2 tool_call arguments for '" + fn_name +
+                                        "' is not valid JSON: " + e.what());
+                                }
+                                if (!parsed_args.is_object()) {
+                                    throw std::invalid_argument(
+                                        "Dory2 tool_call arguments for '" + fn_name +
+                                        "' must decode to a JSON object");
+                                }
+                                args_obj = &parsed_args;
+                            }
+                        } else {
+                            throw std::invalid_argument(
+                                "Dory2 tool_call arguments for '" + fn_name +
+                                "' must be a JSON object or JSON object string");
+                        }
+                        if (args_obj) {
+                            for (const auto& [ak, arg_v] : args_obj->as_object()) {
+                                if (!dory2_is_safe_tool_identifier(ak)) {
+                                    throw std::invalid_argument(
+                                        "Invalid Dory2 tool_call parameter name in function '" + fn_name +
+                                        "': must be 1..128 ASCII [A-Za-z0-9_.-:] characters");
+                                }
+                                body += "<parameter=";
+                                body += ak;
+                                body += ">\n";
+                                if (arg_v.is_object() || arg_v.is_array()) {
+                                    body += dump_json_python(arg_v);
+                                } else {
+                                    body += dory2_python_str(arg_v);
+                                }
+                                body += "\n</parameter>\n";
+                            }
+                        }
+                    }
+                    body += "</function>\n";
+                    dory2_push_dt(segs, std::move(body), "tc/body");
+                    dory2_push_sp(segs, kToolCallClose, "tc/close");
+                    dory2_push_dt(segs, "\n", "tc/sep");
+                }
+                dory2_push_sp(segs, kImEnd, "asst/role");
+                dory2_push_dt(segs, "\n", "asst/role");
+            } else {
+                if (!do_truncate) {
+                    dory2_emit_with_think_tags(segs, utf8_strip(content), "asst/content");
+                } else {
+                    std::string c = content;
+                    if (c.find(kThinkOpen) != std::string::npos &&
+                        c.find(kThinkClose) != std::string::npos) {
+                        const size_t close_pos = c.rfind(kThinkClose);
+                        c = "<think></think>" + c.substr(close_pos + kThinkClose.size());
+                    }
+                    c = utf8_strip(c);
+                    if (!c.empty()) {
+                        dory2_emit_with_think_tags(segs, c, "asst/content");
+                    }
+                }
+                dory2_push_sp(segs, kImEnd, "asst/role");
+                dory2_push_dt(segs, "\n", "asst/role");
+            }
+        } else if (role == "user" || role == "system") {
+            const char* rtag = (role == "user") ? "user/role" : "sys/role";
+            const char* ctag = (role == "user") ? "user/content" : "sys/content";
+            dory2_push_sp(segs, kImStart, rtag);
+            dory2_push_dt(segs, role + "\n", rtag);
+            dory2_push_dt(segs, dory2_message_content(m), ctag);
+            if (role == "user" && idx == last_user_idx && medium_effort) {
+                dory2_push_dt(segs, "\n\n{reasoning effort: efficient}", "user/effort");
+            }
+            dory2_push_sp(segs, kImEnd, rtag);
+            dory2_push_dt(segs, "\n", rtag);
+        } else if (role == "tool") {
+            const bool has_prev = (i > loop_start);
+            const bool prev_is_tool = has_prev && (msgs[i - 1].at("role").as_string() == "tool");
+            const bool is_last = (i + 1 == msgs.size());
+            const bool next_is_tool = (!is_last) && (msgs[i + 1].at("role").as_string() == "tool");
+
+            if (has_prev && !prev_is_tool) {
+                dory2_push_sp(segs, kImStart, "tool/role");
+                dory2_push_dt(segs, "user\n", "tool/role");
+            }
+            dory2_push_sp(segs, kToolResponseOpen, "tool/open");
+            dory2_push_dt(segs, "\n" + dory2_message_content(m) + "\n", "tool/content");
+            dory2_push_sp(segs, kToolResponseClose, "tool/close");
+            dory2_push_dt(segs, "\n", "tool/sep");
+            if (is_last || !next_is_tool) {
+                dory2_push_sp(segs, kImEnd, "tool/role");
+                dory2_push_dt(segs, "\n", "tool/role");
+            }
+        } else {
+            dory2_push_sp(segs, kImStart, "other/role");
+            dory2_push_dt(segs, role + "\n" + dory2_message_content(m), "other/content");
+            dory2_push_sp(segs, kImEnd, "other/role");
+            dory2_push_dt(segs, "\n", "other/role");
+        }
+    }
+
+    if (req.add_generation_prompt) {
+        dory2_push_sp(segs, kImStart, "gen");
+        dory2_push_dt(segs, "assistant\n", "gen");
+        dory2_push_sp(segs, kThinkOpen, "gen");
+        if (enable_thinking && !req.force_empty_think) {
+            dory2_push_dt(segs, "\n", "gen");
+        } else {
+            dory2_push_sp(segs, kThinkClose, "gen");
+        }
+    }
+
+    return segs;
+}
+
+std::string Dory2ChatRenderer::render_string(const ChatTemplateRequest& req) {
+    auto segs = encode(req);
+    size_t total = 0;
+    for (const auto& s : segs) total += s.text.size();
+    std::string out;
+    out.reserve(total);
+    for (const auto& s : segs) out += s.text;
+    return out;
+}
+
+std::vector<int32_t> Dory2ChatRenderer::to_tokens(
+    const BailingTokenizer& tokenizer,
+    const std::vector<EncodeSegment>& segments,
+    bool literal_untrusted
+) {
+    std::vector<int32_t> ids;
+    std::string pending_dt;
+
+    auto flush_dt = [&]() {
+        if (pending_dt.empty()) return;
+        auto seg_ids = literal_untrusted
+                           ? tokenizer.encode_literal(pending_dt)
+                           : tokenizer.encode(pending_dt, false);
+        ids.insert(ids.end(), seg_ids.begin(), seg_ids.end());
+        pending_dt.clear();
+    };
+
+    for (const auto& seg : segments) {
+        if (seg.text.empty()) continue;
+        if (!seg.allow_special) {
+            pending_dt += seg.text;
+        } else {
+            flush_dt();
+            auto seg_ids = tokenizer.encode(seg.text, true);
+            ids.insert(ids.end(), seg_ids.begin(), seg_ids.end());
+        }
+    }
+    flush_dt();
+    return ids;
+}
+
+RenderedTokens Dory2ChatRenderer::render_tokens(
+    const BailingTokenizer& tokenizer,
+    const ChatTemplateRequest& req,
+    bool literal_untrusted
+) {
+    RenderedTokens result;
+    const Dory2ThinkingControls ctrl = normalize_thinking_controls(
+        req.enable_thinking, req.reasoning_effort, req.medium_effort);
+    result.effective_reasoning_effort = ctrl.effective_reasoning_effort;
+    auto segs = encode(req);
+    result.token_ids = to_tokens(tokenizer, segs, literal_untrusted);
     return result;
 }
 

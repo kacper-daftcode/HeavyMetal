@@ -6,6 +6,7 @@
 #include "hm/power_monitor.hpp"
 #include "hm/sampler.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -104,13 +105,17 @@ struct ChatCompletionRequest {
     std::optional<uint32_t> max_tokens;           // populated from max_completion_tokens or max_tokens
     SamplingParams sampling;                      // temperature, top_p, top_k, presence_penalty, seed, max_tokens
     bool has_seed = false;
+    bool has_top_k = false;                       // Distinguishes explicit top_k from Qwen4 default 20
     std::vector<std::string> stop;
 
     std::optional<bool> enable_thinking;          // from chat_template_kwargs or top-level
-    std::optional<std::string> reasoning_effort;  // "xhigh" | "high" | "low" | "off"
+    std::optional<std::string> reasoning_effort;  // "xhigh" | "high" | "medium" (Dory2) | "low" | "off"
     bool force_empty_think = false;               // from force_empty_think / skip_thinking (keeps msgs[0] effort & KV cache)
     std::optional<uint32_t> max_thinking_tokens;  // from max_thinking_tokens / thinking_budget (0 = force empty think)
     bool preserve_thinking = true;
+    std::optional<int> num_loops;                 // Per-request Dory2 recurrent loop count override [1..4]
+    std::optional<bool> medium_effort;            // Dory2 chat_template_kwargs.medium_effort
+    std::optional<bool> truncate_history_thinking;// Dory2 chat_template_kwargs.truncate_history_thinking
     std::string effective_reasoning_effort = "high";
 
     JsonValue raw_body;                           // original parsed JSON body
@@ -137,6 +142,8 @@ struct ChatCompletionRequest {
         r.reasoning_effort = reasoning_effort;
         r.force_empty_think = effective_force_empty_think();
         r.preserve_thinking = preserve_thinking;
+        r.medium_effort = medium_effort;
+        r.truncate_history_thinking = truncate_history_thinking;
         r.allow_local_file_images = allow_local_file_images;
         r.max_local_image_bytes = max_local_image_bytes;
         return r;
@@ -155,6 +162,8 @@ struct CompletionRequest {
     std::optional<uint32_t> max_tokens;
     SamplingParams sampling;
     bool has_seed = false;
+    bool has_top_k = false;
+    std::optional<int> num_loops;
     std::vector<std::string> stop;
 
     JsonValue raw_body;
@@ -202,6 +211,19 @@ public:
     virtual bool uses_bailing_tool_format() const noexcept { return false; }
     virtual bool uses_bailing_tool_format_for_model(const std::string& /*model*/) const noexcept {
         return uses_bailing_tool_format();
+    }
+    // Dory 2.0 accepts reasoning_effort="medium" (efficient thinking); Qwen4 strictly rejects it.
+    virtual bool supports_medium_effort() const noexcept { return false; }
+    virtual bool supports_medium_effort_for_model(const std::string& model) {
+        if (supports_medium_effort()) return true;
+        const std::string target = model.empty() ? model_id() : model;
+        for (const auto& st : model_statuses()) {
+            if (st.id == target ||
+                std::find(st.aliases.begin(), st.aliases.end(), target) != st.aliases.end()) {
+                return st.arch == "dory2";
+            }
+        }
+        return false;
     }
     // Resolve virtual model IDs such as "auto" to a concrete registered model ID.
     virtual std::string resolve_model_for_request(
@@ -388,8 +410,7 @@ private:
     bool handle_request(int client_fd, const HttpRequest& req, bool keep_alive);
 
     bool handle_health(int client_fd, const HttpRequest& req, bool keep_alive);
-    bool handle_wake(int client_fd, const HttpRequest& req, bool keep_alive);
-    bool handle_unload(int client_fd, const HttpRequest& req, bool keep_alive);
+    bool handle_lifecycle(int client_fd, const HttpRequest& req, bool keep_alive, bool wake);
     bool handle_models(int client_fd, const HttpRequest& req, std::string_view model_subpath, bool keep_alive);
     bool handle_metrics(int client_fd, const HttpRequest& req, std::string_view query, bool keep_alive);
     bool handle_chat_completions(int client_fd, const HttpRequest& req, bool keep_alive);
@@ -397,7 +418,7 @@ private:
     bool handle_anthropic_messages(int client_fd, const HttpRequest& req, bool keep_alive);
     bool handle_decide(int client_fd, const HttpRequest& req, bool keep_alive);
 
-    bool check_auth(const HttpRequest& req) const noexcept;
+    bool check_auth(const HttpRequest& req) const;
     std::string build_cors_headers(const HttpRequest& req) const;
 
     bool send_response(int client_fd, int status, std::string_view status_text,

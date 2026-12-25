@@ -3,6 +3,7 @@
 #include "hm/blake3.hpp"
 #include "hm/json.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -70,6 +71,7 @@ struct JevScoreOptions {
     bool no_wake = false;                 // Never wake unloaded model (returns HTTP 503 model_sleeping)
     bool no_touch_idle = false;           // Do not reset idle unload timer (background piggyback)
     std::function<bool()> poll_disconnected; // Optional non-blocking socket liveness & deadline probe
+    std::optional<uint32_t> num_loops;    // Optional Dory2 recurrent loop count override [1..4]
 };
 
 struct JevDecisionRequest {
@@ -89,6 +91,7 @@ struct JevDecisionRequest {
     bool persist_cache = false;             // Default false: avoid committing ephemeral GDN anchors to L2 NVMe
     bool no_wake = false;                   // If true, fail fast with HTTP 503 when target model is unloaded
     bool no_touch_idle = false;             // If true, do not extend model idle timer
+    std::optional<uint32_t> num_loops;      // Optional Dory2 recurrent loop count override [1..4]
 };
 
 // Parse and strictly validate a POST /v1/decide JSON request body.
@@ -140,13 +143,14 @@ JevPromptParts build_jev_prior_prompt_parts(
 );
 
 // Compute a deterministic, collision-resistant BLAKE3-256 cache key for a decision's prior logits.
-// Depends on `(model_id, policy, dec.type, dec.question, dec.options, rating_min, rating_max, reversed_order)`
+// Depends on `(model_id, policy, dec.type, dec.question, dec.options, rating_min, rating_max, reversed_order, num_loops)`
 // and intentionally omits `dec.id` so identical questions share cached priors across requests.
 Hash256 compute_prior_cache_key(
     std::string_view model_id,
     const JevDecisionSpec& dec,
     bool reversed_order = false,
-    std::string_view policy = {}
+    std::string_view policy = {},
+    std::optional<uint32_t> num_loops = std::nullopt
 );
 
 // ============================================================================
@@ -274,6 +278,14 @@ using JevScoreFn = std::function<JevScoreOutput(
     const std::vector<std::string>& candidate_labels
 )>;
 
+// Live usage counters, updated after every completed scoring pass. They stay valid when
+// evaluation throws, so callers can report partial usage on errors, disconnects and timeouts.
+struct JevProgressStats {
+    std::atomic<uint64_t> prompt_tokens{0};
+    std::atomic<uint64_t> cached_tokens{0};
+    std::atomic<uint64_t> completed_passes{0};
+};
+
 // Helper for HTTP layer: resolve primary (System 1) and escalation (System 2) model IDs
 // from request fields and the server's registered model IDs.
 struct JevModelPair {
@@ -295,6 +307,8 @@ JevModelPair resolve_jev_models(
 //   - When `req.escalate_below > 0` and `!escalate_model.empty() && escalate_model != primary_model`,
 //     re-evaluates ONLY decisions whose primary `confidence < req.escalate_below` on
 //     `escalate_model` and marks them `escalated = true`.
+//   - With `parallel_scoring`, up to 2 passes run concurrently after the first one. If any pass
+//     fails, the others stop before their next pass and the original error is rethrown.
 JevDecisionResponse evaluate_jev_request(
     const JevDecisionRequest& req,
     const std::string& primary_model,
@@ -302,7 +316,8 @@ JevDecisionResponse evaluate_jev_request(
     JevPriorCache& prior_cache,
     const JevScoreFn& score_fn,
     bool parallel_scoring = false,
-    const std::function<bool()>& is_cancelled = {}
+    const std::function<bool()>& is_cancelled = {},
+    JevProgressStats* progress = nullptr
 );
 
 // Stateful runner owning a persistent thread-safe JevPriorCache across requests.
@@ -316,7 +331,8 @@ public:
         const std::string& escalate_model,
         const JevScoreFn& score_fn,
         bool parallel_scoring = false,
-        const std::function<bool()>& is_cancelled = {}
+        const std::function<bool()>& is_cancelled = {},
+        JevProgressStats* progress = nullptr
     );
 
     JevPriorCache& prior_cache() noexcept { return prior_cache_; }

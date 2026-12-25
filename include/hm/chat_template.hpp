@@ -18,6 +18,8 @@ inline constexpr std::string_view kImStart = "<|im_start|>";
 inline constexpr std::string_view kImEnd = "<|im_end|>";
 inline constexpr std::string_view kToolCallOpen = "<tool_call>";
 inline constexpr std::string_view kToolCallClose = "</tool_call>";
+inline constexpr std::string_view kToolResponseOpen = "<tool_response>";
+inline constexpr std::string_view kToolResponseClose = "</tool_response>";
 inline constexpr std::string_view kThinkOpen = "<think>";
 inline constexpr std::string_view kThinkClose = "</think>";
 inline constexpr std::string_view kVisionStart = "<|vision_start|>";
@@ -57,6 +59,8 @@ struct ChatTemplateRequest {
     std::optional<std::string> reasoning_effort;  // "xhigh" | "high" | "low" | "off" | unset
     bool force_empty_think = false;               // append </think> at generation prompt without altering msgs[0] effort
     bool preserve_thinking = true;
+    std::optional<bool> medium_effort;            // Dory2: appends "\n\n{reasoning effort: efficient}" to last user turn
+    std::optional<bool> truncate_history_thinking;// Dory2: strips prior turns' <think>...</think> (defaults to true)
     bool strict_arguments = true;
     bool reorder_tool_results = true;
     bool allow_local_file_images = true;
@@ -176,6 +180,54 @@ public:
     static RenderedTokens render_tokens(
         const BailingTokenizer& tokenizer,
         const ChatTemplateRequest& req
+    );
+};
+
+// Normalized thinking/effort controls for Dory 2.0.
+struct Dory2ThinkingControls {
+    bool enable_thinking = true;
+    bool medium_effort = false;
+    std::string effective_reasoning_effort = "high"; // "off" | "low" | "medium" | "high" | "xhigh"
+};
+
+// ============================================================================
+// Dory2ChatRenderer: exact C++20 port of NVIDIA Dory 2.0 chat_template.jinja
+// ============================================================================
+class Dory2ChatRenderer {
+public:
+    // Validate and normalize Dory 2.0 thinking controls:
+    //   - "off" / "none"         -> enable_thinking=false, medium_effort=false ("off")
+    //   - "medium" / "efficient" -> enable_thinking=true,  medium_effort=true  ("medium")
+    //   - "high" / "max" / "on"  -> enable_thinking=true,  medium_effort=false ("high")
+    //   - "xhigh"                -> enable_thinking=true,  medium_effort=false ("xhigh")
+    //   - "low"                  -> enable_thinking=true,  medium_effort=false ("low")
+    // Explicit `medium_effort_override` overrides the derived `medium_effort` boolean.
+    // Throws std::invalid_argument on unsupported effort strings or conflicting enable_thinking.
+    static Dory2ThinkingControls normalize_thinking_controls(
+        std::optional<bool> enable_thinking,
+        const std::optional<std::string>& reasoning_effort,
+        std::optional<bool> medium_effort_override = std::nullopt
+    );
+
+    static std::vector<EncodeSegment> encode(const ChatTemplateRequest& req);
+    static std::string render_string(const ChatTemplateRequest& req);
+
+    // Tokenize pre-built segments.
+    // When literal_untrusted=true (default, anti-injection mode), untrusted data segments
+    // (allow_special=false) are coalesced and encoded with BailingTokenizer::encode_literal(),
+    // preventing untrusted text from injecting protocol tokens (including non-special added
+    // tokens 12..17: <think>, </think>, <tool_call>, </tool_call>, <tool_response>, </tool_response>)
+    // while remaining 100% bit-exact with HuggingFace tokenization on clean inputs.
+    static std::vector<int32_t> to_tokens(
+        const BailingTokenizer& tokenizer,
+        const std::vector<EncodeSegment>& segments,
+        bool literal_untrusted = true
+    );
+
+    static RenderedTokens render_tokens(
+        const BailingTokenizer& tokenizer,
+        const ChatTemplateRequest& req,
+        bool literal_untrusted = true
     );
 };
 

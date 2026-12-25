@@ -1,8 +1,11 @@
 #include "hm/scheduler.hpp"
+#include "hm/logging.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace hm {
@@ -11,6 +14,31 @@ namespace {
 inline double elapsed_ms(std::chrono::steady_clock::time_point t0,
                          std::chrono::steady_clock::time_point t1) noexcept {
     return std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
+
+// Call only from inside a catch block.
+void log_current_exception(const std::string& what) noexcept {
+    try {
+        try {
+            throw;
+        } catch (const std::exception& e) {
+            log_error("scheduler", what + ": " + e.what());
+        } catch (...) {
+            log_error("scheduler", what + ": unknown exception");
+        }
+    } catch (...) {
+        // Logging itself failed; error handling must still continue.
+    }
+}
+
+// Run one user callback. A throwing callback must not prevent the remaining ones from firing.
+template <typename Fn>
+void fire_callback(Fn&& fn) noexcept {
+    try {
+        fn();
+    } catch (...) {
+        log_current_exception("request callback threw");
+    }
 }
 
 } // namespace
@@ -24,6 +52,8 @@ void ContinuousBatchScheduler::Slot::clear_for_reuse(uint32_t id) {
     request_id = 0;
     priority = RequestPriority::Normal;
     profile = ModelProfile::Full;
+    prefix_root_hash = Hash256{};
+    exec_variant = 0;
     phase = SlotPhase::Empty;
     cancel_requested = false;
     delta_finished_sent = false;
@@ -55,6 +85,8 @@ void ContinuousBatchScheduler::Slot::clear_for_reuse(uint32_t id) {
     on_admitted = nullptr;
     on_complete = nullptr;
     pin_prefix_on_commit = false;
+    persist_l2 = true;
+    anchor_hints.clear();
     decision_candidate_tokens.clear();
     on_decision_logits = nullptr;
     apply_logit_mask = nullptr;
@@ -180,6 +212,7 @@ void ContinuousBatchScheduler::update_snapshot_incremental(SlotSnapshot& dst, co
         if (dst.phase != SlotPhase::Empty) {
             dst.phase = SlotPhase::Empty;
             dst.request_id = 0;
+            dst.exec_variant = 0;
             dst.prompt_len = 0;
             dst.prefill_pos = 0;
             dst.seq_len = 0;
@@ -203,6 +236,7 @@ void ContinuousBatchScheduler::update_snapshot_incremental(SlotSnapshot& dst, co
     dst.request_id = s.request_id;
     dst.priority = s.priority;
     dst.profile = s.profile;
+    dst.exec_variant = s.exec_variant;
     dst.phase = s.phase;
     dst.prompt_len = static_cast<uint32_t>(s.prompt_ids.size());
     dst.prefill_pos = s.prefill_pos;
@@ -413,6 +447,58 @@ bool ContinuousBatchScheduler::cancel_request(uint64_t request_id) {
     return found;
 }
 
+void ContinuousBatchScheduler::drain_cancellations() {
+    std::vector<DeferredCallback> callbacks;
+    std::vector<DeferredCompleteCallback> complete_callbacks;
+
+    {
+        std::lock_guard<std::mutex> step_lk(step_mu_);
+
+        // 1. Drain any queued requests that were marked in pending_cancels_
+        {
+            std::lock_guard<std::mutex> ctrl_lk(ctrl_mu_);
+            if (!pending_cancels_.empty()) {
+                for (auto it = pending_queue_.begin(); it != pending_queue_.end(); ) {
+                    if (pending_cancels_.erase(it->req.request_id) > 0) {
+                        if (it->req.on_complete) {
+                            complete_callbacks.push_back(
+                                {std::move(it->req.on_complete), RequestCompletionStats{}});
+                        }
+                        if (it->req.on_delta) {
+                            callbacks.push_back(
+                                {std::move(it->req.on_delta), -1, true, FinishReason::Cancelled});
+                        }
+                        ++total_queued_cancelled_;
+                        it = pending_queue_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        }
+
+        // 2. Apply pending cancellations to active slots and finalize every cancelled slot,
+        //    releasing PrefixCache pages and backend slot resources cleanly.
+        apply_pending_cancels_locked();
+        for (auto& sl : slots_) {
+            if (sl.phase != SlotPhase::Empty && sl.cancel_requested) {
+                finalize_slot_locked(sl, FinishReason::Cancelled, /*emit_terminal_callback=*/true,
+                                     callbacks, complete_callbacks);
+            }
+        }
+
+        publish_state_locked();
+    }
+
+    // Fire completion stats strictly BEFORE on_delta(finished=true) outside all mutexes!
+    for (auto& ccb : complete_callbacks) {
+        if (ccb.cb) fire_callback([&] { ccb.cb(ccb.stats); });
+    }
+    for (auto& cb : callbacks) {
+        if (cb.cb) fire_callback([&] { cb.cb(cb.token_id, cb.finished, cb.reason); });
+    }
+}
+
 bool ContinuousBatchScheduler::has_work() const {
     std::lock_guard<std::mutex> lk(ctrl_mu_);
     return published_has_work_ || !pending_queue_.empty();
@@ -470,7 +556,11 @@ void ContinuousBatchScheduler::finalize_slot_locked(
         }
     }
 
-    backend_->release_slot(slot.slot_id);
+    try {
+        backend_->release_slot(slot.slot_id);
+    } catch (...) {
+        log_current_exception("release_slot failed");
+    }
 
     if (reason == FinishReason::Cancelled) {
         total_requests_cancelled_.fetch_add(1, std::memory_order_relaxed);
@@ -524,7 +614,7 @@ bool ContinuousBatchScheduler::ensure_slot_pages(Slot& slot, uint32_t target_seq
     return true;
 }
 
-void ContinuousBatchScheduler::commit_completed_pages_and_anchors(Slot& slot, bool at_turn_boundary) {
+void ContinuousBatchScheduler::commit_completed_pages_and_anchors(Slot& slot, bool at_turn_boundary) try {
     if (!prefix_cache_ || slot.private_kv_suffix) return;
 
     const uint32_t completed_pages = slot.seq_len / kKvPageTokens;
@@ -556,7 +646,8 @@ void ContinuousBatchScheduler::commit_completed_pages_and_anchors(Slot& slot, bo
             slot.vision_spans,
             /*keep_ref=*/true,
             /*pin=*/false,
-            /*verify_duplicates=*/true
+            /*verify_duplicates=*/true,
+            /*write_l2=*/slot.persist_l2
         );
         if (res.payload_conflict) {
             // These allocations stay in uncommitted_pages for decode. Normal
@@ -579,16 +670,23 @@ void ContinuousBatchScheduler::commit_completed_pages_and_anchors(Slot& slot, bo
         slot.seq_len == slot.committed_prefix_tokens &&
         slot.seq_len > slot.last_anchor_seq_len &&
         !slot.last_committed_page_hash.is_zero() &&
-        prefix_cache_->should_anchor(slot.seq_len, at_turn_boundary)) {
+        prefix_cache_->should_anchor_l1(slot.seq_len, at_turn_boundary)) {
         auto blob = backend_->capture_gdn_anchor(slot.slot_id, slot.seq_len);
         if (!blob.empty()) {
-            prefix_cache_->save_anchor(slot.last_committed_page_hash, slot.seq_len, std::move(blob), /*pin=*/false);
+            const bool anchor_l2 = slot.persist_l2 && prefix_cache_->should_anchor(slot.seq_len, at_turn_boundary);
+            prefix_cache_->save_anchor(slot.last_committed_page_hash, slot.seq_len, std::move(blob),
+                                       /*pin=*/false, /*write_l2=*/anchor_l2);
             slot.last_anchor_seq_len = slot.seq_len;
         }
     }
+} catch (...) {
+    // Caching is best effort. The request itself is fine, so keep generating with a private suffix.
+    log_current_exception("prefix cache commit failed for request " + std::to_string(slot.request_id));
+    slot.private_kv_suffix = true;
 }
 
 void ContinuousBatchScheduler::admit_pending_locked(
+    StepSummary& summary,
     std::vector<DeferredCallback>& callbacks,
     std::vector<DeferredAdmitCallback>& admit_callbacks,
     std::vector<DeferredCompleteCallback>& complete_callbacks
@@ -672,6 +770,8 @@ void ContinuousBatchScheduler::admit_pending_locked(
                 callbacks.push_back({std::move(req.on_delta), -1, true, FinishReason::Error});
             }
             ++total_requests_completed_;
+            ++summary.requests_completed;
+            summary.did_work = true;
             std::lock_guard<std::mutex> ctrl_lk(ctrl_mu_);
             active_request_ids_.erase(req.request_id);
             pending_cancels_.erase(req.request_id);
@@ -693,7 +793,9 @@ void ContinuousBatchScheduler::admit_pending_locked(
         free_slot->request_id = req.request_id;
         free_slot->priority = req.priority;
         free_slot->profile = req.profile;
-        free_slot->last_committed_page_hash = compute_profile_root_hash(req.profile);
+        free_slot->prefix_root_hash = req.prefix_root_hash;
+        free_slot->exec_variant = req.exec_variant;
+        free_slot->last_committed_page_hash = free_slot->effective_prefix_root();
         free_slot->phase = SlotPhase::Prefilling;
         free_slot->prompt_ids = std::move(req.prompt_ids);
         free_slot->vision_spans = std::move(req.vision_spans);
@@ -709,6 +811,8 @@ void ContinuousBatchScheduler::admit_pending_locked(
         free_slot->mtp_draft_k = free_slot->mtp_enabled ? std::min<uint32_t>(req.mtp_draft_k, 3u) : 0u;
         free_slot->is_turn_boundary = req.is_turn_boundary;
         free_slot->pin_prefix_on_commit = req.pin_prefix_on_commit;
+        free_slot->persist_l2 = req.persist_l2;
+        free_slot->anchor_hints = std::move(req.anchor_hints);
         free_slot->decision_candidate_tokens = std::move(req.decision_candidate_tokens);
         free_slot->on_decision_logits = std::move(req.on_decision_logits);
         free_slot->apply_logit_mask = std::move(req.apply_logit_mask);
@@ -722,19 +826,55 @@ void ContinuousBatchScheduler::admit_pending_locked(
 
         total_prompt_tokens_ += free_slot->prompt_ids.size();
 
-        backend_->reset_slot(sid);
+        // The request already left the queue, so a throwing backend must fail it explicitly.
+        auto reset_backend_slot = [&]() {
+            try {
+                backend_->reset_slot(sid);
+                return true;
+            } catch (...) {
+                log_current_exception("reset_slot failed for request " + std::to_string(free_slot->request_id));
+                finalize_slot_locked(*free_slot, FinishReason::Error, /*emit_terminal_callback=*/true,
+                                     callbacks, complete_callbacks);
+                ++summary.requests_completed;
+                summary.did_work = true;
+                return false;
+            }
+        };
+        if (!reset_backend_slot()) continue;
 
         // PrefixCache lookup on admission: leave at least 1 prompt token un-matched so the
         // final prefill step computes exact target logits for sampling generated token 0!
         if (prefix_cache_ != nullptr && free_slot->prompt_ids.size() > 1) {
             auto prefix_span = std::span<const int32_t>(free_slot->prompt_ids).first(free_slot->prompt_ids.size() - 1);
-            const Hash256 profile_root = compute_profile_root_hash(free_slot->profile);
-            PrefixMatchResult match = prefix_cache_->match_prefix(prefix_span, free_slot->vision_spans, profile_root);
+            const Hash256 profile_root = free_slot->effective_prefix_root();
+            PrefixMatchResult match;
+            try {
+                match = prefix_cache_->match_prefix(prefix_span, free_slot->vision_spans, profile_root);
+            } catch (...) {
+                log_current_exception("prefix cache lookup failed; prefilling from scratch");
+            }
             if (match.matched_tokens > 0 && match.anchor_state != nullptr) {
-                const bool restored = backend_->restore_gdn_anchor(
-                    sid, match.matched_tokens, match.kv_page_ids, *match.anchor_state
-                );
+                bool restored = false;
+                bool restore_threw = false;
+                try {
+                    restored = backend_->restore_gdn_anchor(
+                        sid, match.matched_tokens, match.kv_page_ids, *match.anchor_state,
+                        free_slot->exec_variant
+                    );
+                } catch (...) {
+                    restore_threw = true;
+                    log_current_exception("GDN anchor restore failed; prefilling from scratch");
+                }
                 if (restored) {
+                    if (free_slot->persist_l2 && match.hit_l1 && !match.hit_l2 &&
+                        prefix_cache_->should_anchor(match.matched_tokens, true)) {
+                        // An L1-only prefix is now used by a persistent request: write it to L2.
+                        try {
+                            prefix_cache_->promote_prefix_to_l2(match.matched_page_hash, match.matched_tokens);
+                        } catch (...) {
+                            log_current_exception("prefix promotion to L2 failed");
+                        }
+                    }
                     free_slot->kv_pages = std::move(match.kv_page_ids);
                     free_slot->prefill_pos = match.matched_tokens;
                     free_slot->seq_len = match.matched_tokens;
@@ -749,6 +889,8 @@ void ContinuousBatchScheduler::admit_pending_locked(
                 } else {
                     // Never leak refcounts if backend declined anchor restore
                     prefix_cache_->release_pages(match.kv_page_ids);
+                    // An interrupted restore may have left partial recurrent state behind
+                    if (restore_threw && !reset_backend_slot()) continue;
                 }
             } else if (!match.kv_page_ids.empty()) {
                 prefix_cache_->release_pages(match.kv_page_ids);
@@ -808,6 +950,15 @@ uint32_t ContinuousBatchScheduler::compute_prefill_chunk_len(
                 chunk = last_full_page - slot.prefill_pos;
             }
         }
+
+        // Stop at the first caller-supplied shared-prefix boundary inside this chunk
+        for (const uint32_t h : slot.anchor_hints) {
+            if (h > 0 && (h % kKvPageTokens) == 0u && h < prompt_len &&
+                h > slot.prefill_pos && h > slot.last_anchor_seq_len &&
+                slot.prefill_pos + chunk > h) {
+                chunk = h - slot.prefill_pos;
+            }
+        }
     }
 
     return std::max<uint32_t>(1u, chunk);
@@ -855,6 +1006,7 @@ void ContinuousBatchScheduler::run_prefill_step(
     req.slot_id = slot.slot_id;
     req.request_id = slot.request_id;
     req.profile = slot.profile;
+    req.exec_variant = slot.exec_variant;
     req.past_len = slot.prefill_pos;
     req.tokens = std::span<const int32_t>(slot.prompt_ids).subspan(slot.prefill_pos, chunk_len);
     req.prompt_tokens = slot.prompt_ids;
@@ -892,11 +1044,13 @@ void ContinuousBatchScheduler::run_prefill_step(
     const bool at_turn_boundary_page = slot.is_turn_boundary &&
                                        (slot.seq_len == last_prompt_page) &&
                                        (last_prompt_page > 0);
-    commit_completed_pages_and_anchors(slot, at_turn_boundary_page);
+    const bool at_anchor_hint = std::find(slot.anchor_hints.begin(), slot.anchor_hints.end(),
+                                          slot.seq_len) != slot.anchor_hints.end();
+    commit_completed_pages_and_anchors(slot, at_turn_boundary_page || at_anchor_hint);
 
     if (is_final_chunk && slot.pin_prefix_on_commit && !slot.private_kv_suffix &&
         prefix_cache_ != nullptr && last_prompt_page > 0) {
-        const Hash256 profile_root = compute_profile_root_hash(slot.profile);
+        const Hash256 profile_root = slot.effective_prefix_root();
         (void)prefix_cache_->pin_prefix(
             std::span<const int32_t>(slot.prompt_ids).first(last_prompt_page),
             slot.vision_spans,
@@ -1139,7 +1293,12 @@ void ContinuousBatchScheduler::run_prefill_step(
 
     uint32_t active_decoders = 1u;
     for (const auto& other : slots_) {
-        if (other.slot_id != slot.slot_id && other.phase == SlotPhase::Decoding) ++active_decoders;
+        if (other.slot_id != slot.slot_id && other.phase == SlotPhase::Decoding) {
+            if (!config_.mtp_same_variant_only ||
+                (other.profile == slot.profile && other.exec_variant == slot.exec_variant)) {
+                ++active_decoders;
+            }
+        }
     }
     const uint32_t eff_k = slot.mtp_enabled ? effective_mtp_draft_k(slot.mtp_draft_k, active_decoders) : 0u;
     if (eff_k > 0u) {
@@ -1158,6 +1317,7 @@ void ContinuousBatchScheduler::run_prefill_step(
             DraftMtp3Request dreq{};
             dreq.slot_id = slot.slot_id;
             dreq.profile = slot.profile;
+            dreq.exec_variant = slot.exec_variant;
             dreq.pos = slot.seq_len - 1u;
             dreq.committed_token = tok0;
             dreq.k = k;
@@ -1225,6 +1385,7 @@ void ContinuousBatchScheduler::run_decode_batch_step(
                 DecodeBurstInput bin{};
                 bin.slot_id = sl.slot_id;
                 bin.profile = sl.profile;
+                bin.exec_variant = sl.exec_variant;
                 bin.past_len = sl.seq_len;
                 bin.committed_token = sl.pending_committed_token;
                 bin.burst_k = burst_k;
@@ -1330,7 +1491,17 @@ void ContinuousBatchScheduler::run_decode_batch_step(
                     sl.pending_draft_logits.clear();
                     sl.pending_draft_dists.clear();
 
-                    const uint32_t eff_k = sl.mtp_enabled ? effective_mtp_draft_k(sl.mtp_draft_k, 1u) : 0u;
+                    uint32_t burst_active_decoders = 1u;
+                    for (const auto& other : slots_) {
+                        if (other.slot_id != sl.slot_id && other.phase == SlotPhase::Decoding) {
+                            if (!config_.mtp_same_variant_only ||
+                                (other.profile == sl.profile && other.exec_variant == sl.exec_variant)) {
+                                ++burst_active_decoders;
+                            }
+                        }
+                    }
+                    const uint32_t eff_k =
+                        sl.mtp_enabled ? effective_mtp_draft_k(sl.mtp_draft_k, burst_active_decoders) : 0u;
                     if (eff_k > 0u) {
                         const uint32_t rem_g2 = sl.sampling_params.max_tokens - static_cast<uint32_t>(sl.generated_ids.size());
                         const uint32_t rem_c2 = (config_.max_seq_len > sl.seq_len + 1u)
@@ -1347,6 +1518,7 @@ void ContinuousBatchScheduler::run_decode_batch_step(
                             DraftMtp3Request dreq{};
                             dreq.slot_id = sl.slot_id;
                             dreq.profile = sl.profile;
+                            dreq.exec_variant = sl.exec_variant;
                             dreq.pos = sl.seq_len - 1u;
                             dreq.committed_token = sl.pending_committed_token;
                             dreq.k = k;
@@ -1417,6 +1589,7 @@ void ContinuousBatchScheduler::run_decode_batch_step(
         DecodeVerifySlotInput in{};
         in.slot_id = sl.slot_id;
         in.profile = sl.profile;
+        in.exec_variant = sl.exec_variant;
         in.past_len = sl.seq_len;
         in.committed_token = sl.pending_committed_token;
         in.draft_tokens = sl.pending_draft_tokens;
@@ -1427,7 +1600,22 @@ void ContinuousBatchScheduler::run_decode_batch_step(
         inputs.push_back(in);
     }
 
-    std::vector<DecodeVerifySlotOutput> outputs = backend_->decode_verify_batch(inputs);
+    std::vector<DecodeVerifySlotOutput> outputs;
+    try {
+        outputs = backend_->decode_verify_batch(inputs);
+    } catch (...) {
+        log_current_exception("decode_verify_batch failed for " + std::to_string(active_ids.size()) + " slot(s)");
+        for (uint32_t sid : active_ids) {
+            Slot& sl = slots_[sid];
+            if (sl.phase != SlotPhase::Empty) {
+                finalize_slot_locked(sl, FinishReason::Error, /*emit_terminal_callback=*/true,
+                                     callbacks, complete_callbacks);
+                ++summary.requests_completed;
+            }
+        }
+        summary.did_work = true;
+        return;
+    }
 
     summary.did_work = true;
     summary.ran_decode_batch = true;
@@ -1448,12 +1636,16 @@ void ContinuousBatchScheduler::run_decode_batch_step(
         VerifyOutcomeKind kind = VerifyOutcomeKind::Continuing;
         FinishReason finish_reason = FinishReason::None;
         int32_t last_emitted = -1;
+        int32_t terminal_token = -1;
+        bool has_terminal_delta = false;
     };
 
     std::vector<CommitVerifySlotInput> pending_commits;
     pending_commits.reserve(active_ids.size());
     std::vector<SlotVerifyOutcome> outcomes;
     outcomes.reserve(active_ids.size());
+    std::vector<DeferredCallback> pending_deltas;
+    pending_deltas.reserve(active_ids.size() * 4u);
 
     // Phase 1: Verify ALL slots while zero-copy target_logits_view pointers remain valid (zero backend calls!).
     for (size_t i = 0; i < active_ids.size(); ++i) {
@@ -1461,7 +1653,7 @@ void ContinuousBatchScheduler::run_decode_batch_step(
         Slot& sl = slots_[sid];
 
         if (sl.cancel_requested) {
-            outcomes.push_back({sid, VerifyOutcomeKind::Cancelled, FinishReason::Cancelled, -1});
+            outcomes.push_back({sid, VerifyOutcomeKind::Cancelled, FinishReason::Cancelled, -1, -1, false});
             continue;
         }
 
@@ -1573,7 +1765,7 @@ void ContinuousBatchScheduler::run_decode_batch_step(
         }
 
         if (!out || (!use_argmax && !all_pre_p && !can_b0c && !target_logits_ptr)) {
-            outcomes.push_back({sid, VerifyOutcomeKind::Error, FinishReason::Error, -1});
+            outcomes.push_back({sid, VerifyOutcomeKind::Error, FinishReason::Error, -1, -1, false});
             continue;
         }
 
@@ -1636,6 +1828,8 @@ void ContinuousBatchScheduler::run_decode_batch_step(
         FinishReason finish_reason = FinishReason::None;
         uint32_t effective_accepted = 0;
         int32_t last_emitted = -1;
+        int32_t terminal_token = -1;
+        bool has_terminal_delta = false;
 
         for (size_t j = 0; j < vres.emitted_tokens.size(); ++j) {
             int32_t tok = vres.emitted_tokens[j];
@@ -1655,8 +1849,8 @@ void ContinuousBatchScheduler::run_decode_batch_step(
                 finished = true;
                 finish_reason = FinishReason::Stop;
                 if (sl.on_delta) {
-                    callbacks.push_back({sl.on_delta, tok, true, FinishReason::Stop});
-                    sl.delta_finished_sent = true;
+                    terminal_token = tok;
+                    has_terminal_delta = true;
                 }
                 break;
             }
@@ -1691,14 +1885,14 @@ void ContinuousBatchScheduler::run_decode_batch_step(
                 finished = true;
                 finish_reason = FinishReason::Length;
                 if (sl.on_delta) {
-                    callbacks.push_back({sl.on_delta, tok, true, FinishReason::Length});
-                    sl.delta_finished_sent = true;
+                    terminal_token = tok;
+                    has_terminal_delta = true;
                 }
                 break;
             }
 
             if (sl.on_delta) {
-                callbacks.push_back({sl.on_delta, tok, false, FinishReason::None});
+                pending_deltas.push_back({sl.on_delta, tok, false, FinishReason::None});
             }
             if (forced_close_this_tok) {
                 break;
@@ -1722,13 +1916,45 @@ void ContinuousBatchScheduler::run_decode_batch_step(
             sid,
             finished ? VerifyOutcomeKind::Finished : VerifyOutcomeKind::Continuing,
             finish_reason,
-            last_emitted
+            last_emitted,
+            terminal_token,
+            has_terminal_delta
         });
     }
 
-    // Phase 2: Commit ALL verified slots in ONE batched backend call, then commit pages/anchors & finalize!
+    // Phase 2: Commit ALL verified slots in ONE batched backend call, then emit deltas & finalize!
     if (!pending_commits.empty()) {
-        backend_->commit_slots_verify_batch(pending_commits);
+        try {
+            backend_->commit_slots_verify_batch(pending_commits);
+        } catch (...) {
+            log_current_exception("commit_slots_verify_batch failed for " +
+                                  std::to_string(pending_commits.size()) + " slot(s)");
+            for (const auto& oc : outcomes) {
+                Slot& sl = slots_[oc.slot_id];
+                if (sl.phase == SlotPhase::Empty) continue;
+                const FinishReason r = (oc.kind == VerifyOutcomeKind::Cancelled)
+                                           ? FinishReason::Cancelled
+                                           : FinishReason::Error;
+                finalize_slot_locked(sl, r, /*emit_terminal_callback=*/true,
+                                     callbacks, complete_callbacks);
+                ++summary.requests_completed;
+            }
+            return;
+        }
+    }
+
+    // Backend commit succeeded: publish non-terminal deltas and record terminal deltas now.
+    for (auto& d : pending_deltas) {
+        callbacks.push_back(std::move(d));
+    }
+    for (const auto& oc : outcomes) {
+        if (oc.kind == VerifyOutcomeKind::Finished && oc.has_terminal_delta) {
+            Slot& sl = slots_[oc.slot_id];
+            if (sl.on_delta) {
+                callbacks.push_back({sl.on_delta, oc.terminal_token, true, oc.finish_reason});
+                sl.delta_finished_sent = true;
+            }
+        }
     }
 
     // Count continuing decoders across the whole scheduler for adaptive MTP3 draft depth on the next step
@@ -1742,6 +1968,26 @@ void ContinuousBatchScheduler::run_decode_batch_step(
             ++next_active_decoders;
         }
     }
+    auto next_active_decoders_for = [&](ModelProfile prof, uint8_t variant) -> uint32_t {
+        if (!config_.mtp_same_variant_only) {
+            return next_active_decoders;
+        }
+        uint32_t cnt = 0u;
+        for (const auto& oc : outcomes) {
+            if (oc.kind == VerifyOutcomeKind::Continuing) {
+                const Slot& s = slots_[oc.slot_id];
+                if (s.profile == prof && s.exec_variant == variant) ++cnt;
+            }
+        }
+        for (const auto& s : slots_) {
+            if (s.phase == SlotPhase::Decoding &&
+                s.profile == prof && s.exec_variant == variant &&
+                std::find(active_ids.begin(), active_ids.end(), s.slot_id) == active_ids.end()) {
+                ++cnt;
+            }
+        }
+        return cnt;
+    };
 
     std::vector<DraftMtp3Request> draft_reqs;
     draft_reqs.reserve(active_ids.size());
@@ -1774,7 +2020,8 @@ void ContinuousBatchScheduler::run_decode_batch_step(
         sl.pending_draft_logits.clear();
         sl.pending_draft_dists.clear();
 
-        const uint32_t eff_k = sl.mtp_enabled ? effective_mtp_draft_k(sl.mtp_draft_k, next_active_decoders) : 0u;
+        const uint32_t slot_active_decoders = next_active_decoders_for(sl.profile, sl.exec_variant);
+        const uint32_t eff_k = sl.mtp_enabled ? effective_mtp_draft_k(sl.mtp_draft_k, slot_active_decoders) : 0u;
         if (eff_k > 0u) {
             const uint32_t rem_gen = sl.sampling_params.max_tokens - static_cast<uint32_t>(sl.generated_ids.size());
             const uint32_t rem_ctx = (config_.max_seq_len > sl.seq_len + 1u)
@@ -1791,6 +2038,7 @@ void ContinuousBatchScheduler::run_decode_batch_step(
                 DraftMtp3Request dreq{};
                 dreq.slot_id = oc.slot_id;
                 dreq.profile = sl.profile;
+                dreq.exec_variant = sl.exec_variant;
                 dreq.pos = sl.seq_len - 1u;
                 dreq.committed_token = sl.pending_committed_token;
                 dreq.k = k;
@@ -1808,17 +2056,30 @@ void ContinuousBatchScheduler::run_decode_batch_step(
 
     // Phase 3: Draft next K tokens across ALL continuing slots in ONE batched backend dispatch!
     if (!draft_reqs.empty()) {
-        std::vector<MtpDraftResult> draft_results = backend_->draft_mtp3_batch(draft_reqs);
-        for (size_t di = 0; di < draft_reqs.size() && di < draft_results.size(); ++di) {
-            Slot& sl = slots_[draft_reqs[di].slot_id];
-            auto& dres = draft_results[di];
-            sl.pending_draft_tokens = std::move(dres.draft_tokens);
-            if (!dres.draft_dists.empty()) {
-                sl.pending_draft_dists = std::move(dres.draft_dists);
-                sl.pending_draft_logits.clear();
-            } else {
-                sl.pending_draft_logits = std::move(dres.draft_logits);
-                sl.pending_draft_dists.clear();
+        try {
+            std::vector<MtpDraftResult> draft_results = backend_->draft_mtp3_batch(draft_reqs);
+            for (size_t di = 0; di < draft_reqs.size() && di < draft_results.size(); ++di) {
+                Slot& sl = slots_[draft_reqs[di].slot_id];
+                auto& dres = draft_results[di];
+                sl.pending_draft_tokens = std::move(dres.draft_tokens);
+                if (!dres.draft_dists.empty()) {
+                    sl.pending_draft_dists = std::move(dres.draft_dists);
+                    sl.pending_draft_logits.clear();
+                } else {
+                    sl.pending_draft_logits = std::move(dres.draft_logits);
+                    sl.pending_draft_dists.clear();
+                }
+            }
+        } catch (...) {
+            log_current_exception("draft_mtp3_batch failed for " +
+                                  std::to_string(draft_reqs.size()) + " slot(s)");
+            for (const auto& dr : draft_reqs) {
+                Slot& sl = slots_[dr.slot_id];
+                if (sl.phase != SlotPhase::Empty) {
+                    finalize_slot_locked(sl, FinishReason::Error, /*emit_terminal_callback=*/true,
+                                         callbacks, complete_callbacks);
+                    ++summary.requests_completed;
+                }
             }
         }
     }
@@ -1835,6 +2096,47 @@ StepSummary ContinuousBatchScheduler::step() {
     std::vector<DeferredCompleteCallback> complete_callbacks;
     std::vector<DeferredDecisionCallback> decision_callbacks;
 
+    // A throwing backend fails only the slots it was working on. Everything after it still runs, so
+    // no HTTP thread is left waiting for a terminal callback.
+    auto fail_slots = [&](const std::vector<uint32_t>& slot_ids, const std::vector<uint64_t>& request_ids) {
+        for (size_t i = 0; i < slot_ids.size(); ++i) {
+            Slot& sl = slots_[slot_ids[i]];
+            if (sl.phase == SlotPhase::Empty || sl.request_id != request_ids[i]) continue; // Already finalized
+            finalize_slot_locked(sl, FinishReason::Error, /*emit_terminal_callback=*/true,
+                                 callbacks, complete_callbacks);
+            ++summary.requests_completed;
+        }
+        summary.did_work = true;
+    };
+    auto prefill_guarded = [&](uint32_t slot_id, bool has_interactive_decoder, bool has_any_decoder) {
+        const uint64_t request_id = slots_[slot_id].request_id;
+        try {
+            run_prefill_step(slot_id, has_interactive_decoder, has_any_decoder,
+                             summary, callbacks, complete_callbacks, decision_callbacks);
+        } catch (...) {
+            log_current_exception("prefill failed for request " + std::to_string(request_id));
+            fail_slots({slot_id}, {request_id});
+        }
+    };
+    auto decode_guarded = [&](const std::vector<uint32_t>& slot_ids, bool allow_burst) {
+        std::vector<uint64_t> request_ids;
+        request_ids.reserve(slot_ids.size());
+        for (uint32_t sid : slot_ids) request_ids.push_back(slots_[sid].request_id);
+        try {
+            run_decode_batch_step(slot_ids, allow_burst, summary, callbacks, complete_callbacks);
+        } catch (...) {
+            log_current_exception("decode batch of " + std::to_string(slot_ids.size()) + " slot(s) failed");
+            fail_slots(slot_ids, request_ids);
+        }
+    };
+    auto admit_guarded = [&]() {
+        try {
+            admit_pending_locked(summary, callbacks, admit_callbacks, complete_callbacks);
+        } catch (...) {
+            log_current_exception("request admission failed");
+        }
+    };
+
     {
         std::lock_guard<std::mutex> step_lk(step_mu_);
 
@@ -1849,7 +2151,7 @@ StepSummary ContinuousBatchScheduler::step() {
         }
 
         // 2. Admit waiting requests into free slots (priority-ordered, PrefixCache match + GDN restore)
-        admit_pending_locked(callbacks, admit_callbacks, complete_callbacks);
+        admit_guarded();
 
         // Honor any cancellation that arrived concurrently during admission before running GPU work
         apply_pending_cancels_locked();
@@ -1922,8 +2224,7 @@ StepSummary ContinuousBatchScheduler::step() {
                 }
                 prefill_rr_cursor_ = (chosen + 1u) % config_.max_slots;
 
-                run_prefill_step(chosen, has_interactive_decoder, !decoding.empty(),
-                                 summary, callbacks, complete_callbacks, decision_callbacks);
+                prefill_guarded(chosen, has_interactive_decoder, !decoding.empty());
                 if (summary.did_work) {
                     consecutive_decode_steps_ = 0;
                 } else if (!decoding.empty()) {
@@ -1947,13 +2248,15 @@ StepSummary ContinuousBatchScheduler::step() {
                 });
 
                 const ModelProfile batch_profile = slots_[decoding[0]].profile;
+                const uint8_t batch_variant = slots_[decoding[0]].exec_variant;
                 std::vector<uint32_t> packed;
                 packed.reserve(decoding.size());
                 uint32_t budget_used = 0;
                 bool speculative = false;
                 uint32_t first_other_profile_sid = UINT32_MAX;
                 for (uint32_t sid : decoding) {
-                    if (slots_[sid].profile != batch_profile) {
+                    if (slots_[sid].profile != batch_profile ||
+                        slots_[sid].exec_variant != batch_variant) {
                         if (first_other_profile_sid == UINT32_MAX) {
                             first_other_profile_sid = sid;
                         }
@@ -1994,7 +2297,7 @@ StepSummary ContinuousBatchScheduler::step() {
                 ++consecutive_decode_steps_;
 
                 const bool allow_burst = prefilling.empty() && decoding.size() == 1u && !slots_[packed[0]].apply_logit_mask;
-                run_decode_batch_step(packed, allow_burst, summary, callbacks, complete_callbacks);
+                decode_guarded(packed, allow_burst);
             }
 
             // A full KV pool can block every slot indefinitely. Count only pages
@@ -2066,39 +2369,42 @@ StepSummary ContinuousBatchScheduler::step() {
                 } else if (cheapest && prefilling.size() + decoding.size() > 1) {
                     // A lower-priority slot or a different profile may still fit.
                     if (cheapest->phase == SlotPhase::Prefilling) {
-                        run_prefill_step(cheapest->slot_id, has_interactive_decoder, !decoding.empty(),
-                                         summary, callbacks, complete_callbacks, decision_callbacks);
+                        prefill_guarded(cheapest->slot_id, has_interactive_decoder, !decoding.empty());
                         if (summary.did_work) consecutive_decode_steps_ = 0;
                     } else {
-                        run_decode_batch_step({cheapest->slot_id}, false, summary, callbacks, complete_callbacks);
+                        decode_guarded({cheapest->slot_id}, false);
                     }
                 }
             }
 
             // Try admitting newly queued requests immediately if any slot finished on this step
             if (summary.requests_completed > 0) {
-                admit_pending_locked(callbacks, admit_callbacks, complete_callbacks);
+                admit_guarded();
             }
         }
 
         // Publish fresh lock-free-readable metrics & slot snapshots under microsecond ctrl_mu_
-        publish_state_locked();
+        try {
+            publish_state_locked();
+        } catch (...) {
+            log_current_exception("publishing scheduler state failed");
+        }
     }
 
     // Fire callbacks outside ALL mutexes so user callbacks may inspect/cancel/submit safely!
     // Fire complete_callbacks strictly BEFORE callbacks (on_delta(..., finished=true)) so any
     // consumer waking up on finished=true is guaranteed to observe released completion stats.
     for (auto& acb : admit_callbacks) {
-        if (acb.cb) acb.cb(acb.prefix_matched_tokens, acb.hit_l1, acb.hit_l2);
+        if (acb.cb) fire_callback([&] { acb.cb(acb.prefix_matched_tokens, acb.hit_l1, acb.hit_l2); });
     }
     for (auto& dcb : decision_callbacks) {
-        if (dcb.cb) dcb.cb(std::move(dcb.logits), dcb.cached_tokens, dcb.label_mass);
+        if (dcb.cb) fire_callback([&] { dcb.cb(std::move(dcb.logits), dcb.cached_tokens, dcb.label_mass); });
     }
     for (auto& ccb : complete_callbacks) {
-        if (ccb.cb) ccb.cb(ccb.stats);
+        if (ccb.cb) fire_callback([&] { ccb.cb(ccb.stats); });
     }
     for (auto& cb : callbacks) {
-        if (cb.cb) cb.cb(cb.token_id, cb.finished, cb.reason);
+        if (cb.cb) fire_callback([&] { cb.cb(cb.token_id, cb.finished, cb.reason); });
     }
 
     return summary;

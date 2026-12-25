@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <iomanip>
 #include <mutex>
 #include <sstream>
 
@@ -51,11 +52,35 @@ const char* format_iso_timestamp(char (&buf)[32]) noexcept {
     return buf;
 }
 
+static std::string escape_log_field(std::string_view field) {
+    constexpr char hex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(field.size());
+    for (unsigned char c : field) {
+        switch (c) {
+            case '\r': out += "\\r"; break;
+            case '\n': out += "\\n"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20 || c == 0x7f) {
+                    out += "\\x";
+                    out += hex[c >> 4];
+                    out += hex[c & 15];
+                } else {
+                    out += static_cast<char>(c);
+                }
+        }
+    }
+    return out;
+}
+
 struct Logger::Impl {
     mutable std::mutex mu;
     LogConfig cfg;
     FILE* file_fp = nullptr;
     uint64_t current_file_bytes = 0;
+    std::chrono::steady_clock::time_point last_open_attempt{};
+    bool has_failed_open = false;
 
     ~Impl() {
         if (file_fp) {
@@ -85,7 +110,20 @@ struct Logger::Impl {
         if (file_fp) {
             auto sz = std::filesystem::file_size(cfg.log_file, ec);
             current_file_bytes = ec ? 0 : static_cast<uint64_t>(sz);
+            has_failed_open = false;
+        } else {
+            has_failed_open = true;
+            last_open_attempt = std::chrono::steady_clock::now();
         }
+    }
+
+    void maybe_reopen_file_locked() {
+        if (file_fp || cfg.log_file.empty()) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (has_failed_open && (now - last_open_attempt) < std::chrono::seconds(5)) {
+            return;
+        }
+        open_file_locked();
     }
 
     void rotate_if_needed_locked(size_t incoming_bytes) {
@@ -119,16 +157,27 @@ struct Logger::Impl {
     }
 
     void write_line_locked(std::string_view line) {
+        maybe_reopen_file_locked();
+        rotate_if_needed_locked(line.size());
+        bool wrote_stderr = false;
         if (cfg.also_stderr || !file_fp) {
             std::fwrite(line.data(), 1, line.size(), stderr);
             std::fflush(stderr);
+            wrote_stderr = true;
         }
         if (file_fp) {
-            rotate_if_needed_locked(line.size());
-            if (file_fp) {
-                std::fwrite(line.data(), 1, line.size(), file_fp);
-                std::fflush(file_fp);
+            const size_t n = std::fwrite(line.data(), 1, line.size(), file_fp);
+            const bool flush_ok = (n == line.size()) && (std::fflush(file_fp) == 0);
+            if (flush_ok) {
                 current_file_bytes += line.size();
+            } else {
+                close_file_locked();
+                has_failed_open = true;
+                last_open_attempt = std::chrono::steady_clock::now();
+                if (!wrote_stderr) {
+                    std::fwrite(line.data(), 1, line.size(), stderr);
+                    std::fflush(stderr);
+                }
             }
         }
     }
@@ -180,10 +229,10 @@ void Logger::log(LogLevel lvl, std::string_view component, std::string_view mess
         line.append(" [");
         line.append(log_level_name(lvl));
         line.append("] [");
-        line.append(component);
+        line.append(escape_log_field(component));
         line.append("] ");
-        line.append(message);
-        if (line.empty() || line.back() != '\n') line.push_back('\n');
+        line.append(escape_log_field(message));
+        line.push_back('\n');
     }
     impl_->write_line_locked(line);
 }
@@ -223,31 +272,25 @@ void Logger::log_access(const AccessLogEntry& e) {
         line = obj.dump(-1);
         line.push_back('\n');
     } else {
-        char buf[640];
-        if (!e.request_id.empty() || !e.model.empty() ||
-            e.prompt_tokens > 0 || e.completion_tokens > 0 || e.cached_tokens > 0) {
-            std::snprintf(buf, sizeof(buf),
-                          "%s [%s] [http] %s %s -> %d | req=%s model=%s stream=%d %.1fms prompt=%u cached=%u gen=%u%s%s%s%s\n",
-                          ts, log_level_name(lvl), e.method.c_str(), e.path.c_str(), e.status,
-                          e.request_id.empty() ? "-" : e.request_id.c_str(),
-                          e.model.empty() ? "-" : e.model.c_str(),
-                          e.stream ? 1 : 0, e.elapsed_ms,
-                          e.prompt_tokens, e.cached_tokens, e.completion_tokens,
-                          e.detail.empty() ? "" : " ",
-                          e.detail.c_str(),
-                          e.error.empty() ? "" : " err=",
-                          e.error.c_str());
-        } else {
-            std::snprintf(buf, sizeof(buf),
-                          "%s [%s] [http] %s %s -> %d | %.1fms%s%s%s%s\n",
-                          ts, log_level_name(lvl), e.method.c_str(), e.path.c_str(), e.status,
-                          e.elapsed_ms,
-                          e.detail.empty() ? "" : " ",
-                          e.detail.c_str(),
-                          e.error.empty() ? "" : " err=",
-                          e.error.c_str());
+        std::ostringstream out;
+        out << ts << " [" << log_level_name(lvl) << "] [http] " << escape_log_field(e.method)
+            << ' ' << escape_log_field(e.path) << " -> " << e.status << " | ";
+        const bool verbose = !e.request_id.empty() || !e.model.empty() ||
+                             e.prompt_tokens || e.completion_tokens || e.cached_tokens;
+        if (verbose) {
+            out << "req=" << (e.request_id.empty() ? "-" : escape_log_field(e.request_id))
+                << " model=" << (e.model.empty() ? "-" : escape_log_field(e.model))
+                << " stream=" << e.stream << ' ';
         }
-        line.assign(buf);
+        out << std::fixed << std::setprecision(1) << e.elapsed_ms << "ms";
+        if (verbose) {
+            out << " prompt=" << e.prompt_tokens << " cached=" << e.cached_tokens
+                << " gen=" << e.completion_tokens;
+        }
+        if (!e.detail.empty()) out << ' ' << escape_log_field(e.detail);
+        if (!e.error.empty()) out << " err=" << escape_log_field(e.error);
+        out << '\n';
+        line = out.str();
     }
     impl_->write_line_locked(line);
 }

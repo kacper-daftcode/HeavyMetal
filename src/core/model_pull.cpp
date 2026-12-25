@@ -591,6 +591,7 @@ void upsert_model_in_config(
 
     const DiscoveredModel dm = inspect_hmq_dir(installed_dir);
     const bool is_bailing = (dm.model_type == "bailing_moe_v3");
+    const bool is_dory2 = (dm.model_type == "dory2");
 
     ModelEntryConfig* existing = nullptr;
     for (auto& m : cfg.models) {
@@ -602,7 +603,7 @@ void upsert_model_in_config(
 
     if (existing) {
         existing->path = installed_dir;
-        if (is_bailing) {
+        if (is_bailing || is_dory2) {
             existing->enable_lite = false;
             existing->mtp3_enabled = false;
         } else if (lite_only && ends_with(model_id, "-lite")) {
@@ -617,6 +618,19 @@ void upsert_model_in_config(
             entry.enable_lite = false;
             entry.mtp3_enabled = false;
             entry.max_seq_len = 131072;
+        } else if (is_dory2) {
+            entry.enable_lite = false;
+            entry.mtp3_enabled = false;
+            entry.num_loops = 2;
+            entry.max_loops = 4;
+            entry.recurrent_kv_cache_mode = "per_loop";
+            entry.kv_quant = "q8_0";
+            entry.effort_scales_loops = true;
+            entry.loop_draft = true;
+            entry.draft_loops = 1;
+            entry.loop_draft_k = 3;
+            entry.max_seq_len = 262144;
+            entry.cache_dir = cfg.cache_dir.parent_path() / "kv_l2_dory2_4b_q8";
         } else {
             entry.enable_lite = !(lite_only && ends_with(model_id, "-lite"));
             entry.mtp3_enabled = true;
@@ -1285,6 +1299,27 @@ const std::vector<BuiltinModelAlias>& builtin_model_aliases() {
             "qwen4-35b-a3b-3b",
             false,
             "Qwen4-35B-A3B 3b Low-RAM (RHT-64 Lloyd-Max 3-bit + 4b PLE + CPU embed, 15.6 GiB GPU / 26.7 GiB disk)"
+        },
+        {
+            "dory2",
+            "thepiratelab/Dory2.0-4B-HMQ",
+            "dory2-4b",
+            false,
+            "Dory2.0-4B (Calibrated HMQ ABI v2 5b6b + RHT-128 LM5 + BLAKE3, 3.36 GiB)"
+        },
+        {
+            "dory2-4b",
+            "thepiratelab/Dory2.0-4B-HMQ",
+            "dory2-4b",
+            false,
+            "Dory2.0-4B (Calibrated HMQ ABI v2 5b6b + RHT-128 LM5 + BLAKE3, 3.36 GiB)"
+        },
+        {
+            "dory2-5b6b",
+            "thepiratelab/Dory2.0-4B-HMQ",
+            "dory2-4b",
+            false,
+            "Dory2.0-4B (Calibrated HMQ ABI v2 5b6b + RHT-128 LM5 + BLAKE3, 3.36 GiB)"
         },
     };
     return kAliases;

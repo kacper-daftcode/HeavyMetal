@@ -1192,6 +1192,17 @@ GenerateStats BailingEngine::generate(
     uint32_t matched_pages = 0;
     Hash256 parent_hash = Hash256::zero();
 
+    // Return cached and fresh pages to the PrefixCache on every exit, including exceptions.
+    struct PageGuard {
+        Impl& impl;
+        ~PageGuard() {
+            try {
+                impl.release_owned_cache_pages();
+            } catch (...) {
+            }
+        }
+    } page_guard{*impl_};
+
     // 1. Optional 2-tier PrefixCache lookup
     if (impl_->prefix_cache) {
         // Reserve at least 1 token so we always get logits for next token
@@ -1199,17 +1210,50 @@ GenerateStats BailingEngine::generate(
         if (searchable >= kBailingKvPageTokens) {
             auto match = impl_->prefix_cache->match_prefix(
                 std::span<const int32_t>(prompt_ids.data(), searchable));
+            // page_guard owns the matched pages from here on.
+            impl_->held_cached_pages = std::move(match.kv_page_ids);
+            stats.prefix_restore_ms = match.restore_ms;
+
+            bool restored = false;
             if (match.matched_tokens > 0 && match.anchor_state) {
-                stats.cached_prefix_tokens = match.matched_tokens;
-                stats.prefix_restore_ms = match.restore_ms;
-                impl_->held_cached_pages = match.kv_page_ids;
-                matched_tokens = match.matched_tokens;
-                matched_pages = static_cast<uint32_t>(match.kv_page_ids.size());
-                for (uint32_t i = 0; i < matched_pages; ++i) {
-                    impl_->host_page_table[i] = static_cast<int32_t>(match.kv_page_ids[i]);
+                const size_t n_pages = impl_->held_cached_pages.size();
+                KdaAnchorHeader hdr{};
+                if (match.anchor_state->size() >= sizeof(hdr)) {
+                    std::memcpy(&hdr, match.anchor_state->data(), sizeof(hdr));
                 }
-                restore_kda_state(*match.anchor_state);
+                auto pages_valid = [&](const std::vector<uint32_t>& ids, const std::vector<uint32_t>* existing) {
+                    std::unordered_set<uint32_t> seen;
+                    if (existing) seen.insert(existing->begin(), existing->end());
+                    for (uint32_t pid : ids) {
+                        if (pid >= impl_->kv_pool_pages) return false;
+                        if (!seen.insert(pid).second) return false;
+                    }
+                    return true;
+                };
+                if (hdr.seq_len == match.matched_tokens &&
+                    match.matched_tokens <= impl_->max_seq_len &&
+                    n_pages <= impl_->host_page_table.size() &&
+                    size_t(match.matched_tokens) == n_pages * kBailingKvPageTokens &&
+                    pages_valid(impl_->held_cached_pages, nullptr)) {
+                    try {
+                        restore_kda_state(*match.anchor_state); // Validates before it writes
+                        restored = true;
+                    } catch (const std::exception&) {
+                        restored = false;
+                    }
+                }
+            }
+            if (restored) {
+                stats.cached_prefix_tokens = match.matched_tokens;
+                matched_tokens = match.matched_tokens;
+                matched_pages = static_cast<uint32_t>(impl_->held_cached_pages.size());
+                for (uint32_t i = 0; i < matched_pages; ++i) {
+                    impl_->host_page_table[i] = static_cast<int32_t>(impl_->held_cached_pages[i]);
+                }
                 parent_hash = match.matched_page_hash;
+            } else {
+                // Prefill from scratch; the state is still clean from reset_state() above.
+                impl_->release_owned_cache_pages();
             }
         }
         // Allocate fresh physical pages for remaining prompt + generation budget
@@ -1218,8 +1262,16 @@ GenerateStats BailingEngine::generate(
             const uint32_t fresh_pages = total_pages_needed - matched_pages;
             impl_->allocated_fresh_pages = impl_->prefix_cache->allocate_pages(fresh_pages);
             if (impl_->allocated_fresh_pages.size() != fresh_pages) {
-                impl_->release_owned_cache_pages();
                 throw std::runtime_error("BailingEngine::generate: insufficient free KV pages");
+            }
+            {
+                std::unordered_set<uint32_t> used_pages(
+                    impl_->held_cached_pages.begin(), impl_->held_cached_pages.end());
+                for (uint32_t pid : impl_->allocated_fresh_pages) {
+                    if (pid >= impl_->kv_pool_pages || !used_pages.insert(pid).second) {
+                        throw std::runtime_error("BailingEngine::generate: invalid or duplicate KV page id");
+                    }
+                }
             }
             for (size_t i = 0; i < impl_->allocated_fresh_pages.size(); ++i) {
                 impl_->host_page_table[matched_pages + i] =
@@ -1484,8 +1536,6 @@ GenerateStats BailingEngine::generate(
     }
     const auto t_dec1 = std::chrono::steady_clock::now();
     stats.decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
-
-    impl_->release_owned_cache_pages();
     return stats;
 }
 
