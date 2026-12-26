@@ -78,6 +78,15 @@ Hash256 compute_dory2_root_hash(uint8_t num_loops,
                                 std::string_view kv_mode,
                                 std::string_view kv_quant = "bf16") noexcept;
 
+// 6. NemoChonk (Mistral 5 Nano 95B-A7B) domain root hash isolating prefix trees &
+//    GDP/conv anchors across (model_id, kv_quant, arch_version):
+//    BLAKE3("HM_NEMOCHONK_PREFIX_V1" || kv_quant_code || len(model_id) || model_id)
+//    kv_quant_code: 0 = bf16, 1 = q8_0_g64, 2 = trellis4b
+Hash256 compute_nemochonk_root_hash(std::string_view model_id,
+                                    uint8_t kv_quant_code) noexcept;
+Hash256 compute_nemochonk_root_hash(std::string_view model_id,
+                                    std::string_view kv_quant = "q8_0") noexcept;
+
 // Zero-copy storage bridge keeping PrefixCache 100% pure C++20 in hm_core while
 // reading/writing directly to Metal 4.1 unified-memory TrellisKvPool MTLBuffer slots.
 class KvPageStorageAdapter {

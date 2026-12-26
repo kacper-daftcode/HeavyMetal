@@ -132,7 +132,7 @@ struct ChatCompletionRequest {
         return force_empty_think || (max_thinking_tokens.has_value() && *max_thinking_tokens == 0u);
     }
 
-    // Build a ChatTemplateRequest ready for Qwen4ChatRenderer::render_tokens().
+    // Build a ChatTemplateRequest ready for Qwen4 / Dory2 / Mistral5 ChatRenderer::render_tokens().
     ChatTemplateRequest to_chat_template_request(bool add_generation_prompt = true) const {
         ChatTemplateRequest r;
         r.messages = messages;
@@ -144,6 +144,9 @@ struct ChatCompletionRequest {
         r.preserve_thinking = preserve_thinking;
         r.medium_effort = medium_effort;
         r.truncate_history_thinking = truncate_history_thinking;
+        if (!response_format.is_null()) {
+            r.response_format = response_format;
+        }
         r.allow_local_file_images = allow_local_file_images;
         r.max_local_image_bytes = max_local_image_bytes;
         return r;
@@ -211,6 +214,20 @@ public:
     virtual bool uses_bailing_tool_format() const noexcept { return false; }
     virtual bool uses_bailing_tool_format_for_model(const std::string& /*model*/) const noexcept {
         return uses_bailing_tool_format();
+    }
+    // Mistral 5 (`nemochonk`) uses [THINK]/[/THINK] & [TOOL_CALLS]name[ARGS]{...} with
+    // reasoning_effort in ("low", "high", "max").
+    virtual bool uses_mistral5_format() const noexcept { return false; }
+    virtual bool uses_mistral5_format_for_model(const std::string& model) {
+        if (uses_mistral5_format()) return true;
+        const std::string target = model.empty() ? model_id() : model;
+        for (const auto& st : model_statuses()) {
+            if (st.id == target ||
+                std::find(st.aliases.begin(), st.aliases.end(), target) != st.aliases.end()) {
+                return st.arch == "nemochonk";
+            }
+        }
+        return false;
     }
     // Dory 2.0 accepts reasoning_effort="medium" (efficient thinking); Qwen4 strictly rejects it.
     virtual bool supports_medium_effort() const noexcept { return false; }

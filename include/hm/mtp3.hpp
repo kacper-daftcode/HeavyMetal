@@ -135,6 +135,7 @@ inline FilteredDistribution build_filtered_distribution(
                                 (p.presence_penalty != 0.0f || p.repetition_penalty != 1.0f));
     const bool use_topk = (p.top_k > 0 && static_cast<size_t>(p.top_k) < vocab_size);
     const bool use_topp = (p.top_p > 0.0f && p.top_p < 1.0f);
+    const bool use_minp = (p.min_p > 0.0f);
     const float neg_inf = -std::numeric_limits<float>::infinity();
 
     auto safe_logit = [&](size_t i) noexcept -> float {
@@ -145,13 +146,24 @@ inline FilteredDistribution build_filtered_distribution(
         return std::isnan(raw) ? neg_inf : raw;
     };
 
-    // Pure temperature softmax without top-k / top-p truncation: single O(V) pass
+    // Pure temperature softmax (with optional min_p) without top-k / top-p truncation: single O(V) pass
     if (!use_topk && !use_topp) {
         float max_l = neg_inf;
+        size_t max_idx = 0;
         for (size_t i = 0; i < vocab_size; ++i) {
             const float v = safe_logit(i);
-            if (v > max_l) max_l = v;
+            if (v > max_l || (v == max_l && id_map != nullptr && id_map[i] < id_map[max_idx])) {
+                max_l = v;
+                max_idx = i;
+            }
         }
+        if (use_minp && p.min_p >= 1.0f) {
+            dist.dense = false;
+            dist.ids = {id_map ? id_map[max_idx] : static_cast<int32_t>(max_idx)};
+            dist.probs = {1.0};
+            return dist;
+        }
+        const double minp_thresh = use_minp ? static_cast<double>(p.min_p) : 0.0;
         if (id_map != nullptr) {
             dist.dense = false;
             dist.ids.resize(vocab_size);
@@ -160,9 +172,10 @@ inline FilteredDistribution build_filtered_distribution(
             if (std::isfinite(max_l)) {
                 for (size_t i = 0; i < vocab_size; ++i) {
                     const float v = safe_logit(i);
-                    const double pr = std::isfinite(v)
-                                          ? std::exp((static_cast<double>(v) - static_cast<double>(max_l)) * inv_temp)
-                                          : 0.0;
+                    double pr = std::isfinite(v)
+                                    ? std::exp((static_cast<double>(v) - static_cast<double>(max_l)) * inv_temp)
+                                    : 0.0;
+                    if (use_minp && i != max_idx && pr < minp_thresh) pr = 0.0;
                     dist.ids[i] = id_map[i];
                     dist.probs[i] = pr;
                     sum += pr;
@@ -185,9 +198,10 @@ inline FilteredDistribution build_filtered_distribution(
         if (std::isfinite(max_l)) {
             for (size_t i = 0; i < vocab_size; ++i) {
                 const float v = safe_logit(i);
-                const double pr = std::isfinite(v)
-                                      ? std::exp((static_cast<double>(v) - static_cast<double>(max_l)) * inv_temp)
-                                      : 0.0;
+                double pr = std::isfinite(v)
+                                ? std::exp((static_cast<double>(v) - static_cast<double>(max_l)) * inv_temp)
+                                : 0.0;
+                if (use_minp && i != max_idx && pr < minp_thresh) pr = 0.0;
                 dist.dense_probs[i] = pr;
                 sum += pr;
             }
@@ -261,9 +275,29 @@ inline FilteredDistribution build_filtered_distribution(
     }
 
     size_t keep = probs.size();
+    if (use_minp) {
+        if (p.min_p >= 1.0f) {
+            keep = 1;
+        } else {
+            const double min_thresh = static_cast<double>(p.min_p) * probs[0];
+            size_t k_minp = 1;
+            while (k_minp < keep && probs[k_minp] >= min_thresh) {
+                ++k_minp;
+            }
+            keep = k_minp;
+        }
+        if (use_topp && keep > 1) {
+            double minp_sum = 0.0;
+            for (size_t i = 0; i < keep; ++i) minp_sum += probs[i];
+            if (minp_sum > 0.0 && std::isfinite(minp_sum)) {
+                const double inv_minp = 1.0 / minp_sum;
+                for (size_t i = 0; i < keep; ++i) probs[i] *= inv_minp;
+            }
+        }
+    }
     if (use_topp) {
         double cum = 0.0;
-        for (size_t i = 0; i < probs.size(); ++i) {
+        for (size_t i = 0; i < keep; ++i) {
             cum += probs[i];
             if (cum >= static_cast<double>(p.top_p)) {
                 keep = i + 1;
@@ -301,6 +335,7 @@ inline FilteredDistribution build_filtered_distribution_from_topk(
 
     const double inv_temp = 1.0 / static_cast<double>(std::max(p.temperature, 1e-6f));
     const bool use_topp = (p.top_p > 0.0f && p.top_p < 1.0f);
+    const bool use_minp = (p.min_p > 0.0f);
     const double max_l = static_cast<double>(raw_logits[0]);
 
     double probs[64];
@@ -325,9 +360,29 @@ inline FilteredDistribution build_filtered_distribution_from_topk(
     }
 
     size_t keep = n;
+    if (use_minp) {
+        if (p.min_p >= 1.0f) {
+            keep = 1;
+        } else {
+            const double min_thresh = static_cast<double>(p.min_p) * probs[0];
+            size_t k_minp = 1;
+            while (k_minp < keep && probs[k_minp] >= min_thresh) {
+                ++k_minp;
+            }
+            keep = k_minp;
+        }
+        if (use_topp && keep > 1) {
+            double minp_sum = 0.0;
+            for (size_t i = 0; i < keep; ++i) minp_sum += probs[i];
+            if (minp_sum > 0.0 && std::isfinite(minp_sum)) {
+                const double inv_minp = 1.0 / minp_sum;
+                for (size_t i = 0; i < keep; ++i) probs[i] *= inv_minp;
+            }
+        }
+    }
     if (use_topp) {
         double cum = 0.0;
-        for (size_t i = 0; i < n; ++i) {
+        for (size_t i = 0; i < keep; ++i) {
             cum += probs[i];
             if (cum >= static_cast<double>(p.top_p)) {
                 keep = i + 1;

@@ -1,6 +1,7 @@
 #include "hm/converter.hpp"
 #include "hm/hmq_format.hpp"
 #include "hm/json.hpp"
+#include "hm/model_spec.hpp"
 #include "hm/quant_spec.hpp"
 
 #include <cmath>
@@ -740,6 +741,336 @@ static void test_dory5b6b_quant_primitives() {
     }
 }
 
+static void test_nemochonk_mxfp4_and_plan() {
+    // 1. E8M0 scale decoding exactness
+    HM_ASSERT(hm::e8m0_to_float(0u) == std::ldexp(1.0f, -127));
+    HM_ASSERT(hm::e8m0_to_float(1u) == std::ldexp(1.0f, -126));
+    HM_ASSERT(hm::e8m0_to_float(127u) == 1.0f);
+    HM_ASSERT(hm::e8m0_to_float(128u) == 2.0f);
+    HM_ASSERT(hm::e8m0_to_float(254u) == std::ldexp(1.0f, 127));
+    HM_ASSERT(std::isnan(hm::e8m0_to_float(255u)));
+
+    // 2. Bit-exact MXFP4_G32 <-> MXFP4_G32_T transpose at exact expert w2 dimensions [768, 4096]
+    {
+        constexpr size_t N = 768;
+        constexpr size_t K = 4096;
+        constexpr size_t Q_BYTES = (N * K) / 2u;
+        constexpr size_t S_BYTES = (N * K) / hm::kMxfp4GroupSize;
+
+        std::mt19937 rng(20261226);
+        std::vector<uint8_t> src_q(Q_BYTES), src_s(S_BYTES);
+        for (size_t i = 0; i < Q_BYTES; ++i) src_q[i] = static_cast<uint8_t>(rng() & 0xFFu);
+        for (size_t i = 0; i < S_BYTES; ++i) src_s[i] = static_cast<uint8_t>(rng() % 255u); // 0..254 (no NaN)
+
+        std::vector<uint8_t> t_q(Q_BYTES, 0), t_s(S_BYTES, 0);
+        std::vector<uint8_t> rt_q(Q_BYTES, 0), rt_s(S_BYTES, 0);
+        hm::transpose_mxfp4_g32_to_t(src_q.data(), src_s.data(), N, K, t_q.data(), t_s.data());
+        hm::transpose_mxfp4_g32_t_to_rowmajor(t_q.data(), t_s.data(), N, K, rt_q.data(), rt_s.data());
+        HM_ASSERT(rt_q == src_q);
+        HM_ASSERT(rt_s == src_s);
+
+        std::vector<float> ref_f32(N * K), t_f32(N * K);
+        hm::dequantize_mxfp4_g32_matrix(src_q.data(), src_s.data(), N, K, ref_f32.data());
+        hm::dequantize_mxfp4_g32_t_matrix(t_q.data(), t_s.data(), N, K, t_f32.data());
+        for (size_t i = 0; i < N * K; ++i) {
+            // Exact IEEE-754 bit equality (including -0.0f vs +0.0f!)
+            HM_ASSERT(std::bit_cast<uint32_t>(ref_f32[i]) == std::bit_cast<uint32_t>(t_f32[i]));
+        }
+    }
+
+    // 3. Storage byte formulas for MXFP4_G32 & MXFP4_G32_T
+    {
+        uint64_t d1 = 0, s1 = 0, d2 = 0, s2 = 0;
+        hm::compute_tensor_storage_bytes(hm::DType::MXFP4_G32, {512, 4096, 768}, d1, s1);
+        hm::compute_tensor_storage_bytes(hm::DType::MXFP4_G32_T, {512, 768, 4096}, d2, s2);
+        HM_ASSERT(d1 == 512ULL * 4096ULL * 384ULL);
+        HM_ASSERT(s1 == 512ULL * 4096ULL * 24ULL);
+        HM_ASSERT(d2 == 512ULL * 4096ULL * 384ULL);
+        HM_ASSERT(s2 == 512ULL * 128ULL * 768ULL);
+    }
+
+    // 4. Deterministic non-zero nemochonk_rht128_seed distinctness
+    {
+        const hm::NemoChonkRhtSite sites[7] = {
+            hm::NemoChonkRhtSite::MixerIn,
+            hm::NemoChonkRhtSite::MixerOut,
+            hm::NemoChonkRhtSite::IdxQIn,
+            hm::NemoChonkRhtSite::FfnIn,
+            hm::NemoChonkRhtSite::ShortcutIn,
+            hm::NemoChonkRhtSite::LatentUpIn,
+            hm::NemoChonkRhtSite::MtpLinearIn,
+        };
+        for (int b = 0; b <= hm::kNemoChonkMtpBlockIdx; ++b) {
+            uint32_t seeds[7];
+            for (int i = 0; i < 7; ++i) {
+                seeds[i] = hm::nemochonk_rht128_seed(b, sites[i]);
+                HM_ASSERT(seeds[i] != 0u);
+                HM_ASSERT(seeds[i] == hm::nemochonk_rht128_seed(b, sites[i]));
+            }
+            for (int i = 0; i < 7; ++i) {
+                for (int j = i + 1; j < 7; ++j) {
+                    HM_ASSERT(seeds[i] != seeds[j]);
+                }
+            }
+        }
+    }
+
+    // 5. Full synthetic 60,861-tensor NemoChonk conversion plan verification (bf16 & 5b6b)
+    {
+        hm::NemoChonkConfig nc;
+        nc.rebuild_blocks_from_pattern();
+        HM_ASSERT(nc.n_sublayers == 72);
+        HM_ASSERT(nc.n_blocks == 40);
+        int cnt_gdp = 0, cnt_dsa = 0, cnt_dense = 0, cnt_moe = 0;
+        for (int b = 0; b < nc.n_blocks; ++b) {
+            if (nc.is_gdp_block(b)) ++cnt_gdp;
+            if (nc.is_dsa_block(b)) ++cnt_dsa;
+            if (nc.is_dense_ffn_block(b)) ++cnt_dense;
+            if (nc.is_moe_block(b)) ++cnt_moe;
+        }
+        HM_ASSERT(cnt_gdp == 32 && cnt_dsa == 8 && cnt_dense == 4 && cnt_moe == 28);
+
+        std::unordered_map<std::string, hm::SourceTensorMeta> src;
+        src.reserve(61000);
+        auto add_src = [&](const std::string& name, hm::DType dt, std::vector<int64_t> sh) {
+            src.emplace(name, hm::SourceTensorMeta{name, dt, std::move(sh)});
+        };
+
+        for (int b = 0; b < nc.n_blocks; ++b) {
+            const std::string mp = "layers." + std::to_string(nc.block_mixer_sublayer[static_cast<size_t>(b)]);
+            add_src(mp + ".attention_norm.weight", hm::DType::BF16, {3072});
+            add_src(mp + ".attention_connection.reader.read_logit", hm::DType::BF16, {3});
+            add_src(mp + ".attention_connection.writer.write_logit", hm::DType::BF16, {3});
+            add_src(mp + ".attention_connection.writer.discount.retention_logit", hm::DType::BF16, {3});
+            if (nc.is_gdp_block(b)) {
+                add_src(mp + ".attention.wq.weight", hm::DType::BF16, {3072, 3072});
+                add_src(mp + ".attention.wk.weight", hm::DType::BF16, {9216, 3072});
+                add_src(mp + ".attention.wv.weight", hm::DType::BF16, {4608, 3072});
+                add_src(mp + ".attention.wo_gate.weight", hm::DType::BF16, {1536, 3072});
+                add_src(mp + ".attention.w_decay.weight", hm::DType::BF16, {24, 3072});
+                add_src(mp + ".attention.w_beta.weight", hm::DType::BF16, {72, 3072});
+                add_src(mp + ".attention.q_conv1d.weight", hm::DType::BF16, {3072, 4});
+                add_src(mp + ".attention.k_conv1d.weight", hm::DType::BF16, {9216, 4});
+                add_src(mp + ".attention.v_conv1d.weight", hm::DType::BF16, {4608, 4});
+                add_src(mp + ".attention.decay.A_log", hm::DType::BF16, {24});
+                add_src(mp + ".attention.decay.dt_bias", hm::DType::BF16, {24});
+                add_src(mp + ".attention.o_norm.weight", hm::DType::BF16, {1536});
+                add_src(mp + ".attention.wo.weight", hm::DType::BF16, {3072, 1536});
+            } else {
+                add_src(mp + ".attention.wq.weight", hm::DType::BF16, {4096, 3072});
+                add_src(mp + ".attention.wk.weight", hm::DType::BF16, {256, 3072});
+                add_src(mp + ".attention.wv.weight", hm::DType::BF16, {256, 3072});
+                add_src(mp + ".attention.wo.weight", hm::DType::BF16, {3072, 4096});
+                add_src(mp + ".attention.wq.qscale_weight", hm::DType::FP32, {4096, 96});
+                add_src(mp + ".attention.wk.qscale_weight", hm::DType::FP32, {256, 96});
+                add_src(mp + ".attention.wv.qscale_weight", hm::DType::FP32, {256, 96});
+                add_src(mp + ".attention.wo.qscale_weight", hm::DType::FP32, {3072, 128});
+                add_src(mp + ".attention.indexer.q_input_norm.weight", hm::DType::BF16, {3072});
+                add_src(mp + ".attention.indexer.q_input_norm.bias", hm::DType::BF16, {3072});
+                add_src(mp + ".attention.indexer.wq_b.weight", hm::DType::BF16, {512, 3072});
+                add_src(mp + ".attention.indexer.wq_b.qscale_weight", hm::DType::FP32, {512, 96});
+                add_src(mp + ".attention.indexer.wk.weight", hm::DType::BF16, {128, 3072});
+                add_src(mp + ".attention.indexer.weights_proj.weight", hm::DType::BF16, {4, 3072});
+                add_src(mp + ".attention.indexer.k_norm.weight", hm::DType::BF16, {128});
+                add_src(mp + ".attention.indexer.k_norm.bias", hm::DType::BF16, {128});
+            }
+            if (nc.is_dense_ffn_block(b)) {
+                const std::string fp = "layers." + std::to_string(nc.block_ffn_sublayer[static_cast<size_t>(b)]);
+                add_src(fp + ".ffn_norm.weight", hm::DType::BF16, {3072});
+                add_src(fp + ".ffn_connection.reader.read_logit", hm::DType::BF16, {3});
+                add_src(fp + ".ffn_connection.writer.write_logit", hm::DType::BF16, {3});
+                add_src(fp + ".ffn_connection.writer.discount.retention_logit", hm::DType::BF16, {3});
+                add_src(fp + ".ffn.ffn.w1.weight", hm::DType::BF16, {12288, 3072});
+                add_src(fp + ".ffn.ffn.w1.qscale_weight", hm::DType::FP32, {12288, 96});
+                add_src(fp + ".ffn.ffn.w2.weight", hm::DType::BF16, {3072, 12288});
+                add_src(fp + ".ffn.ffn.w2.qscale_weight", hm::DType::FP32, {3072, 384});
+            } else if (nc.is_moe_block(b)) {
+                add_src(mp + ".ffn_norm.weight", hm::DType::BF16, {3072});
+                add_src(mp + ".ffn_connection.reader.read_logit", hm::DType::BF16, {3});
+                add_src(mp + ".ffn_connection.writer.write_logit", hm::DType::BF16, {3});
+                add_src(mp + ".ffn_connection.writer.discount.retention_logit", hm::DType::BF16, {3});
+                add_src(mp + ".shortcut_moe_reader.read_logit", hm::DType::BF16, {3});
+                add_src(mp + ".shortcut_moe_pre_norm.weight", hm::DType::BF16, {3072});
+                add_src(mp + ".gate.weight", hm::DType::BF16, {512, 3072});
+                add_src(mp + ".router_biases", hm::DType::FP32, {512});
+                add_src(mp + ".routed_expert_down_proj.weight", hm::DType::BF16, {768, 3072});
+                add_src(mp + ".routed_expert_norm.weight", hm::DType::BF16, {768});
+                add_src(mp + ".routed_expert_up_proj.weight", hm::DType::BF16, {3072, 768});
+                add_src(mp + ".shared_experts.w1.weight", hm::DType::BF16, {4096, 3072});
+                add_src(mp + ".shared_experts.w1.qscale_weight", hm::DType::FP32, {4096, 96});
+                add_src(mp + ".shared_experts.w2.weight", hm::DType::BF16, {3072, 4096});
+                add_src(mp + ".shared_experts.w2.qscale_weight", hm::DType::FP32, {3072, 128});
+                for (int e = 0; e < 512; ++e) {
+                    const std::string ep = mp + ".experts." + std::to_string(e) + ".";
+                    add_src(ep + "w1.weight", hm::DType::UINT8, {4096, 384});
+                    add_src(ep + "w1.weight_scale", hm::DType::UINT8, {4096, 24});
+                    add_src(ep + "w2.weight", hm::DType::UINT8, {768, 2048});
+                    add_src(ep + "w2.weight_scale", hm::DType::UINT8, {768, 128});
+                }
+            }
+        }
+        add_src("wide_residual_readout.read_logit", hm::DType::BF16, {3});
+        add_src("norm.weight", hm::DType::BF16, {3072});
+        add_src("output.weight", hm::DType::BF16, {262144, 3072});
+        add_src("tok_embeddings.weight", hm::DType::BF16, {262144, 3072});
+
+        // MTP
+        add_src("mtp_norm_e.weight", hm::DType::BF16, {3072});
+        add_src("mtp_norm_h.weight", hm::DType::BF16, {3072});
+        add_src("mtp_norm.weight", hm::DType::BF16, {3072});
+        add_src("mtp_linear.weight", hm::DType::BF16, {3072, 6144});
+        add_src("mtp_linear.qscale_weight", hm::DType::FP32, {3072, 192});
+        const std::string mp = "mtp_layers.0";
+        add_src(mp + ".attention_norm.weight", hm::DType::BF16, {3072});
+        add_src(mp + ".ffn_norm.weight", hm::DType::BF16, {3072});
+        add_src(mp + ".shortcut_moe_pre_norm.weight", hm::DType::BF16, {3072});
+        add_src(mp + ".attention.wq.weight", hm::DType::BF16, {4096, 3072});
+        add_src(mp + ".attention.wk.weight", hm::DType::BF16, {256, 3072});
+        add_src(mp + ".attention.wv.weight", hm::DType::BF16, {256, 3072});
+        add_src(mp + ".attention.wo.weight", hm::DType::BF16, {3072, 4096});
+        add_src(mp + ".attention.wq.qscale_weight", hm::DType::FP32, {4096, 96});
+        add_src(mp + ".attention.wk.qscale_weight", hm::DType::FP32, {256, 96});
+        add_src(mp + ".attention.wv.qscale_weight", hm::DType::FP32, {256, 96});
+        add_src(mp + ".attention.wo.qscale_weight", hm::DType::FP32, {3072, 128});
+        add_src(mp + ".attention.indexer.q_input_norm.weight", hm::DType::BF16, {3072});
+        add_src(mp + ".attention.indexer.q_input_norm.bias", hm::DType::BF16, {3072});
+        add_src(mp + ".attention.indexer.wq_b.weight", hm::DType::BF16, {512, 3072});
+        add_src(mp + ".attention.indexer.wq_b.qscale_weight", hm::DType::FP32, {512, 96});
+        add_src(mp + ".attention.indexer.wk.weight", hm::DType::BF16, {128, 3072});
+        add_src(mp + ".attention.indexer.weights_proj.weight", hm::DType::BF16, {4, 3072});
+        add_src(mp + ".attention.indexer.k_norm.weight", hm::DType::BF16, {128});
+        add_src(mp + ".attention.indexer.k_norm.bias", hm::DType::BF16, {128});
+        add_src(mp + ".gate.weight", hm::DType::BF16, {512, 3072});
+        add_src(mp + ".router_biases", hm::DType::FP32, {512});
+        add_src(mp + ".routed_expert_down_proj.weight", hm::DType::BF16, {768, 3072});
+        add_src(mp + ".routed_expert_norm.weight", hm::DType::BF16, {768});
+        add_src(mp + ".routed_expert_up_proj.weight", hm::DType::BF16, {3072, 768});
+        add_src(mp + ".shared_experts.w1.weight", hm::DType::BF16, {4096, 3072});
+        add_src(mp + ".shared_experts.w1.qscale_weight", hm::DType::FP32, {4096, 96});
+        add_src(mp + ".shared_experts.w2.weight", hm::DType::BF16, {3072, 4096});
+        add_src(mp + ".shared_experts.w2.qscale_weight", hm::DType::FP32, {3072, 128});
+        for (int e = 0; e < 512; ++e) {
+            const std::string ep = mp + ".experts." + std::to_string(e) + ".";
+            add_src(ep + "w1.weight", hm::DType::UINT8, {4096, 384});
+            add_src(ep + "w1.weight_scale", hm::DType::UINT8, {4096, 24});
+            add_src(ep + "w2.weight", hm::DType::UINT8, {768, 2048});
+            add_src(ep + "w2.weight_scale", hm::DType::UINT8, {768, 128});
+        }
+
+        // Vision
+        add_src("vision_encoder.patch_conv.weight", hm::DType::BF16, {2048, 3, 14, 14});
+        add_src("vision_encoder.ln_pre.weight", hm::DType::BF16, {2048});
+        for (int v = 0; v < 30; ++v) {
+            const std::string vp = "vision_encoder.transformer.layers." + std::to_string(v);
+            add_src(vp + ".attention_norm.weight", hm::DType::BF16, {2048});
+            add_src(vp + ".ffn_norm.weight", hm::DType::BF16, {2048});
+            add_src(vp + ".attention.wq.weight", hm::DType::BF16, {2048, 2048});
+            add_src(vp + ".attention.wk.weight", hm::DType::BF16, {2048, 2048});
+            add_src(vp + ".attention.wv.weight", hm::DType::BF16, {2048, 2048});
+            add_src(vp + ".attention.wo.weight", hm::DType::BF16, {2048, 2048});
+            add_src(vp + ".feed_forward.w1.weight", hm::DType::BF16, {6144, 2048});
+            add_src(vp + ".feed_forward.w2.weight", hm::DType::BF16, {2048, 6144});
+            add_src(vp + ".feed_forward.w3.weight", hm::DType::BF16, {6144, 2048});
+        }
+        add_src("pre_mm_projector_norm.weight", hm::DType::BF16, {2048});
+        add_src("patch_merger.merging_layer.weight", hm::DType::BF16, {2048, 8192});
+        add_src("vision_language_adapter.w_in.weight", hm::DType::BF16, {3072, 2048});
+        add_src("vision_language_adapter.w_out.weight", hm::DType::BF16, {3072, 3072});
+
+        HM_ASSERT(src.size() == 60861u);
+
+        size_t skipped = 0;
+        auto plan_bf16 = hm::build_nemochonk_conversion_plan(
+            nc, src, hm::QuantMode::BF16, false, true, false, false, &skipped);
+        HM_ASSERT(skipped == 112u);
+        HM_ASSERT(plan_bf16.size() == 962u);
+
+        auto plan_5b6b = hm::build_nemochonk_conversion_plan(
+            nc, src, hm::QuantMode::Dory5b6b, false, true, false, false, &skipped);
+        HM_ASSERT(skipped == 112u);
+        HM_ASSERT(plan_5b6b.size() == 962u);
+
+        size_t n_lm5 = 0, n_a6t = 0, n_a6 = 0, n_mx1 = 0, n_mx2 = 0, n_vis = 0, n_emb = 0;
+        for (const auto& it : plan_5b6b) {
+            if (it.dst_dtype == hm::DType::RHT128_LM5_G128) ++n_lm5;
+            if (it.dst_dtype == hm::DType::AFFINE6_G64_T_INLINE) ++n_a6t;
+            if (it.dst_dtype == hm::DType::AFFINE6_G64) ++n_a6;
+            if (it.dst_dtype == hm::DType::MXFP4_G32) ++n_mx1;
+            if (it.dst_dtype == hm::DType::MXFP4_G32_T) ++n_mx2;
+            if (it.dst_file == "vision.hmq") {
+                HM_ASSERT(it.dst_dtype == hm::DType::BF16);
+                ++n_vis;
+            }
+            if (it.dst_file == "embed.bin") ++n_emb;
+        }
+        HM_ASSERT(n_lm5 == 183u);
+        HM_ASSERT(n_a6t == 33u);
+        HM_ASSERT(n_a6 == 1u);
+        HM_ASSERT(n_mx1 == 29u);
+        HM_ASSERT(n_mx2 == 29u);
+        HM_ASSERT(n_vis == 186u);
+        HM_ASSERT(n_emb == 1u);
+
+        // Fail-closed: unexpected extra tensor MUST throw
+        add_src("unexpected.extra.weight", hm::DType::BF16, {4});
+        bool threw = false;
+        try {
+            (void)hm::build_nemochonk_conversion_plan(nc, src, hm::QuantMode::BF16);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        HM_ASSERT(threw);
+    }
+
+    // 6. HmqManifest JSON roundtrip for NemoChonk + vision.hmq + MXFP4
+    {
+        hm::HmqManifest m;
+        m.format_version = hm::kHmqFormatVersion;
+        m.converter_abi_version = 2u;
+        m.model_type = "nemochonk";
+        m.quant_mode = hm::QuantMode::Dory5b6b;
+        m.group_size = hm::kGroupSize;
+        m.weights_file_bytes = 1048576;
+        m.vision_file_bytes = 65536;
+        m.vision_blake3 = std::string(64, 'a');
+        m.embed_file_bytes = 32768;
+        m.content_blake3 = std::string(64, 'b');
+        m.rht_sign_algo = "hm_rht_sign_v1";
+        m.lm5_codebook_id = "lm5_v1";
+        m.calibration_digest = "rtn_uncalibrated";
+        m.nemochonk_config.rebuild_blocks_from_pattern();
+        m.nemochonk_config.content_blake3 = m.content_blake3;
+        m.nemochonk_config.rht_sign_algo = m.rht_sign_algo;
+        m.nemochonk_config.lm5_codebook_id = m.lm5_codebook_id;
+        m.nemochonk_config.calibration_digest = m.calibration_digest;
+
+        hm::HmqTensorEntry t1;
+        t1.name = "layers.3.moe.experts_w2";
+        t1.role = "routed";
+        t1.file = "weights.hmq";
+        t1.dtype = hm::DType::MXFP4_G32_T;
+        t1.shape = {512, 768, 4096};
+        t1.data_offset = 128;
+        t1.data_bytes = 512ULL * 768ULL * 2048ULL;
+        t1.sb_offset = 128 + t1.data_bytes;
+        t1.sb_bytes = 512ULL * 768ULL * 128ULL;
+        t1.group_size = hm::kMxfp4GroupSize;
+        m.tensors.push_back(t1);
+
+        const std::filesystem::path tmp = "/tmp/hm_test_nemochonk_manifest.json";
+        m.save_to_file(tmp);
+        hm::HmqManifest m2 = hm::HmqManifest::load_from_file(tmp);
+        std::filesystem::remove(tmp);
+        HM_ASSERT(m2.is_nemochonk());
+        HM_ASSERT(m2.architecture() == hm::ModelArchitecture::NemoChonk);
+        HM_ASSERT(m2.vision_file_bytes == 65536);
+        HM_ASSERT(m2.vision_blake3 == std::string(64, 'a'));
+        HM_ASSERT(m2.nemochonk_config.n_blocks == 40);
+        const auto* f = m2.find("layers.3.moe.experts_w2");
+        HM_ASSERT(f != nullptr && f->is_mxfp4() && f->is_quantized() && f->group_size == 32u);
+    }
+}
+
 int main() {
     test_bf16_rne();
     test_pack_unpack_affine6();
@@ -749,6 +1080,7 @@ int main() {
     test_repack_routed_8b();
     test_rht_lloydmax_and_ple4b();
     test_dory5b6b_quant_primitives();
+    test_nemochonk_mxfp4_and_plan();
     std::printf("[test_quant] ALL PASSED\n");
     return 0;
 }

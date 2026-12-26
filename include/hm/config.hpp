@@ -39,16 +39,18 @@ struct ModelEntryConfig {
     uint32_t kv_pool_pages = 0;
     uint32_t gdn_anchors = 0;
 
-    // Qwen4 execution knobs
+    // Qwen4 / NemoChonk execution knobs
     bool mtp3_enabled = true;
+    std::optional<uint32_t> mtp_k;                    // Optional MTP speculative draft depth [0..3] (NemoChonk default 2)
     uint32_t mtp3_draft_vocab_shortlist = 98304;
     bool fast_i8_prefill = false;
 
-    // Dory 2.0 (Engine 7) execution knobs
+    // Dory 2.0 (Engine 7) & NemoChonk (Engine 8) execution knobs
     uint32_t num_loops = 2;                           // Default recurrent loops in [1, max_loops]
     uint32_t max_loops = 4;                           // Max allocated recurrent loops in [1, 4]
     std::string recurrent_kv_cache_mode = "per_loop"; // "per_loop" | "last_loop"
-    std::string kv_quant = "bf16";                    // "bf16" | "q8_0"
+    std::string kv_quant = "bf16";                    // "bf16" | "q8_0" | "trellis4b" (NemoChonk)
+    bool has_kv_quant = false;                        // True when kv_quant was explicitly set in config
     bool loop_draft = false;                          // Experimental self-speculative loop drafting
     uint32_t draft_loops = 1;                         // Draft loop count in [1, 3]
     uint32_t loop_draft_k = 3;                        // Speculative draft tokens per step in [1, 3]

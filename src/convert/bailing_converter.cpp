@@ -801,13 +801,20 @@ ConvertStats convert_bailing_checkpoint(const ConvertOptions& opts) {
 }
 
 ConvertStats convert_checkpoint(const ConvertOptions& opts) {
-    if (!std::filesystem::exists(opts.src_dir / "config.json")) {
-        throw std::runtime_error("Missing config.json in source dir: " + opts.src_dir.string());
+    const std::string arch = detect_source_model_type_from_dir(opts.src_dir);
+    if (arch == "nemochonk") {
+        return convert_nemochonk_to_hmq(opts);
     }
-    if (detect_source_model_type(opts.src_dir / "config.json") == "bailing_moe_v3") {
+    if (arch == "dory2") {
+        return convert_dory2_to_hmq(opts);
+    }
+    if (arch == "bailing_moe_v3") {
         return convert_bailing_checkpoint(opts);
     }
-    return convert_qwen4_checkpoint(opts);
+    if (arch == "qwen4_moe") {
+        return convert_qwen4_checkpoint(opts);
+    }
+    throw std::runtime_error("Unsupported source model architecture: " + arch);
 }
 
 } // namespace hm

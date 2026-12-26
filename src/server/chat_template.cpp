@@ -3013,4 +3013,1302 @@ ParsedAssistantMessage Qwen4StreamParser::parse_complete(
     return out;
 }
 
+// ============================================================================
+// Mistral5ChatRenderer (exact C++20 port of mistral_common 2.0.0rc1 V15)
+// ============================================================================
+
+namespace {
+
+struct MistralChunk {
+    enum class Kind : uint8_t {
+        Text,
+        Think,
+        Image,
+    };
+    Kind kind = Kind::Text;
+    std::string text;
+    bool closed = true;
+    ExtractedImage image;
+    PixtralPreprocessedImage preprocessed;
+    std::string image_tokens_str;
+};
+
+struct MistralToolCallNorm {
+    std::string id;
+    std::string name;
+    std::string arguments_json; // already normalized for v15 encoding
+};
+
+struct MistralMessageNorm {
+    std::string role;
+    bool is_plain_string = true;
+    std::string plain_text;
+    std::vector<MistralChunk> chunks;
+    std::vector<MistralToolCallNorm> tool_calls;
+    std::string tool_call_id;
+    bool prefix = false;
+};
+
+std::string mistral5_normalize_tool_args_for_encoding(const JsonValue* arguments) {
+    // Exact port of FunctionCall.validate_arguments -> _normalize_json_content ->
+    // _prepare_function_call -> json.dumps(prepared["arguments"], ensure_ascii=False).
+    if (!arguments || arguments->is_null()) {
+        return "{}";
+    }
+    if (arguments->is_object() || arguments->is_array() ||
+        arguments->is_bool() || arguments->is_number()) {
+        return dump_json_python(*arguments);
+    }
+    if (arguments->is_string()) {
+        const std::string& raw = arguments->as_string();
+        if (raw.empty()) return "{}";
+        try {
+            JsonValue parsed = JsonValue::parse(raw);
+            return dump_json_python(parsed);
+        } catch (const std::exception&) {
+            // Non-JSON string: _parse_json_content leaves it as str, then json.dumps quotes it!
+            return dump_json_python(JsonValue(raw));
+        }
+    }
+    return "{}";
+}
+
+std::string mistral5_image_tokens_to_string(const std::vector<int32_t>& toks, const PixtralImageConfig& cfg) {
+    std::string out;
+    out.reserve(toks.size() * 6u);
+    for (int32_t tid : toks) {
+        if (tid == cfg.image_token_id) out += kMistralImg;
+        else if (tid == cfg.image_break_token_id) out += kMistralImgBreak;
+        else if (tid == cfg.image_end_token_id) out += kMistralImgEnd;
+    }
+    return out;
+}
+
+MistralChunk mistral5_build_image_chunk(
+    const JsonValue& part,
+    const ChatTemplateRequest& req,
+    const PixtralImageConfig& img_cfg
+) {
+    MistralChunk mc;
+    mc.kind = MistralChunk::Kind::Image;
+    mc.image = extract_image_from_part(part, req.allow_local_file_images, req.max_local_image_bytes);
+    if (!mc.image.bytes.empty()) {
+        mc.preprocessed = pixtral_preprocess_image_bytes(
+            mc.image.bytes.data(), mc.image.bytes.size(), img_cfg);
+    } else {
+        const auto* wv = part.find("width");
+        const auto* hv = part.find("height");
+        if (wv && wv->is_int() && hv && hv->is_int()) {
+            mc.preprocessed.grid = pixtral_compute_grid(
+                static_cast<int32_t>(wv->as_int()),
+                static_cast<int32_t>(hv->as_int()),
+                img_cfg);
+            mc.preprocessed.tokens = pixtral_make_image_tokens(mc.preprocessed.grid, img_cfg);
+        } else {
+            mc.preprocessed.grid = PixtralImageGrid{
+                1, 1,
+                img_cfg.merge_patch_pixels(), img_cfg.merge_patch_pixels(),
+                img_cfg.spatial_merge_size, img_cfg.spatial_merge_size
+            };
+            mc.preprocessed.tokens = pixtral_make_image_tokens(mc.preprocessed.grid, img_cfg);
+        }
+    }
+    mc.image_tokens_str = mistral5_image_tokens_to_string(mc.preprocessed.tokens, img_cfg);
+    return mc;
+}
+
+// Convert a single raw OpenAI message into an unaggregated MistralMessageNorm.
+MistralMessageNorm mistral5_convert_openai_message(
+    const JsonValue& msg,
+    const ChatTemplateRequest& req,
+    const PixtralImageConfig& img_cfg
+) {
+    if (!msg.is_object()) {
+        throw std::invalid_argument("Mistral5ChatRenderer: each message must be a JSON object");
+    }
+    const auto* rv = msg.find("role");
+    if (!rv || !rv->is_string()) {
+        throw std::invalid_argument("Mistral5ChatRenderer: message missing string 'role'");
+    }
+
+    MistralMessageNorm out;
+    out.role = rv->as_string();
+    if (out.role == "developer") {
+        out.role = "system";
+    }
+    if (out.role != "system" && out.role != "user" && out.role != "assistant" && out.role != "tool") {
+        throw std::invalid_argument("Mistral5ChatRenderer: unsupported message role: '" + out.role + "'");
+    }
+
+    if (const auto* pv = msg.find("prefix"); pv && pv->is_bool()) {
+        out.prefix = pv->as_bool();
+    }
+    if (const auto* tcid = msg.find("tool_call_id"); tcid && !tcid->is_null()) {
+        out.tool_call_id = python_str_scalar(*tcid);
+    }
+
+    // Parse content
+    const JsonValue* cv = msg.find("content");
+    if (!cv || cv->is_null()) {
+        out.is_plain_string = true;
+        out.plain_text.clear();
+    } else if (cv->is_string()) {
+        out.is_plain_string = true;
+        out.plain_text = cv->as_string();
+    } else if (cv->is_array()) {
+        out.is_plain_string = false;
+        for (const auto& part : cv->as_array()) {
+            if (part.is_string()) {
+                MistralChunk mc;
+                mc.kind = MistralChunk::Kind::Text;
+                mc.text = part.as_string();
+                out.chunks.push_back(std::move(mc));
+                continue;
+            }
+            if (!part.is_object()) {
+                throw std::invalid_argument("Mistral5ChatRenderer: content part must be object or string");
+            }
+            const auto* tv = part.find("type");
+            const std::string ptype = (tv && tv->is_string()) ? tv->as_string() : std::string{};
+            if (ptype == "text") {
+                MistralChunk mc;
+                mc.kind = MistralChunk::Kind::Text;
+                if (const auto* tx = part.find("text"); tx && tx->is_string()) {
+                    mc.text = tx->as_string();
+                }
+                out.chunks.push_back(std::move(mc));
+            } else if (ptype == "thinking") {
+                if (out.role == "system") {
+                    throw std::invalid_argument("Mistral5ChatRenderer: ThinkChunk in system message is not supported");
+                }
+                MistralChunk mc;
+                mc.kind = MistralChunk::Kind::Think;
+                if (const auto* th = part.find("thinking"); th && th->is_string()) {
+                    mc.text = th->as_string();
+                }
+                if (const auto* cl = part.find("closed"); cl && cl->is_bool()) {
+                    mc.closed = cl->as_bool();
+                }
+                out.chunks.push_back(std::move(mc));
+            } else if (ptype == "image" || ptype == "image_url" || ptype == "input_image") {
+                out.chunks.push_back(mistral5_build_image_chunk(part, req, img_cfg));
+            } else {
+                throw std::invalid_argument("Mistral5ChatRenderer: unsupported content chunk type: '" + ptype + "'");
+            }
+        }
+    } else {
+        out.is_plain_string = true;
+        out.plain_text = as_text_python(*cv);
+    }
+
+    // Assistant OpenAI reasoning / reasoning_content -> leading ThinkChunk (matching AssistantMessage.from_openai)
+    if (out.role == "assistant") {
+        const JsonValue* rc_val = msg.find("reasoning_content");
+        const JsonValue* r_val = msg.find("reasoning");
+        const bool has_rc = (rc_val && !rc_val->is_null());
+        const bool has_r = (r_val && !r_val->is_null());
+        std::string thinking_str;
+        if (has_rc && has_r) {
+            const std::string s_rc = reasoning_to_text(rc_val);
+            const std::string s_r = reasoning_to_text(r_val);
+            if (s_rc != s_r) {
+                throw std::invalid_argument(
+                    "Mistral5ChatRenderer: 'reasoning_content' and 'reasoning' must be equal when both set");
+            }
+            thinking_str = s_r;
+        } else if (has_rc) {
+            thinking_str = reasoning_to_text(rc_val);
+        } else if (has_r) {
+            thinking_str = reasoning_to_text(r_val);
+        }
+
+        if (!thinking_str.empty()) {
+            if (!out.is_plain_string) {
+                for (const auto& ch : out.chunks) {
+                    if (ch.kind == MistralChunk::Kind::Think) {
+                        throw std::invalid_argument(
+                            "Mistral5ChatRenderer: message cannot have both thinking chunks and reasoning_content");
+                    }
+                }
+            }
+            MistralChunk tc;
+            tc.kind = MistralChunk::Kind::Think;
+            tc.text = std::move(thinking_str);
+            tc.closed = true;
+            if (out.is_plain_string) {
+                std::vector<MistralChunk> next;
+                next.push_back(std::move(tc));
+                if (!out.plain_text.empty() || (cv && cv->is_string())) {
+                    MistralChunk txt;
+                    txt.kind = MistralChunk::Kind::Text;
+                    txt.text = std::move(out.plain_text);
+                    next.push_back(std::move(txt));
+                }
+                out.plain_text.clear();
+                out.is_plain_string = false;
+                out.chunks = std::move(next);
+            } else {
+                out.chunks.insert(out.chunks.begin(), std::move(tc));
+            }
+        }
+
+        // Parse tool_calls
+        if (const auto* tcs = msg.find("tool_calls"); tcs && tcs->is_array()) {
+            for (const auto& tc_item : tcs->as_array()) {
+                if (!tc_item.is_object()) continue;
+                MistralToolCallNorm ntc;
+                if (const auto* idv = tc_item.find("id"); idv && !idv->is_null()) {
+                    ntc.id = python_str_scalar(*idv);
+                }
+                const JsonValue* fn = tc_item.find("function");
+                if (fn && fn->is_object()) {
+                    if (const auto* nv = fn->find("name"); nv && nv->is_string()) {
+                        ntc.name = nv->as_string();
+                    }
+                    ntc.arguments_json = mistral5_normalize_tool_args_for_encoding(fn->find("arguments"));
+                } else {
+                    if (const auto* nv = tc_item.find("name"); nv && nv->is_string()) {
+                        ntc.name = nv->as_string();
+                    }
+                    ntc.arguments_json = mistral5_normalize_tool_args_for_encoding(tc_item.find("arguments"));
+                }
+                out.tool_calls.push_back(std::move(ntc));
+            }
+        }
+    }
+
+    return out;
+}
+
+// Exact port of mistral_common._aggregate_content_chunks_impl for V15
+// (msg_join_str = "\n\n", chunk_join_str = "").
+void mistral5_aggregate_chunks_v15(
+    const std::vector<MistralMessageNorm*>& group,
+    bool& out_is_plain_string,
+    std::string& out_plain_text,
+    std::vector<MistralChunk>& out_chunks
+) {
+    out_chunks.clear();
+    out_plain_text.clear();
+    std::string cur_text;
+
+    auto flush_text = [&]() {
+        if (!cur_text.empty()) {
+            MistralChunk mc;
+            mc.kind = MistralChunk::Kind::Text;
+            mc.text = std::move(cur_text);
+            cur_text.clear();
+            out_chunks.push_back(std::move(mc));
+        }
+    };
+
+    for (MistralMessageNorm* m : group) {
+        bool needs_new_msg_sep = !cur_text.empty();
+        if (m->is_plain_string) {
+            if (m->plain_text.empty()) continue;
+            if (needs_new_msg_sep) cur_text += "\n\n";
+            cur_text += m->plain_text;
+        } else {
+            if (m->chunks.empty()) continue;
+            for (auto& ch : m->chunks) {
+                if (ch.kind == MistralChunk::Kind::Text) {
+                    if (ch.text.empty()) continue;
+                    if (!cur_text.empty() && needs_new_msg_sep) {
+                        cur_text += "\n\n";
+                    }
+                    cur_text += ch.text;
+                    needs_new_msg_sep = false;
+                } else {
+                    flush_text();
+                    out_chunks.push_back(std::move(ch));
+                }
+            }
+        }
+    }
+
+    if (out_chunks.empty()) {
+        out_is_plain_string = true;
+        out_plain_text = std::move(cur_text);
+    } else {
+        flush_text();
+        out_is_plain_string = false;
+    }
+}
+
+// Exact port of InstructTokenizerV3._maybe_put_image_first.
+void mistral5_maybe_put_image_first(std::vector<MistralChunk>& chunks) {
+    if (chunks.size() < 2u) return;
+    if (chunks.back().kind != MistralChunk::Kind::Image) return;
+    for (size_t i = 0; i + 1 < chunks.size(); ++i) {
+        if (chunks[i].kind != MistralChunk::Kind::Text) return;
+    }
+    MistralChunk img = std::move(chunks.back());
+    chunks.pop_back();
+    chunks.insert(chunks.begin(), std::move(img));
+}
+
+// Exact port of Tool.from_openai + model_dump(exclude={"function": {"strict": True}}).
+JsonValue mistral5_normalize_tools(const std::vector<JsonValue>& tools) {
+    JsonValue arr = JsonValue::array();
+    for (const auto& t : tools) {
+        if (!t.is_object()) {
+            throw std::invalid_argument("Mistral5ChatRenderer: tool spec must be a JSON object");
+        }
+        const JsonValue* fn = t.find("function");
+        const JsonValue* src_fn = (fn && fn->is_object()) ? fn : &t;
+
+        const auto* nv = src_fn->find("name");
+        if (!nv || !nv->is_string() || nv->as_string().empty()) {
+            throw std::invalid_argument("Mistral5ChatRenderer: tool function missing non-empty 'name'");
+        }
+        std::string desc;
+        if (const auto* dv = src_fn->find("description"); dv && dv->is_string()) {
+            desc = dv->as_string();
+        }
+        JsonValue params = JsonValue::object();
+        if (const auto* pv = src_fn->find("parameters"); pv && pv->is_object()) {
+            params = *pv;
+        }
+
+        JsonValue fn_obj = JsonValue::object();
+        fn_obj.set("name", JsonValue(nv->as_string()));
+        fn_obj.set("description", JsonValue(std::move(desc)));
+        fn_obj.set("parameters", std::move(params));
+
+        JsonValue tool_obj = JsonValue::object();
+        tool_obj.set("type", JsonValue("function"));
+        tool_obj.set("function", std::move(fn_obj));
+        arr.push_back(std::move(tool_obj));
+    }
+    return arr;
+}
+
+std::optional<JsonValue> mistral5_resolve_json_schema(const ChatTemplateRequest& req) {
+    if (req.response_format.has_value() && !req.response_format->is_null()) {
+        const JsonValue& rf = *req.response_format;
+        if (!rf.is_object()) {
+            throw std::invalid_argument("Mistral5ChatRenderer: response_format must be a JSON object");
+        }
+        std::string rf_type = "text";
+        if (const auto* tv = rf.find("type"); tv && tv->is_string()) {
+            rf_type = tv->as_string();
+        }
+        if (rf_type == "text") {
+            return std::nullopt;
+        }
+        if (rf_type == "json_object") {
+            JsonValue obj_t = JsonValue::object();
+            obj_t.set("type", JsonValue("object"));
+            JsonValue arr_t = JsonValue::object();
+            arr_t.set("type", JsonValue("array"));
+            JsonValue any_of = JsonValue::array();
+            any_of.push_back(std::move(obj_t));
+            any_of.push_back(std::move(arr_t));
+            JsonValue schema = JsonValue::object();
+            schema.set("anyOf", std::move(any_of));
+            return schema;
+        }
+        if (rf_type == "json_schema") {
+            const auto* jsv = rf.find("json_schema");
+            if (!jsv || !jsv->is_object()) {
+                throw std::invalid_argument(
+                    "Mistral5ChatRenderer: response_format 'json_schema' must define 'json_schema' object");
+            }
+            const auto* sc = jsv->find("schema");
+            if (!sc) sc = jsv->find("custom_schema");
+            if (!sc || !sc->is_object()) {
+                throw std::invalid_argument(
+                    "Mistral5ChatRenderer: response_format.json_schema must define 'schema' object");
+            }
+            return *sc;
+        }
+        throw std::invalid_argument("Mistral5ChatRenderer: unsupported response_format type: '" + rf_type + "'");
+    }
+    if (req.json_schema.has_value() && !req.json_schema->is_null()) {
+        if (!req.json_schema->is_object()) {
+            throw std::invalid_argument("Mistral5ChatRenderer: json_schema must be a JSON object");
+        }
+        return *req.json_schema;
+    }
+    return std::nullopt;
+}
+
+void mistral5_push_sp(std::vector<EncodeSegment>& segs, std::string_view s, const char* tag) {
+    if (!s.empty()) segs.push_back(EncodeSegment{std::string(s), true, false, tag});
+}
+
+void mistral5_push_dt(std::vector<EncodeSegment>& segs, std::string s, const char* tag) {
+    if (!s.empty()) segs.push_back(EncodeSegment{std::move(s), false, false, tag});
+}
+
+void mistral5_emit_chunks(
+    std::vector<EncodeSegment>& segs,
+    std::vector<MistralChunk>& chunks,
+    bool force_img_first,
+    const char* tag,
+    std::vector<ExtractedImage>* out_images,
+    std::vector<PixtralPreprocessedImage>* out_preprocessed
+) {
+    if (force_img_first) {
+        mistral5_maybe_put_image_first(chunks);
+    }
+    for (auto& ch : chunks) {
+        if (ch.kind == MistralChunk::Kind::Text) {
+            mistral5_push_dt(segs, std::move(ch.text), tag);
+        } else if (ch.kind == MistralChunk::Kind::Think) {
+            mistral5_push_sp(segs, kMistralThinkOpen, "asst/think");
+            mistral5_push_dt(segs, std::move(ch.text), "asst/think");
+            if (ch.closed) {
+                mistral5_push_sp(segs, kMistralThinkClose, "asst/think");
+            }
+        } else if (ch.kind == MistralChunk::Kind::Image) {
+            mistral5_push_sp(segs, ch.image_tokens_str, "img");
+            if (out_images) {
+                out_images->push_back(std::move(ch.image));
+            }
+            if (out_preprocessed) {
+                out_preprocessed->push_back(std::move(ch.preprocessed));
+            }
+        }
+    }
+}
+
+} // namespace
+
+std::string Mistral5ChatRenderer::normalize_reasoning_effort(
+    std::optional<bool> enable_thinking,
+    const std::optional<std::string>& reasoning_effort
+) {
+    std::string mapped = "high";
+    bool explicit_off = false;
+    bool explicit_high_or_max = false;
+
+    if (reasoning_effort.has_value()) {
+        const std::string e = to_lower_ascii(*reasoning_effort);
+        if (e == "off" || e == "none") {
+            mapped = "low";
+            explicit_off = true;
+        } else if (e == "minimal" || e == "low") {
+            mapped = "low";
+        } else if (e == "medium" || e == "high" || e == "on") {
+            mapped = "high";
+            explicit_high_or_max = true;
+        } else if (e == "xhigh" || e == "max") {
+            mapped = "max";
+            explicit_high_or_max = true;
+        } else {
+            throw std::invalid_argument(
+                "unsupported Mistral 5 reasoning_effort value: '" + *reasoning_effort +
+                "', expected one of ('off', 'none', 'minimal', 'low', 'medium', 'high', 'on', 'xhigh', 'max')");
+        }
+    }
+
+    if (enable_thinking.has_value()) {
+        if (*enable_thinking == false) {
+            if (explicit_high_or_max) {
+                throw std::invalid_argument(
+                    "conflict thinking settings: enable_thinking=false reasoning_effort='" +
+                    *reasoning_effort + "'");
+            }
+            return "low";
+        }
+        // *enable_thinking == true
+        if (explicit_off) {
+            throw std::invalid_argument(
+                "conflict thinking settings: enable_thinking=true reasoning_effort='" +
+                *reasoning_effort + "'");
+        }
+    }
+
+    return mapped;
+}
+
+std::vector<EncodeSegment> Mistral5ChatRenderer::encode(
+    const ChatTemplateRequest& req,
+    std::vector<ExtractedImage>* out_images,
+    std::vector<PixtralPreprocessedImage>* out_preprocessed,
+    const PixtralImageConfig& img_cfg
+) {
+    if (out_images) out_images->clear();
+    if (out_preprocessed) out_preprocessed->clear();
+
+    const std::string effort = normalize_reasoning_effort(req.enable_thinking, req.reasoning_effort);
+    const std::optional<JsonValue> schema = mistral5_resolve_json_schema(req);
+
+    // Step 1: Convert OpenAI messages to MistralMessageNorm
+    std::vector<MistralMessageNorm> raw_msgs;
+    raw_msgs.reserve(req.messages.size());
+    for (const auto& m : req.messages) {
+        raw_msgs.push_back(mistral5_convert_openai_message(m, req, img_cfg));
+    }
+
+    if (req.continue_final_message) {
+        if (raw_msgs.empty() || raw_msgs.back().role != "assistant") {
+            throw std::invalid_argument(
+                "Mistral5ChatRenderer: continue_final_message=true requires final message to be 'assistant'");
+        }
+        raw_msgs.back().prefix = true;
+    }
+
+    // Step 2: Aggregate consecutive same-role messages (exact InstructRequestNormalizerV15 behavior)
+    std::vector<MistralMessageNorm> msgs;
+    msgs.reserve(raw_msgs.size());
+    std::vector<std::string> latest_call_ids;
+
+    size_t idx = 0;
+    while (idx < raw_msgs.size()) {
+        const std::string role = raw_msgs[idx].role;
+        size_t end = idx + 1;
+        while (end < raw_msgs.size() && raw_msgs[end].role == role) {
+            ++end;
+        }
+
+        if (role == "system") {
+            for (size_t k = idx; k < end; ++k) {
+                std::vector<MistralMessageNorm*> one = {&raw_msgs[k]};
+                MistralMessageNorm agg;
+                agg.role = "system";
+                mistral5_aggregate_chunks_v15(one, agg.is_plain_string, agg.plain_text, agg.chunks);
+                msgs.push_back(std::move(agg));
+            }
+        } else if (role == "user") {
+            std::vector<MistralMessageNorm*> grp;
+            grp.reserve(end - idx);
+            for (size_t k = idx; k < end; ++k) grp.push_back(&raw_msgs[k]);
+            MistralMessageNorm agg;
+            agg.role = "user";
+            mistral5_aggregate_chunks_v15(grp, agg.is_plain_string, agg.plain_text, agg.chunks);
+            msgs.push_back(std::move(agg));
+        } else if (role == "assistant") {
+            std::vector<MistralMessageNorm*> grp;
+            grp.reserve(end - idx);
+            MistralMessageNorm agg;
+            agg.role = "assistant";
+            for (size_t k = idx; k < end; ++k) {
+                grp.push_back(&raw_msgs[k]);
+                for (auto& tc : raw_msgs[k].tool_calls) {
+                    agg.tool_calls.push_back(std::move(tc));
+                }
+                agg.prefix = agg.prefix || raw_msgs[k].prefix;
+            }
+            mistral5_aggregate_chunks_v15(grp, agg.is_plain_string, agg.plain_text, agg.chunks);
+            for (const auto& tc : agg.tool_calls) {
+                latest_call_ids.push_back(tc.id);
+            }
+            msgs.push_back(std::move(agg));
+        } else if (role == "tool") {
+            std::vector<MistralMessageNorm> tmsgs;
+            tmsgs.reserve(end - idx);
+            for (size_t k = idx; k < end; ++k) {
+                std::vector<MistralMessageNorm*> one = {&raw_msgs[k]};
+                MistralMessageNorm agg;
+                agg.role = "tool";
+                agg.tool_call_id = raw_msgs[k].tool_call_id;
+                mistral5_aggregate_chunks_v15(one, agg.is_plain_string, agg.plain_text, agg.chunks);
+                tmsgs.push_back(std::move(agg));
+            }
+            if (req.reorder_tool_results && !latest_call_ids.empty() && tmsgs.size() > 1u) {
+                std::unordered_map<std::string, size_t> call_pos;
+                for (size_t ci = 0; ci < latest_call_ids.size(); ++ci) {
+                    call_pos.emplace(latest_call_ids[ci], ci);
+                }
+                std::vector<size_t> order(tmsgs.size());
+                for (size_t oi = 0; oi < tmsgs.size(); ++oi) order[oi] = oi;
+                std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                    auto ita = call_pos.find(tmsgs[a].tool_call_id);
+                    auto itb = call_pos.find(tmsgs[b].tool_call_id);
+                    const size_t pa = (ita != call_pos.end()) ? ita->second : std::numeric_limits<size_t>::max();
+                    const size_t pb = (itb != call_pos.end()) ? itb->second : std::numeric_limits<size_t>::max();
+                    return pa < pb;
+                });
+                std::vector<MistralMessageNorm> sorted;
+                sorted.reserve(tmsgs.size());
+                for (size_t oi : order) sorted.push_back(std::move(tmsgs[oi]));
+                tmsgs = std::move(sorted);
+            }
+            for (auto& tm : tmsgs) msgs.push_back(std::move(tm));
+            latest_call_ids.clear();
+        }
+        idx = end;
+    }
+
+    // Step 3: Build [AVAILABLE_TOOLS] JSON & [MODEL_SETTINGS] JSON (top-level keys sorted!)
+    std::string tools_json;
+    if (!req.tools.empty()) {
+        tools_json = dump_json_python(mistral5_normalize_tools(req.tools));
+    }
+
+    JsonValue settings_obj = JsonValue::object();
+    // Alphabetical top-level key order: "json_schema" (if set), then "reasoning_effort".
+    // User's JSON schema internal property order is preserved verbatim!
+    if (schema.has_value()) {
+        settings_obj.set("json_schema", *schema);
+    }
+    settings_obj.set("reasoning_effort", JsonValue(effort));
+    const std::string settings_json = dump_json_python(settings_obj);
+
+    // Step 4: Find first_user_idx (tools & model_settings are emitted right before first [INST])
+    int64_t first_user_idx = -1;
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        if (msgs[i].role == "user") {
+            first_user_idx = static_cast<int64_t>(i);
+            break;
+        }
+    }
+
+    // Step 5: Emit segments starting with <s>
+    std::vector<EncodeSegment> segs;
+    segs.reserve(msgs.size() * 4u + 8u);
+    mistral5_push_sp(segs, kMistralBos, "bos");
+
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        auto& m = msgs[i];
+        if (m.role == "system") {
+            mistral5_push_sp(segs, kMistralSystemOpen, "sys/open");
+            if (m.is_plain_string) {
+                mistral5_push_dt(segs, std::move(m.plain_text), "sys/content");
+            } else {
+                mistral5_emit_chunks(segs, m.chunks, true, "sys/content", out_images, out_preprocessed);
+            }
+            mistral5_push_sp(segs, kMistralSystemClose, "sys/close");
+        } else if (m.role == "user") {
+            if (static_cast<int64_t>(i) == first_user_idx) {
+                if (!tools_json.empty()) {
+                    mistral5_push_sp(segs, kMistralToolsOpen, "tools/open");
+                    mistral5_push_dt(segs, tools_json, "tools/json");
+                    mistral5_push_sp(segs, kMistralToolsClose, "tools/close");
+                }
+                mistral5_push_sp(segs, kMistralModelSettingsOpen, "settings/open");
+                mistral5_push_dt(segs, settings_json, "settings/json");
+                mistral5_push_sp(segs, kMistralModelSettingsClose, "settings/close");
+            }
+            mistral5_push_sp(segs, kMistralInstOpen, "user/open");
+            if (m.is_plain_string) {
+                mistral5_push_dt(segs, std::move(m.plain_text), "user/content");
+            } else {
+                mistral5_emit_chunks(segs, m.chunks, true, "user/content", out_images, out_preprocessed);
+            }
+            mistral5_push_sp(segs, kMistralInstClose, "user/close");
+        } else if (m.role == "assistant") {
+            if (m.is_plain_string) {
+                if (!m.plain_text.empty()) {
+                    if (m.prefix) {
+                        while (!m.plain_text.empty() && m.plain_text.back() == ' ') {
+                            m.plain_text.pop_back();
+                        }
+                    }
+                    mistral5_push_dt(segs, std::move(m.plain_text), "asst/content");
+                }
+            } else {
+                mistral5_emit_chunks(segs, m.chunks, false, "asst/content", out_images, out_preprocessed);
+            }
+            for (auto& tc : m.tool_calls) {
+                mistral5_push_sp(segs, kMistralToolCalls, "tc/open");
+                mistral5_push_dt(segs, std::move(tc.name), "tc/name");
+                mistral5_push_sp(segs, kMistralArgs, "tc/args");
+                mistral5_push_dt(segs, std::move(tc.arguments_json), "tc/args_json");
+            }
+            if (!m.prefix) {
+                mistral5_push_sp(segs, kMistralEos, "asst/eos");
+            }
+        } else if (m.role == "tool") {
+            mistral5_push_sp(segs, kMistralToolResultsOpen, "tool/open");
+            if (m.is_plain_string) {
+                mistral5_push_dt(segs, std::move(m.plain_text), "tool/content");
+            } else {
+                mistral5_emit_chunks(segs, m.chunks, true, "tool/content", out_images, out_preprocessed);
+            }
+            mistral5_push_sp(segs, kMistralToolResultsClose, "tool/close");
+        }
+    }
+
+    return segs;
+}
+
+std::string Mistral5ChatRenderer::render_string(
+    const ChatTemplateRequest& req,
+    std::vector<ExtractedImage>* out_images,
+    std::vector<PixtralPreprocessedImage>* out_preprocessed,
+    const PixtralImageConfig& img_cfg
+) {
+    auto segs = encode(req, out_images, out_preprocessed, img_cfg);
+    size_t total = 0;
+    for (const auto& s : segs) total += s.text.size();
+    std::string out;
+    out.reserve(total);
+    for (const auto& s : segs) out += s.text;
+    return out;
+}
+
+std::vector<int32_t> Mistral5ChatRenderer::to_tokens(
+    const TekkenTokenizer& tokenizer,
+    const std::vector<EncodeSegment>& segments
+) {
+    std::vector<int32_t> ids;
+    std::string pending_dt;
+
+    auto flush_dt = [&]() {
+        if (pending_dt.empty()) return;
+        auto seg_ids = tokenizer.encode_literal(pending_dt);
+        ids.insert(ids.end(), seg_ids.begin(), seg_ids.end());
+        pending_dt.clear();
+    };
+
+    for (const auto& seg : segments) {
+        if (seg.text.empty()) continue;
+        if (!seg.allow_special) {
+            pending_dt += seg.text;
+        } else {
+            flush_dt();
+            auto seg_ids = tokenizer.encode(seg.text, false, false, /*parse_special=*/true);
+            ids.insert(ids.end(), seg_ids.begin(), seg_ids.end());
+        }
+    }
+    flush_dt();
+    return ids;
+}
+
+Mistral5RenderedTokens Mistral5ChatRenderer::render_tokens(
+    const TekkenTokenizer& tokenizer,
+    const ChatTemplateRequest& req
+) {
+    Mistral5RenderedTokens result;
+    result.effective_reasoning_effort = normalize_reasoning_effort(
+        req.enable_thinking, req.reasoning_effort);
+    const PixtralImageConfig img_cfg = PixtralImageConfig::from_tokenizer(tokenizer);
+    auto segs = encode(req, &result.extracted_images, &result.preprocessed_images, img_cfg);
+    result.token_ids = to_tokens(tokenizer, segs);
+    return result;
+}
+
+// ============================================================================
+// Mistral5StreamParser ([THINK]/[/THINK] + [TOOL_CALLS]name[ARGS]{...})
+// ============================================================================
+
+namespace {
+
+// Find earliest occurrence among a small list of candidate control tags in `sv`.
+std::pair<size_t, std::string_view> find_earliest_tag(
+    std::string_view sv,
+    std::initializer_list<std::string_view> tags
+) noexcept {
+    size_t best_pos = std::string_view::npos;
+    std::string_view best_tag;
+    for (std::string_view t : tags) {
+        const size_t p = sv.find(t);
+        if (p != std::string_view::npos && p < best_pos) {
+            best_pos = p;
+            best_tag = t;
+        }
+    }
+    return {best_pos, best_tag};
+}
+
+// Longest suffix of `sv` that is a proper prefix of any tag in `tags`.
+size_t max_partial_suffix(
+    std::string_view sv,
+    std::initializer_list<std::string_view> tags
+) noexcept {
+    size_t best = 0;
+    for (std::string_view t : tags) {
+        const size_t p = partial_suffix_len(sv, t);
+        if (p > best) best = p;
+    }
+    return best;
+}
+
+} // namespace
+
+Mistral5StreamParser::Mistral5StreamParser(Mistral5StreamParserConfig cfg)
+    : cfg_(std::move(cfg)) {
+    reset();
+}
+
+void Mistral5StreamParser::reset() {
+    phase_ = cfg_.start_in_thinking ? Phase::ThinkingStart : Phase::Content;
+    utf8_pending_.clear();
+    buf_.clear();
+    cur_tool_name_.clear();
+    cur_tool_call_id_.clear();
+    cur_tool_args_.clear();
+    emitted_tool_count_ = 0;
+    finished_ = false;
+}
+
+void Mistral5StreamParser::drain_utf8(std::string_view incoming, bool is_eof, std::string& out_valid) {
+    static constexpr std::string_view kReplacement = "\xEF\xBF\xBD";
+
+    if (!incoming.empty()) {
+        utf8_pending_.append(incoming.data(), incoming.size());
+    }
+    const size_t n = utf8_pending_.size();
+    size_t i = 0;
+
+    while (i < n) {
+        const unsigned char b0 = static_cast<unsigned char>(utf8_pending_[i]);
+        if (b0 < 0x80u) {
+            out_valid.push_back(static_cast<char>(b0));
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1 >= n) {
+                if (is_eof) {
+                    out_valid += kReplacement;
+                    i = n;
+                }
+                break;
+            }
+            const unsigned char b1 = static_cast<unsigned char>(utf8_pending_[i + 1]);
+            if ((b1 & 0xC0u) == 0x80u) {
+                out_valid.append(utf8_pending_.data() + i, 2);
+                i += 2;
+            } else {
+                out_valid += kReplacement;
+                ++i;
+            }
+            continue;
+        }
+        if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 1 >= n) {
+                if (is_eof) {
+                    out_valid += kReplacement;
+                    i = n;
+                }
+                break;
+            }
+            const unsigned char b1 = static_cast<unsigned char>(utf8_pending_[i + 1]);
+            bool b1_ok = true;
+            if (b0 == 0xE0u) b1_ok = (b1 >= 0xA0u && b1 <= 0xBFu);
+            else if (b0 == 0xEDu) b1_ok = (b1 >= 0x80u && b1 <= 0x9Fu);
+            else b1_ok = ((b1 & 0xC0u) == 0x80u);
+            if (!b1_ok) {
+                out_valid += kReplacement;
+                ++i;
+                continue;
+            }
+            if (i + 2 >= n) {
+                if (is_eof) {
+                    out_valid += kReplacement;
+                    i = n;
+                }
+                break;
+            }
+            const unsigned char b2 = static_cast<unsigned char>(utf8_pending_[i + 2]);
+            if ((b2 & 0xC0u) == 0x80u) {
+                out_valid.append(utf8_pending_.data() + i, 3);
+                i += 3;
+            } else {
+                out_valid += kReplacement;
+                i += 2;
+            }
+            continue;
+        }
+        if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 1 >= n) {
+                if (is_eof) {
+                    out_valid += kReplacement;
+                    i = n;
+                }
+                break;
+            }
+            const unsigned char b1 = static_cast<unsigned char>(utf8_pending_[i + 1]);
+            bool b1_ok = true;
+            if (b0 == 0xF0u) b1_ok = (b1 >= 0x90u && b1 <= 0xBFu);
+            else if (b0 == 0xF4u) b1_ok = (b1 >= 0x80u && b1 <= 0x8Fu);
+            else b1_ok = ((b1 & 0xC0u) == 0x80u);
+            if (!b1_ok) {
+                out_valid += kReplacement;
+                ++i;
+                continue;
+            }
+            if (i + 2 >= n) {
+                if (is_eof) {
+                    out_valid += kReplacement;
+                    i = n;
+                }
+                break;
+            }
+            const unsigned char b2 = static_cast<unsigned char>(utf8_pending_[i + 2]);
+            if ((b2 & 0xC0u) != 0x80u) {
+                out_valid += kReplacement;
+                i += 2;
+                continue;
+            }
+            if (i + 3 >= n) {
+                if (is_eof) {
+                    out_valid += kReplacement;
+                    i = n;
+                }
+                break;
+            }
+            const unsigned char b3 = static_cast<unsigned char>(utf8_pending_[i + 3]);
+            if ((b3 & 0xC0u) == 0x80u) {
+                out_valid.append(utf8_pending_.data() + i, 4);
+                i += 4;
+            } else {
+                out_valid += kReplacement;
+                i += 3;
+            }
+            continue;
+        }
+        out_valid += kReplacement;
+        ++i;
+    }
+
+    if (i > 0) {
+        utf8_pending_.erase(0, i);
+    }
+}
+
+void Mistral5StreamParser::finalize_current_tool_call(StreamDelta& delta) {
+    std::string fn_name = utf8_strip(cur_tool_name_);
+    std::string call_id = utf8_strip(cur_tool_call_id_);
+    std::string raw_args = utf8_strip(cur_tool_args_);
+    cur_tool_name_.clear();
+    cur_tool_call_id_.clear();
+    cur_tool_args_.clear();
+
+    if (fn_name.empty()) return;
+
+    const int32_t idx = emitted_tool_count_++;
+    ToolCall tc;
+    tc.index = idx;
+    tc.id = !call_id.empty() ? std::move(call_id) : (cfg_.call_id_prefix + std::to_string(idx));
+    tc.name = std::move(fn_name);
+    if (raw_args.empty()) {
+        tc.arguments_json = "{}";
+    } else {
+        try {
+            JsonValue parsed = JsonValue::parse(raw_args);
+            tc.arguments_json = dump_json_python(parsed);
+        } catch (const std::exception&) {
+            tc.arguments_json = std::move(raw_args);
+        }
+    }
+    delta.tool_calls.push_back(std::move(tc));
+}
+
+void Mistral5StreamParser::append_literal_to_phase(std::string_view text, StreamDelta& delta) {
+    if (text.empty() || phase_ == Phase::Done) return;
+    switch (phase_) {
+        case Phase::ThinkingStart:
+            phase_ = Phase::InThinking;
+            delta.reasoning_content.append(text.data(), text.size());
+            break;
+        case Phase::InThinking:
+            delta.reasoning_content.append(text.data(), text.size());
+            break;
+        case Phase::Content:
+            delta.content.append(text.data(), text.size());
+            break;
+        case Phase::ToolName:
+            cur_tool_name_.append(text.data(), text.size());
+            break;
+        case Phase::ToolCallId:
+            cur_tool_call_id_.append(text.data(), text.size());
+            break;
+        case Phase::ToolArgs:
+            cur_tool_args_.append(text.data(), text.size());
+            break;
+        case Phase::Done:
+            break;
+    }
+}
+
+void Mistral5StreamParser::handle_control_transition(std::string_view tag, StreamDelta& delta) {
+    if (tag == kMistralEos) {
+        if (phase_ == Phase::ToolName || phase_ == Phase::ToolCallId || phase_ == Phase::ToolArgs) {
+            finalize_current_tool_call(delta);
+        }
+        phase_ = Phase::Done;
+        return;
+    }
+    if (tag == kMistralThinkOpen) {
+        if (phase_ == Phase::ThinkingStart || phase_ == Phase::Content) {
+            phase_ = Phase::InThinking;
+        }
+        return;
+    }
+    if (tag == kMistralThinkClose) {
+        if (phase_ == Phase::ThinkingStart || phase_ == Phase::InThinking) {
+            phase_ = Phase::Content;
+        }
+        return;
+    }
+    if (tag == kMistralToolCalls) {
+        if (phase_ == Phase::ToolName || phase_ == Phase::ToolCallId || phase_ == Phase::ToolArgs) {
+            finalize_current_tool_call(delta);
+        }
+        cur_tool_name_.clear();
+        cur_tool_call_id_.clear();
+        cur_tool_args_.clear();
+        phase_ = Phase::ToolName;
+        return;
+    }
+    if (tag == kMistralCallId) {
+        if (phase_ == Phase::ToolName) {
+            phase_ = Phase::ToolCallId;
+        }
+        return;
+    }
+    if (tag == kMistralArgs) {
+        if (phase_ == Phase::ToolName || phase_ == Phase::ToolCallId) {
+            phase_ = Phase::ToolArgs;
+        }
+        return;
+    }
+}
+
+void Mistral5StreamParser::process_valid_utf8(std::string_view text, StreamDelta& delta) {
+    if (text.empty() || phase_ == Phase::Done) return;
+    buf_.append(text.data(), text.size());
+
+    while (!buf_.empty() && phase_ != Phase::Done) {
+        std::string_view sv(buf_);
+        if (phase_ == Phase::ThinkingStart) {
+            if (sv.starts_with(kMistralThinkOpen)) {
+                buf_.erase(0, kMistralThinkOpen.size());
+                phase_ = Phase::InThinking;
+                continue;
+            }
+            if (sv.starts_with(kMistralThinkClose)) {
+                buf_.erase(0, kMistralThinkClose.size());
+                phase_ = Phase::Content;
+                continue;
+            }
+            if (sv.starts_with(kMistralEos)) {
+                buf_.erase(0, kMistralEos.size());
+                phase_ = Phase::Done;
+                break;
+            }
+            if (kMistralThinkOpen.starts_with(sv) ||
+                kMistralThinkClose.starts_with(sv) ||
+                kMistralEos.starts_with(sv)) {
+                break; // Need more bytes to disambiguate
+            }
+            phase_ = Phase::InThinking;
+            continue;
+        }
+
+        if (phase_ == Phase::InThinking) {
+            auto [pos, tag] = find_earliest_tag(sv, {kMistralThinkClose, kMistralEos});
+            if (pos != std::string_view::npos) {
+                if (pos > 0) delta.reasoning_content.append(sv.data(), pos);
+                buf_.erase(0, pos + tag.size());
+                handle_control_transition(tag, delta);
+                continue;
+            }
+            const size_t keep = max_partial_suffix(sv, {kMistralThinkClose, kMistralEos});
+            const size_t safe = sv.size() - keep;
+            if (safe > 0) {
+                delta.reasoning_content.append(sv.data(), safe);
+                buf_.erase(0, safe);
+            }
+            break;
+        }
+
+        if (phase_ == Phase::Content) {
+            auto [pos, tag] = find_earliest_tag(sv, {kMistralThinkOpen, kMistralToolCalls, kMistralEos});
+            if (pos != std::string_view::npos) {
+                if (pos > 0) delta.content.append(sv.data(), pos);
+                buf_.erase(0, pos + tag.size());
+                handle_control_transition(tag, delta);
+                continue;
+            }
+            const size_t keep = max_partial_suffix(sv, {kMistralThinkOpen, kMistralToolCalls, kMistralEos});
+            const size_t safe = sv.size() - keep;
+            if (safe > 0) {
+                delta.content.append(sv.data(), safe);
+                buf_.erase(0, safe);
+            }
+            break;
+        }
+
+        if (phase_ == Phase::ToolName) {
+            auto [pos, tag] = find_earliest_tag(sv, {kMistralCallId, kMistralArgs, kMistralToolCalls, kMistralEos});
+            if (pos != std::string_view::npos) {
+                if (pos > 0) cur_tool_name_.append(sv.data(), pos);
+                buf_.erase(0, pos + tag.size());
+                handle_control_transition(tag, delta);
+                continue;
+            }
+            const size_t keep = max_partial_suffix(sv, {kMistralCallId, kMistralArgs, kMistralToolCalls, kMistralEos});
+            const size_t safe = sv.size() - keep;
+            if (safe > 0) {
+                cur_tool_name_.append(sv.data(), safe);
+                buf_.erase(0, safe);
+            }
+            break;
+        }
+
+        if (phase_ == Phase::ToolCallId) {
+            auto [pos, tag] = find_earliest_tag(sv, {kMistralArgs, kMistralToolCalls, kMistralEos});
+            if (pos != std::string_view::npos) {
+                if (pos > 0) cur_tool_call_id_.append(sv.data(), pos);
+                buf_.erase(0, pos + tag.size());
+                handle_control_transition(tag, delta);
+                continue;
+            }
+            const size_t keep = max_partial_suffix(sv, {kMistralArgs, kMistralToolCalls, kMistralEos});
+            const size_t safe = sv.size() - keep;
+            if (safe > 0) {
+                cur_tool_call_id_.append(sv.data(), safe);
+                buf_.erase(0, safe);
+            }
+            break;
+        }
+
+        if (phase_ == Phase::ToolArgs) {
+            auto [pos, tag] = find_earliest_tag(sv, {kMistralToolCalls, kMistralEos});
+            if (pos != std::string_view::npos) {
+                if (pos > 0) cur_tool_args_.append(sv.data(), pos);
+                buf_.erase(0, pos + tag.size());
+                handle_control_transition(tag, delta);
+                continue;
+            }
+            const size_t keep = max_partial_suffix(sv, {kMistralToolCalls, kMistralEos});
+            const size_t safe = sv.size() - keep;
+            if (safe > 0) {
+                cur_tool_args_.append(sv.data(), safe);
+                buf_.erase(0, safe);
+            }
+            break;
+        }
+    }
+}
+
+void Mistral5StreamParser::flush_token_bytes_as_literal(bool is_eof, StreamDelta& delta) {
+    if (utf8_pending_.empty()) return;
+    std::string valid;
+    drain_utf8("", is_eof, valid);
+    if (!valid.empty()) {
+        append_literal_to_phase(valid, delta);
+    }
+}
+
+StreamDelta Mistral5StreamParser::feed(std::string_view chunk_bytes) {
+    StreamDelta delta;
+    if (finished_ || phase_ == Phase::Done || chunk_bytes.empty()) return delta;
+
+    std::string valid;
+    valid.reserve(chunk_bytes.size() + utf8_pending_.size());
+    drain_utf8(chunk_bytes, false, valid);
+    if (!valid.empty()) {
+        process_valid_utf8(valid, delta);
+    }
+    return delta;
+}
+
+StreamDelta Mistral5StreamParser::feed_token(int32_t token_id, const TekkenTokenizer& tokenizer) {
+    StreamDelta delta;
+    if (finished_ || phase_ == Phase::Done || token_id < 0 || token_id >= tokenizer.vocab_size()) {
+        return delta;
+    }
+
+    if (tokenizer.is_special(token_id)) {
+        // Flush any buffered UTF-8 bytes from prior ordinary tokens before applying control transition
+        flush_token_bytes_as_literal(true, delta);
+
+        if (token_id == tokenizer.eos_id()) {
+            handle_control_transition(kMistralEos, delta);
+        } else if (token_id == tokenizer.think_open_id()) {
+            handle_control_transition(kMistralThinkOpen, delta);
+        } else if (token_id == tokenizer.think_close_id()) {
+            handle_control_transition(kMistralThinkClose, delta);
+        } else if (token_id == tokenizer.tool_calls_id()) {
+            handle_control_transition(kMistralToolCalls, delta);
+        } else if (token_id == tokenizer.call_id_token()) {
+            handle_control_transition(kMistralCallId, delta);
+        } else if (token_id == tokenizer.args_id()) {
+            handle_control_transition(kMistralArgs, delta);
+        }
+        return delta;
+    }
+
+    std::string_view piece = tokenizer.token_bytes(token_id);
+    if (!piece.empty()) {
+        std::string valid;
+        valid.reserve(piece.size() + utf8_pending_.size());
+        drain_utf8(piece, false, valid);
+        if (!valid.empty()) {
+            append_literal_to_phase(valid, delta);
+        }
+    }
+    return delta;
+}
+
+StreamDelta Mistral5StreamParser::finish() {
+    StreamDelta delta;
+    if (finished_) return delta;
+    finished_ = true;
+
+    if (phase_ == Phase::Done) {
+        utf8_pending_.clear();
+        buf_.clear();
+        return delta;
+    }
+
+    std::string valid_tail;
+    drain_utf8("", true, valid_tail);
+    if (!valid_tail.empty()) {
+        if (!buf_.empty()) {
+            process_valid_utf8(valid_tail, delta);
+        } else {
+            // Check if valid_tail could complete a control tag in text mode, or flush literally
+            process_valid_utf8(valid_tail, delta);
+        }
+    }
+
+    if (!buf_.empty()) {
+        std::string rem = std::move(buf_);
+        buf_.clear();
+        append_literal_to_phase(rem, delta);
+    }
+
+    if (phase_ == Phase::ToolName || phase_ == Phase::ToolCallId || phase_ == Phase::ToolArgs) {
+        finalize_current_tool_call(delta);
+    }
+
+    phase_ = Phase::Done;
+    return delta;
+}
+
+ParsedAssistantMessage Mistral5StreamParser::parse_complete(
+    std::string_view full_text,
+    const Mistral5StreamParserConfig& cfg
+) {
+    Mistral5StreamParser parser(cfg);
+    StreamDelta d1 = parser.feed(full_text);
+    StreamDelta d2 = parser.finish();
+    ParsedAssistantMessage out;
+    out.reasoning_content = std::move(d1.reasoning_content);
+    out.reasoning_content += d2.reasoning_content;
+    out.content = std::move(d1.content);
+    out.content += d2.content;
+    out.tool_calls = std::move(d1.tool_calls);
+    for (auto& tc : d2.tool_calls) out.tool_calls.push_back(std::move(tc));
+    return out;
+}
+
+ParsedAssistantMessage Mistral5StreamParser::parse_tokens(
+    const std::vector<int32_t>& token_ids,
+    const TekkenTokenizer& tokenizer,
+    const Mistral5StreamParserConfig& cfg
+) {
+    Mistral5StreamParser parser(cfg);
+    ParsedAssistantMessage out;
+    for (int32_t id : token_ids) {
+        StreamDelta d = parser.feed_token(id, tokenizer);
+        out.reasoning_content += d.reasoning_content;
+        out.content += d.content;
+        for (auto& tc : d.tool_calls) out.tool_calls.push_back(std::move(tc));
+    }
+    StreamDelta fin = parser.finish();
+    out.reasoning_content += fin.reasoning_content;
+    out.content += fin.content;
+    for (auto& tc : fin.tool_calls) out.tool_calls.push_back(std::move(tc));
+    return out;
+}
+
 } // namespace hm

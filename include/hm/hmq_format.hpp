@@ -17,6 +17,7 @@ enum class ModelArchitecture : uint8_t {
     Qwen4Moe = 1,
     BailingMoeV3 = 2,
     Dory2 = 3,
+    NemoChonk = 4,
 };
 
 inline std::string_view model_architecture_name(ModelArchitecture arch) noexcept {
@@ -24,6 +25,7 @@ inline std::string_view model_architecture_name(ModelArchitecture arch) noexcept
         case ModelArchitecture::Qwen4Moe: return "qwen4_moe";
         case ModelArchitecture::BailingMoeV3: return "bailing_moe_v3";
         case ModelArchitecture::Dory2: return "dory2";
+        case ModelArchitecture::NemoChonk: return "nemochonk";
         case ModelArchitecture::Unknown: return "unknown";
     }
     return "unknown";
@@ -90,15 +92,20 @@ struct HmqTensorEntry {
         return dtype == DType::AFFINE6_G64_T_INLINE;
     }
 
+    bool is_mxfp4() const noexcept {
+        return dtype == DType::MXFP4_G32 || dtype == DType::MXFP4_G32_T;
+    }
+
     bool is_routed_expert() const noexcept {
         return role == "routed" || role == "mtp_routed" ||
-               name.ends_with(".mlp.experts.gate_up_proj") || name.ends_with(".mlp.experts.down_proj");
+               name.ends_with(".mlp.experts.gate_up_proj") || name.ends_with(".mlp.experts.down_proj") ||
+               name.ends_with(".moe.experts_w1") || name.ends_with(".moe.experts_w2");
     }
 
     bool is_quantized() const noexcept {
         return dtype == DType::AFFINE4_G64 || dtype == DType::AFFINE6_G64 ||
                dtype == DType::AFFINE8_G64 || is_progressive() || is_rht_lloydmax() ||
-               is_rht128_lm5() || is_affine6_t_inline();
+               is_rht128_lm5() || is_affine6_t_inline() || is_mxfp4();
     }
 
     bool checked_numel(uint64_t& out) const noexcept {
@@ -310,6 +317,143 @@ struct BailingConfig {
     }
 };
 
+enum class NemoChonkMixerType : uint8_t {
+    GDP = 0,
+    DSA = 1,
+};
+
+enum class NemoChonkFfnType : uint8_t {
+    NONE = 0,
+    DENSE = 1,
+    MOE = 2,
+};
+
+inline std::string_view nemochonk_mixer_name(NemoChonkMixerType t) noexcept {
+    return (t == NemoChonkMixerType::DSA) ? "DSA" : "GDP";
+}
+
+inline std::string_view nemochonk_ffn_name(NemoChonkFfnType t) noexcept {
+    switch (t) {
+        case NemoChonkFfnType::NONE: return "NONE";
+        case NemoChonkFfnType::DENSE: return "DENSE";
+        case NemoChonkFfnType::MOE: return "MOE";
+    }
+    return "NONE";
+}
+
+struct NemoChonkConfig {
+    // Core dimensions
+    int dim = 3072;
+    int n_sublayers = 72;
+    int n_blocks = 40;
+    int head_dim = 256;
+    int hidden_dim = 12288;
+    int n_heads = 16;
+    int n_kv_heads = 1;
+    float norm_eps = 1e-5f;
+    int vocab_size = 262144;
+    int max_position_embeddings = 1048576;
+    bool tied_embeddings = false;
+    bool unemb_logits_in_fp32 = true;
+    float squared_relu_tanh_clamp_scale = 16.0f;
+
+    // Hybrid pattern (72 chars) + parsed per-block arrays (40 blocks)
+    std::string hybrid_layer_pattern =
+        "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+    std::string dsa_sharing;
+    std::vector<NemoChonkMixerType> block_mixer;
+    std::vector<NemoChonkFfnType> block_ffn;
+    std::vector<bool> block_has_indexer;
+    std::vector<int> block_mixer_sublayer;
+    std::vector<int> block_ffn_sublayer;
+
+    // DSA (Sparse-MQA + Lightning Indexer)
+    int dsa_topk = 2048;
+    int dsa_n_heads = 4;
+    int dsa_head_dim = 128;
+    float dsa_norm_eps = 1e-6f;
+    bool dsa_fp8_indexer = true;
+    bool dsa_fp8_kv_cache = true;
+
+    // Shortcut Latent MXFP4 MoE
+    int moe_num_experts = 512;
+    int moe_num_experts_per_tok = 10;
+    float moe_routed_scale = 3.16f;
+    int moe_expert_hidden_dim = 4096;
+    int moe_num_shared_experts = 1;
+    int moe_expert_latent_dim = 768;
+    bool moe_shortcut_moe_pos1 = true;
+    std::string moe_router_bias_space = "score";
+
+    // Gated DeltaProduct (GDP)
+    int gdp_n_qk_heads = 24;
+    int gdp_n_v_heads = 24;
+    int gdp_qk_head_dim = 128;
+    int gdp_v_head_dim = 64;
+    int gdp_conv_kernel_size = 4;
+    int gdp_num_householder = 3;
+
+    // 3-Stream WideResidual
+    int wide_num_residuals = 3;
+    float wide_max_forget = 0.1f;
+
+    // Sequential MTP
+    int mtp_n_layers = 1;
+    int mtp_depth = 3;
+    bool mtp_is_moe = true;
+    bool mtp_shortcut_moe = true;
+    int mtp_dsa_topk = 2048;
+    int mtp_dsa_n_heads = 4;
+    int mtp_dsa_head_dim = 128;
+    float mtp_dsa_norm_eps = 1e-6f;
+    bool mtp_dsa_fp8_indexer = true;
+    bool mtp_dsa_fp8_kv_cache = false;
+
+    // Pixtral Vision Encoder (lossless BF16 in vision.hmq)
+    int vision_hidden_size = 2048;
+    int vision_intermediate_size = 6144;
+    int vision_num_hidden_layers = 30;
+    int vision_num_attention_heads = 16;
+    int vision_patch_size = 14;
+    int vision_spatial_merge_size = 2;
+    int vision_image_size = 1540;
+    float vision_rope_theta = 10000.0f;
+    int vision_image_token_id = 10;
+    int vision_image_break_token_id = 12;
+    int vision_image_end_token_id = 13;
+
+    // Converter ABI v2 provenance
+    int converter_abi_version = 2;
+    std::string content_blake3;
+    std::string rht_sign_algo;
+    std::string lm5_codebook_id;
+    std::string calibration_digest;
+
+    // Parse hybrid_layer_pattern (+ optional dsa_sharing) into per-block arrays
+    void rebuild_blocks_from_pattern();
+
+    bool is_gdp_block(int b) const noexcept {
+        return b >= 0 && static_cast<size_t>(b) < block_mixer.size() &&
+               block_mixer[static_cast<size_t>(b)] == NemoChonkMixerType::GDP;
+    }
+    bool is_dsa_block(int b) const noexcept {
+        return b >= 0 && static_cast<size_t>(b) < block_mixer.size() &&
+               block_mixer[static_cast<size_t>(b)] == NemoChonkMixerType::DSA;
+    }
+    bool is_dense_ffn_block(int b) const noexcept {
+        return b >= 0 && static_cast<size_t>(b) < block_ffn.size() &&
+               block_ffn[static_cast<size_t>(b)] == NemoChonkFfnType::DENSE;
+    }
+    bool is_moe_block(int b) const noexcept {
+        return b >= 0 && static_cast<size_t>(b) < block_ffn.size() &&
+               block_ffn[static_cast<size_t>(b)] == NemoChonkFfnType::MOE;
+    }
+    bool has_ffn_block(int b) const noexcept {
+        return b >= 0 && static_cast<size_t>(b) < block_ffn.size() &&
+               block_ffn[static_cast<size_t>(b)] != NemoChonkFfnType::NONE;
+    }
+};
+
 struct HmqManifest {
     uint32_t format_version = kHmqFormatVersion;
     uint32_t converter_abi_version = 1;
@@ -321,23 +465,27 @@ struct HmqManifest {
     uint64_t delta_file_bytes = 0;   // weights_delta.hmq (v2 only; 0 in v1)
     uint64_t ple_file_bytes = 0;
     uint64_t embed_file_bytes = 0;   // Optional CPU-mmap embed.bin (0 = embed_tokens lives inside weights.hmq)
-    std::string content_blake3;      // BLAKE3 hex of config.json + tensor metadata + weights.hmq (P0.5)
-    std::string rht_sign_algo;       // ABI v2 (5b6b): "hm_rht_sign_v1" (empty for ABI v1)
-    std::string lm5_codebook_id;     // ABI v2 (5b6b): "lm5_v1" (empty for ABI v1)
-    std::string calibration_digest;  // ABI v2 (5b6b): BLAKE3 hex of calib_manifest.json or "rtn_uncalibrated" (empty for ABI v1)
+    uint64_t vision_file_bytes = 0;  // Optional separate BF16 vision.hmq (0 = no separate vision file)
+    std::string vision_blake3;       // BLAKE3-256 hex of vision.hmq (empty if vision_file_bytes == 0)
+    std::string content_blake3;      // BLAKE3 hex of config/params + tensor metadata + weights.hmq (P0.5)
+    std::string rht_sign_algo;       // ABI v2 (5b6b): "hm_rht_sign_v1" (empty for ABI v1 / bf16)
+    std::string lm5_codebook_id;     // ABI v2 (5b6b): "lm5_v1" (empty for ABI v1 / bf16)
+    std::string calibration_digest;  // ABI v2 (5b6b): BLAKE3 hex of calib_manifest.json or "rtn_uncalibrated"
     Qwen4Config config;
     BailingConfig bailing_config;
     Dory2Config dory2_config;
+    NemoChonkConfig nemochonk_config;
     std::vector<HmqTensorEntry> tensors;
 
     // Lookup helper (built on load / rebuild_index)
     std::unordered_map<std::string, size_t> index;
 
-    // Explicit 3-way architecture dispatch (P0.2: unknown architectures fail closed!)
+    // Explicit architecture dispatch (unknown architectures fail closed!)
     ModelArchitecture architecture() const noexcept {
         if (model_type == "qwen4_moe") return ModelArchitecture::Qwen4Moe;
         if (model_type == "bailing_moe_v3") return ModelArchitecture::BailingMoeV3;
         if (model_type == "dory2") return ModelArchitecture::Dory2;
+        if (model_type == "nemochonk") return ModelArchitecture::NemoChonk;
         return ModelArchitecture::Unknown;
     }
 
@@ -353,12 +501,19 @@ struct HmqManifest {
         return architecture() == ModelArchitecture::Qwen4Moe;
     }
 
+    bool is_nemochonk() const noexcept {
+        return architecture() == ModelArchitecture::NemoChonk;
+    }
+
     bool is_progressive_v2() const noexcept {
         return format_version == kHmqFormatVersionV2 && delta_file_bytes > 0;
     }
 
     // Mirror Dory2 fields into `config` and force vision_depth=0, mtp_num_hidden_layers=0.
     void sync_dory2_compat_config() noexcept;
+
+    // Mirror NemoChonk fields into `config` so generic tools see consistent metadata.
+    void sync_nemochonk_compat_config() noexcept;
 
     void rebuild_index();
     const HmqTensorEntry* find(const std::string& name) const noexcept;
@@ -375,7 +530,10 @@ struct HmqManifest {
 Qwen4Config parse_qwen4_config_file(const std::filesystem::path& config_json_path);
 BailingConfig parse_bailing_config_file(const std::filesystem::path& config_json_path);
 Dory2Config parse_dory2_config_file(const std::filesystem::path& config_json_path);
-// Detect model architecture from config.json ("dory2", "bailing_moe_v3", "qwen4_moe", or raw unknown model_type).
+NemoChonkConfig parse_nemochonk_params_file(const std::filesystem::path& params_json_path);
+// Detect model architecture from config.json or params.json ("nemochonk", "dory2", "bailing_moe_v3", "qwen4_moe", or raw unknown).
 std::string detect_source_model_type(const std::filesystem::path& config_json_path);
+// Detect model architecture from a source checkpoint directory (checks config.json or params.json).
+std::string detect_source_model_type_from_dir(const std::filesystem::path& src_dir);
 
 } // namespace hm

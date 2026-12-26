@@ -76,6 +76,46 @@ std::vector<Dory2ConversionItem> build_dory2_conversion_plan(
     bool cpu_embed = false
 );
 
+enum class NemoChonkOpKind : uint8_t {
+    CopyRaw = 0,               // Copy single BF16/FP32 tensor verbatim (allows reshape e.g. patch_conv)
+    Bf16ToFp32 = 1,            // Widen single BF16 tensor -> FP32
+    FusedAxis0Bf16 = 2,        // Vertical concat along axis 0 in exact BF16
+    FusedAxis0Bf16ToFp32 = 3,  // Vertical concat of BF16 tensors -> FP32 (e.g. 3x[3] -> [9])
+    QuantizeSingle = 4,        // Quantize single BF16 2D tensor (RHT128_LM5_G128 / AFFINE6_G64_T_INLINE / AFFINE6_G64)
+    QuantizeFusedAxis0 = 5,    // Vertical concat along axis 0 + quantize (RHT128_LM5_G128)
+    StackMxfp4RowMajor = 6,    // Stack 512x [N, K/2] U8 + 512x [N, K/32] U8 -> MXFP4_G32 [512, N, K]
+    StackMxfp4Transposed = 7,  // Stack + bit-exact transpose 512x [N, K/2] + [N, K/32] -> MXFP4_G32_T [512, N, K]
+};
+
+struct NemoChonkConversionItem {
+    std::string dst_name;
+    std::string role;
+    std::string dst_file; // "weights.hmq", "vision.hmq", or "embed.bin"
+    DType dst_dtype = DType::BF16;
+    std::vector<int64_t> dst_shape;
+    NemoChonkOpKind kind = NemoChonkOpKind::CopyRaw;
+    int block_idx = -1;            // 0..39 for trunk, kNemoChonkMtpBlockIdx(40) for MTP, -1 for global/vision
+    std::string expert_src_prefix; // e.g. "layers.5" or "mtp_layers.0" for StackMxfp4*
+    std::string expert_proj;       // "w1" or "w2" for StackMxfp4*
+    std::vector<std::string> src_names;
+    std::vector<HmqSplitInfo> splits;
+    uint32_t rht_seed = 0;         // Non-zero for RHT128_LM5_G128
+};
+
+// Build the complete, deterministic conversion plan for Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview).
+// Enforces 100% coverage of all 60,861 source tensors (accounting explicitly for the 112 skipped *.qscale_weight
+// metadata tensors): throws if any required tensor is missing, has wrong dtype/shape, or if any unexpected tensor exists.
+std::vector<NemoChonkConversionItem> build_nemochonk_conversion_plan(
+    const NemoChonkConfig& cfg,
+    const std::unordered_map<std::string, SourceTensorMeta>& src_tensors,
+    QuantMode mode,
+    bool head_bf16 = false,
+    bool cpu_embed = true,
+    bool no_mtp = false,
+    bool no_vision = false,
+    size_t* out_skipped_qscale_count = nullptr
+);
+
 // Compute exact byte sizes for a tensor's quantized/raw payload and scale/bias table.
 void compute_tensor_storage_bytes(
     DType dtype,

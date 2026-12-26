@@ -124,37 +124,77 @@ void map_file_nocopy(
 } // namespace
 
 struct HmqModelLoader::Impl {
+    std::filesystem::path model_dir;
     HmqManifest manifest;
     MappedRegion weights_region; // weights.hmq (v1) or weights_base.hmq (v2)
     MappedRegion delta_region;   // weights_delta.hmq (v2 only)
     MappedRegion ple_region;
     MappedRegion embed_region;   // Optional CPU-only mmap embed.bin (0 B GPU RAM!)
+    MappedRegion vision_region;  // Optional separate GPU NoCopy vision.hmq (BF16)
     double last_load_ms = 0.0;
 };
 
 HmqModelLoader::HmqModelLoader() : impl_(std::make_unique<Impl>()) {}
 HmqModelLoader::~HmqModelLoader() = default;
 
+void HmqModelLoader::unload_vision_weights() {
+    std::lock_guard<std::mutex> lock(vision_mu_);
+    vision_gpu_mapped_.store(false, std::memory_order_release);
+    impl_->vision_region.release();
+}
+
 void HmqModelLoader::unload() {
+    unload_vision_weights();
     impl_->weights_region.release();
     impl_->delta_region.release();
     impl_->ple_region.release();
     impl_->embed_region.release();
     impl_->manifest = HmqManifest{};
+    impl_->model_dir.clear();
     impl_->last_load_ms = 0.0;
+}
+
+void HmqModelLoader::load_vision_weights(const MetalContext& ctx) {
+    if (vision_gpu_mapped_.load(std::memory_order_acquire)) return;
+    std::lock_guard<std::mutex> lock(vision_mu_);
+    if (vision_gpu_mapped_.load(std::memory_order_relaxed)) return;
+    if (impl_->vision_region.mtl_buf != nil) {
+        vision_gpu_mapped_.store(true, std::memory_order_release);
+        return;
+    }
+    if (impl_->manifest.vision_file_bytes == 0 || impl_->model_dir.empty()) return;
+    const auto vision_path = impl_->model_dir / "vision.hmq";
+    if (!std::filesystem::exists(vision_path)) {
+        throw std::runtime_error("vision.hmq missing from model dir: " + vision_path.string());
+    }
+    @autoreleasepool {
+        id<MTLDevice> device = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
+        map_file_nocopy(device, vision_path,
+                        impl_->manifest.vision_file_bytes, /*create_gpu_buffer=*/true,
+                        /*require_gpu_buffer=*/true, impl_->vision_region);
+        const auto* vhdr = static_cast<const HmqFileHeader*>(impl_->vision_region.addr);
+        if (std::memcmp(vhdr->magic, kHmqMagic, sizeof(kHmqMagic)) != 0 ||
+            vhdr->version != kHmqFormatVersion) {
+            impl_->vision_region.release();
+            throw std::runtime_error("Invalid HMQ magic/version header in vision.hmq");
+        }
+    }
+    vision_gpu_mapped_.store(true, std::memory_order_release);
 }
 
 void HmqModelLoader::load(
     const MetalContext& ctx,
     const std::filesystem::path& model_dir,
     bool load_ple,
-    bool ple_gpu_nocopy
+    bool ple_gpu_nocopy,
+    bool load_vision
 ) {
     unload();
     const auto t0 = std::chrono::steady_clock::now();
 
     @autoreleasepool {
         id<MTLDevice> device = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
+        impl_->model_dir = model_dir;
         impl_->manifest = HmqManifest::load_from_file(model_dir / "manifest.json");
         impl_->manifest.validate(model_dir);
 
@@ -206,6 +246,11 @@ void HmqModelLoader::load(
                             impl_->manifest.embed_file_bytes, /*create_gpu_buffer=*/false,
                             /*require_gpu_buffer=*/false, impl_->embed_region);
         }
+
+        // Map optional vision.hmq into a separate zero-copy GPU MTLBuffer when requested
+        if (load_vision && impl_->manifest.vision_file_bytes > 0) {
+            load_vision_weights(ctx);
+        }
     }
 
     const auto t1 = std::chrono::steady_clock::now();
@@ -228,6 +273,10 @@ bool HmqModelLoader::ple_cpu_mapped() const noexcept {
     return impl_->ple_region.addr != nullptr;
 }
 
+bool HmqModelLoader::vision_gpu_mapped() const noexcept {
+    return vision_gpu_mapped_.load(std::memory_order_acquire);
+}
+
 bool HmqModelLoader::is_progressive_v2() const noexcept {
     return impl_->manifest.is_progressive_v2() && impl_->delta_region.mtl_buf != nil;
 }
@@ -237,11 +286,15 @@ LoadedTensor HmqModelLoader::get_tensor(const std::string& name) const {
     if (!e) {
         throw std::runtime_error("Tensor not found in HMQ manifest: " + name);
     }
+    std::unique_lock<std::mutex> vis_lock;
     const MappedRegion* reg_ptr = nullptr;
     if (e->file == "ple.bin") {
         reg_ptr = &impl_->ple_region;
     } else if (e->file == "embed.bin") {
         reg_ptr = &impl_->embed_region;
+    } else if (e->file == "vision.hmq") {
+        vis_lock = std::unique_lock<std::mutex>(vision_mu_);
+        reg_ptr = &impl_->vision_region;
     } else if ((impl_->manifest.format_version == kHmqFormatVersionV2 && e->file == "weights_base.hmq") ||
                (impl_->manifest.format_version == kHmqFormatVersion && e->file == "weights.hmq")) {
         reg_ptr = &impl_->weights_region;
@@ -475,6 +528,83 @@ size_t HmqModelLoader::verify_tensor_gpu_vs_cpu(
                         ++mismatches;
                         break;
                     }
+                }
+            }
+        }
+        return mismatches;
+    }
+
+    // Native OCP MXFP4 (MXFP4_G32 & MXFP4_G32_T) zero-copy GPU blit + CPU dequant finiteness verification
+    if (e.dtype == DType::MXFP4_G32 || e.dtype == DType::MXFP4_G32_T) {
+        if (e.shape.size() < 2 || !lt.mtl_buffer_raw || !lt.data_cpu || !lt.sb_cpu ||
+            e.group_size != kMxfp4GroupSize || e.rht_seed != 0u) {
+            throw std::runtime_error("Invalid MXFP4 tensor metadata/buffer for: " + name);
+        }
+        const size_t K = static_cast<size_t>(e.shape.back());
+        const size_t N = static_cast<size_t>(e.shape[e.shape.size() - 2]);
+        if ((K % kMxfp4GroupSize) != 0 || (e.dtype == DType::MXFP4_G32_T && (N % 2u) != 0)) {
+            throw std::runtime_error("Invalid MXFP4 dimensions for: " + name);
+        }
+        const size_t outer = static_cast<size_t>(numel_u64 / (static_cast<uint64_t>(N) * static_cast<uint64_t>(K)));
+        const size_t mat_q_bytes = (N * K) / 2u;
+        const size_t mat_s_bytes = (N * K) / kMxfp4GroupSize;
+        const uint8_t* sb_u8 = reinterpret_cast<const uint8_t*>(lt.sb_cpu);
+
+        size_t mismatches = 0;
+        @autoreleasepool {
+            id<MTLDevice> device = (__bridge id<MTLDevice>)ctx.mtl_device_raw();
+            id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx.mtl_queue_raw();
+            id<MTLBuffer> backing_buf = (__bridge id<MTLBuffer>)lt.mtl_buffer_raw;
+            if ([backing_buf length] < lt.data_offset + e.data_bytes ||
+                [backing_buf length] < lt.sb_offset + e.sb_bytes) {
+                throw std::runtime_error("MTLBuffer too small for MXFP4 tensor: " + name);
+            }
+            const size_t sample_q = std::min<size_t>(static_cast<size_t>(e.data_bytes), 65536u);
+            const size_t sample_s = std::min<size_t>(static_cast<size_t>(e.sb_bytes), 65536u);
+            const uint64_t tail_q = e.data_bytes - sample_q;
+            const uint64_t tail_s = e.sb_bytes - sample_s;
+            id<MTLBuffer> gq0 = [device newBufferWithLength:sample_q options:MTLResourceStorageModeShared];
+            id<MTLBuffer> gq1 = [device newBufferWithLength:sample_q options:MTLResourceStorageModeShared];
+            id<MTLBuffer> gs0 = [device newBufferWithLength:sample_s options:MTLResourceStorageModeShared];
+            id<MTLBuffer> gs1 = [device newBufferWithLength:sample_s options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromBuffer:backing_buf sourceOffset:lt.data_offset toBuffer:gq0 destinationOffset:0 size:sample_q];
+            [blit copyFromBuffer:backing_buf sourceOffset:lt.data_offset + tail_q toBuffer:gq1 destinationOffset:0 size:sample_q];
+            [blit copyFromBuffer:backing_buf sourceOffset:lt.sb_offset toBuffer:gs0 destinationOffset:0 size:sample_s];
+            [blit copyFromBuffer:backing_buf sourceOffset:lt.sb_offset + tail_s toBuffer:gs1 destinationOffset:0 size:sample_s];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if ([cb status] != MTLCommandBufferStatusCompleted) {
+                throw std::runtime_error("GPU blit verification failed on MXFP4 tensor: " + name);
+            }
+            if (std::memcmp([gq0 contents], lt.data_cpu, sample_q) != 0) ++mismatches;
+            if (std::memcmp([gq1 contents], lt.data_cpu + tail_q, sample_q) != 0) ++mismatches;
+            if (std::memcmp([gs0 contents], sb_u8, sample_s) != 0) ++mismatches;
+            if (std::memcmp([gs1 contents], sb_u8 + tail_s, sample_s) != 0) ++mismatches;
+        }
+
+        // Verify finiteness of E8M0 scales & dequantized values on first and last expert slices
+        const size_t check_slices[2] = {0u, outer > 0 ? (outer - 1u) : 0u};
+        const size_t n_checks = (outer > 1u) ? 2u : 1u;
+        std::vector<float> tmp_f32(N * K);
+        for (size_t ci = 0; ci < n_checks; ++ci) {
+            const size_t s_idx = check_slices[ci];
+            const uint8_t* qp = lt.data_cpu + s_idx * mat_q_bytes;
+            const uint8_t* sp = sb_u8 + s_idx * mat_s_bytes;
+            for (size_t i = 0; i < mat_s_bytes; ++i) {
+                if (sp[i] == 255u) ++mismatches; // E8M0 NaN
+            }
+            if (e.dtype == DType::MXFP4_G32) {
+                dequantize_mxfp4_g32_matrix(qp, sp, N, K, tmp_f32.data());
+            } else {
+                dequantize_mxfp4_g32_t_matrix(qp, sp, N, K, tmp_f32.data());
+            }
+            for (float v : tmp_f32) {
+                if (!std::isfinite(v)) {
+                    ++mismatches;
+                    break;
                 }
             }
         }

@@ -160,6 +160,7 @@ ModelArchitecture effective_architecture(const AutoRouterModelInfo& m) noexcept 
     if (m.arch == "qwen4_moe") return ModelArchitecture::Qwen4Moe;
     if (m.arch == "bailing_moe_v3") return ModelArchitecture::BailingMoeV3;
     if (m.arch == "dory2") return ModelArchitecture::Dory2;
+    if (m.arch == "nemochonk") return ModelArchitecture::NemoChonk;
     return ModelArchitecture::Unknown;
 }
 
@@ -184,7 +185,7 @@ bool is_lightweight_model(const AutoRouterModelInfo& m) noexcept {
     if (!m.is_lite && (contains_ci(m.id, "edge0") || contains_ci(m.id, "bailing") || contains_ci(m.id, "dory"))) {
         return true;
     }
-    if (!m.is_lite && arch != ModelArchitecture::Qwen4Moe &&
+    if (!m.is_lite && arch != ModelArchitecture::Qwen4Moe && arch != ModelArchitecture::NemoChonk &&
         m.estimated_memory_bytes > 0 && m.estimated_memory_bytes <= kLightweightMemoryCutoffBytes) {
         return true;
     }
@@ -589,19 +590,20 @@ RouteDecision select_auto_model(
         return RouteDecision{chosen->id, oss.str()};
     }
 
-    // Rule 3: Deep reasoning (xhigh, or high with code/tools) -> Qwen4 Full (or Lite when prefer_eco on battery).
-    const bool is_xhigh = (effort == "xhigh") && !sig.force_empty_think;
+    // Rule 3: Deep reasoning (xhigh/max, or high with code/tools) -> Heavy flagship Full (NemoChonk / Qwen4 Full, or Lite when prefer_eco on battery).
+    const bool is_xhigh = (effort == "xhigh" || effort == "max") && !sig.force_empty_think;
     const bool is_high_complex = (effort == "high") && !sig.force_empty_think &&
                                  (sig.has_code || sig.has_tools);
     if (is_xhigh || is_high_complex) {
         const AutoRouterModelInfo* chosen =
             eco_on_battery ? pick_lite_then_full(models, sig.estimated_prompt_tokens)
                            : pick_full_preferred(models, sig.estimated_prompt_tokens);
-        std::string reason = is_xhigh ? "deep_reasoning: xhigh effort"
-                                      : (sig.has_code && sig.has_tools
-                                             ? "deep_reasoning: high effort with code and tools"
-                                             : (sig.has_code ? "deep_reasoning: high effort with code"
-                                                             : "deep_reasoning: high effort with tools"));
+        std::string reason = is_xhigh
+                                 ? (effort == "max" ? "deep_reasoning: max effort" : "deep_reasoning: xhigh effort")
+                                 : (sig.has_code && sig.has_tools
+                                        ? "deep_reasoning: high effort with code and tools"
+                                        : (sig.has_code ? "deep_reasoning: high effort with code"
+                                                        : "deep_reasoning: high effort with tools"));
         if (eco_on_battery && is_lite_profile(*chosen)) {
             reason += " (lite selected for prefer_eco on battery)";
         }

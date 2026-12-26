@@ -10,18 +10,18 @@
 
 static void print_usage(const char* argv0) {
     std::fprintf(stderr,
-                 "HeavyMetal Model Converter (Qwen4-35B-A3B, Edge0/BailingMoeV3 & Dory 2.0 4B -> HMQ v1/v2)\n"
+                 "HeavyMetal Model Converter (Qwen4, Edge0/Bailing, Dory 2.0 & Mistral 5 Nano / NemoChonk -> HMQ v1/v2)\n"
                  "Usage: %s --src <model_dir> --dst <output_dir> [options]\n"
                  "Options:\n"
                  "  --mode bf16|8b|6b8b|6b8b_v6|5b6b|4b|3b|2b3b\n"
-                 "                             Quantization mode (Dory2: bf16|8b|6b8b|6b8b_v6|5b6b; Qwen4: 6b8b|8b|3b|2b3b)\n"
-                 "  --calib-dir <dir>          Dory2 5b6b calibration directory (calib_manifest.json + calib_tensors.bin)\n"
+                 "                             Quantization mode (NemoChonk: bf16|5b6b; Dory2: bf16|8b|6b8b|6b8b_v6|5b6b; Qwen4: 6b8b|8b|3b|2b3b)\n"
+                 "  --calib-dir <dir>          5b6b calibration directory (calib_manifest.json + calib_tensors.bin)\n"
                  "  --allow-rtn                Allow experimental uncalibrated RTN for Dory2 --mode 5b6b\n"
                  "  --head-bf16                Keep lm_head in exact BF16 instead of quantized\n"
                  "  --ple-4b / --ple-bf16      Compress ple.bin to 4-bit (10.1 GiB, default for 3b/2b3b)\n"
-                 "  --cpu-embed / --gpu-embed  Store embed_tokens in CPU-mmap embed.bin (default for 3b/2b3b)\n"
-                 "  --no-mtp / --with-mtp      Omit MTP3 draft weights (-0.65 GiB, default for 3b/2b3b)\n"
-                 "  --no-vision                Omit Vision Tower (-0.83 GiB, text-only)\n"
+                 "  --cpu-embed / --gpu-embed  Store embed_tokens in CPU-mmap embed.bin (default for NemoChonk & 3b/2b3b)\n"
+                 "  --no-mtp / --with-mtp      Omit MTP draft weights (default for 3b/2b3b)\n"
+                 "  --no-vision                Omit Vision Tower (text-only)\n"
                  "  --no-lora                  Skip Recover-LoRA adapter during Edge0/BailingMoeV3 conversion\n"
                  "  --skip-ple                 Reuse existing dst/ple.bin if byte size matches\n"
                  "  --repack-v2                Losslessly repack HMQ v1 -> progressive HMQ v2 (weights_base + weights_delta)\n"
@@ -110,12 +110,11 @@ int main(int argc, char** argv) {
             ropts.verbose = opts.verbose;
             hm::repack_hmq_v1_to_v2(ropts);
         } else {
-            const auto cfg_path = opts.src_dir / "config.json";
-            if (!std::filesystem::exists(cfg_path)) {
-                throw std::runtime_error("Missing config.json in source dir: " + opts.src_dir.string());
-            }
-            const std::string arch = hm::detect_source_model_type(cfg_path);
-            if (arch == "dory2") {
+            const std::string arch = hm::detect_source_model_type_from_dir(opts.src_dir);
+            if (arch == "nemochonk") {
+                if (cpu_embed_override < 0) opts.cpu_embed = true;
+                hm::convert_nemochonk_to_hmq(opts);
+            } else if (arch == "dory2") {
                 hm::convert_dory2_to_hmq(opts);
             } else if (arch == "bailing_moe_v3") {
                 hm::convert_bailing_checkpoint(opts);

@@ -714,6 +714,49 @@ Hash256 compute_dory2_root_hash(uint8_t num_loops,
     return h.finalize();
 }
 
+Hash256 compute_nemochonk_root_hash(std::string_view model_id,
+                                    uint8_t kv_quant_code) noexcept {
+    Blake3Hasher h;
+    static constexpr std::string_view kDomain = "HM_NEMOCHONK_PREFIX_V1";
+    h.update(kDomain.data(), kDomain.size());
+    h.update(&kv_quant_code, 1);
+    h.update_u64_le(static_cast<uint64_t>(model_id.size()));
+    if (!model_id.empty()) {
+        h.update(model_id.data(), model_id.size());
+    }
+    return h.finalize();
+}
+
+Hash256 compute_nemochonk_root_hash(std::string_view model_id,
+                                    std::string_view kv_quant) noexcept {
+    uint8_t quant_code = 1;
+    bool quant_known = false;
+    if (kv_quant == "bf16" || kv_quant == "BF16") {
+        quant_code = 0;
+        quant_known = true;
+    } else if (kv_quant.empty() || kv_quant == "q8_0" || kv_quant == "q8_0_g64" ||
+               kv_quant == "Q8_0" || kv_quant == "Q8_0_G64") {
+        quant_code = 1;
+        quant_known = true;
+    } else if (kv_quant == "trellis4b" || kv_quant == "trellis_kv_4b" ||
+               kv_quant == "trellis" || kv_quant == "tkv4b" ||
+               kv_quant == "TRELLIS4B" || kv_quant == "TRELLIS_KV_4B") {
+        quant_code = 2;
+        quant_known = true;
+    }
+    if (quant_known) {
+        return compute_nemochonk_root_hash(model_id, quant_code);
+    }
+    Blake3Hasher h;
+    static constexpr std::string_view kCustomDomain = "HM_NEMOCHONK_PREFIX_RAW_V1";
+    h.update(kCustomDomain.data(), kCustomDomain.size());
+    h.update_u64_le(static_cast<uint64_t>(model_id.size()));
+    if (!model_id.empty()) h.update(model_id.data(), model_id.size());
+    h.update_u64_le(static_cast<uint64_t>(kv_quant.size()));
+    if (!kv_quant.empty()) h.update(kv_quant.data(), kv_quant.size());
+    return h.finalize();
+}
+
 // -----------------------------------------------------------------------------
 // MemoryKvPageStorage
 // -----------------------------------------------------------------------------

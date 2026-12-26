@@ -32,6 +32,11 @@ constexpr std::string_view kThinkCloseTag = "</think>";
 constexpr std::string_view kToolCallOpenTag = "<tool_call>";
 constexpr std::string_view kToolCallCloseTag = "</tool_call>";
 
+constexpr std::string_view kMistralThinkOpenTag = "[THINK]";
+constexpr std::string_view kMistralThinkCloseTag = "[/THINK]";
+constexpr std::string_view kMistralToolCallsTag = "[TOOL_CALLS]";
+constexpr std::string_view kMistralArgsTag = "[ARGS]";
+
 inline bool is_json_ws(uint8_t c) noexcept {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r';
 }
@@ -1576,7 +1581,22 @@ inline bool is_safe_ascii_string_piece(std::string_view piece) noexcept {
     return true;
 }
 
-bool contains_tool_call_boundary(std::string_view tail, std::string_view piece) noexcept {
+bool contains_tool_call_boundary(
+    std::string_view tail,
+    std::string_view piece,
+    ToolCallFormat fmt = ToolCallFormat::Qwen4
+) noexcept {
+    if (fmt == ToolCallFormat::Mistral5) {
+        if (piece.find(kMistralToolCallsTag) != std::string_view::npos) {
+            return true;
+        }
+        if (tail.empty()) return false;
+        std::string combined;
+        combined.reserve(tail.size() + std::min(piece.size(), kMistralToolCallsTag.size() - 1));
+        combined.append(tail);
+        combined.append(piece.substr(0, std::min(piece.size(), kMistralToolCallsTag.size() - 1)));
+        return combined.find(kMistralToolCallsTag) != std::string::npos;
+    }
     if (piece.find(kToolCallOpenTag) != std::string_view::npos ||
         piece.find(kToolCallCloseTag) != std::string_view::npos) {
         return true;
@@ -1975,22 +1995,44 @@ StructuredConstraint StructuredConstraint::from_request(
     if (const auto* tcv = raw_body.find("tool_choice")) {
         tc = parse_tool_choice(*tcv, tools);
     }
-    return create(std::move(rf), std::move(tc), tool_format, start_in_thinking);
+    return create(std::move(rf), std::move(tc), tool_format, start_in_thinking, tools);
 }
 
 StructuredConstraint StructuredConstraint::create(
     ResponseFormatSpec response_format,
     ToolChoiceSpec tool_choice,
     ToolCallFormat tool_format,
-    bool start_in_thinking
+    bool start_in_thinking,
+    const std::vector<JsonValue>* tools
 ) {
+    if (response_format.active() &&
+        (tool_choice.mode == ToolChoiceMode::Required ||
+         tool_choice.mode == ToolChoiceMode::ForcedFunction)) {
+        throw std::invalid_argument(
+            "Conflicting structured output constraints: 'response_format' (json_object/json_schema) "
+            "cannot be combined with 'tool_choice' ('required' or forced function)");
+    }
+
     StructuredConstraint sc;
     sc.response_format_ = std::move(response_format);
     sc.tool_choice_ = std::move(tool_choice);
     sc.tool_format_ = tool_format;
     sc.start_in_thinking_ = start_in_thinking;
+    if (tools != nullptr) {
+        for (const auto& t : *tools) {
+            std::string name = extract_tool_name(t);
+            if (!name.empty()) {
+                sc.allowed_tool_names_.push_back(std::move(name));
+            }
+        }
+    }
     if (sc.response_format_.active()) {
         sc.json_constraint_ = JsonSchemaConstraint::from_response_format(sc.response_format_);
+    }
+    if (sc.tool_format_ == ToolCallFormat::Mistral5 &&
+        (sc.tool_choice_.mode == ToolChoiceMode::Required ||
+         sc.tool_choice_.mode == ToolChoiceMode::ForcedFunction)) {
+        sc.mistral_args_json_ = JsonSchemaConstraint::json_object();
     }
     sc.forced_prefix_cached_ = sc.forced_prefix(sc.tool_format_);
     sc.reset();
@@ -1999,12 +2041,19 @@ StructuredConstraint StructuredConstraint::create(
 
 std::string StructuredConstraint::forced_prefix(ToolCallFormat fmt) const {
     if (tool_choice_.mode == ToolChoiceMode::ForcedFunction) {
+        if (fmt == ToolCallFormat::Mistral5) {
+            return std::string(kMistralToolCallsTag) + tool_choice_.forced_function_name +
+                   std::string(kMistralArgsTag);
+        }
         if (fmt == ToolCallFormat::Bailing) {
             return "<tool_call>" + tool_choice_.forced_function_name + "\n";
         }
         return "<tool_call>\n<function=" + tool_choice_.forced_function_name + ">\n";
     }
     if (tool_choice_.mode == ToolChoiceMode::Required) {
+        if (fmt == ToolCallFormat::Mistral5) {
+            return std::string(kMistralToolCallsTag);
+        }
         if (fmt == ToolCallFormat::Bailing) {
             return "<tool_call>";
         }
@@ -2023,8 +2072,12 @@ std::vector<int32_t> StructuredConstraint::forbid_tool_call_tokens(
     for (size_t i = 0; i < vocab_pieces.size(); ++i) {
         const std::string_view p = vocab_pieces[i];
         if (p.empty()) continue;
-        if (p.find(kToolCallOpenTag) != std::string_view::npos ||
-            p.find(kToolCallCloseTag) != std::string_view::npos) {
+        if (tool_format_ == ToolCallFormat::Mistral5) {
+            if (p.find(kMistralToolCallsTag) != std::string_view::npos) {
+                ids.push_back(static_cast<int32_t>(i));
+            }
+        } else if (p.find(kToolCallOpenTag) != std::string_view::npos ||
+                   p.find(kToolCallCloseTag) != std::string_view::npos) {
             ids.push_back(static_cast<int32_t>(i));
         }
     }
@@ -2041,37 +2094,145 @@ std::vector<int32_t> StructuredConstraint::forbid_tool_call_tokens(
 }
 
 void StructuredConstraint::reset() {
-    in_thinking_ = start_in_thinking_;
+    if (tool_format_ == ToolCallFormat::Mistral5) {
+        // Mistral 5 prompt ends at [/INST]; when start_in_thinking_ is true,
+        // model may optionally open [THINK]...[/THINK] before post-thinking output.
+        in_thinking_ = false;
+        mistral_think_pending_ = start_in_thinking_;
+    } else {
+        in_thinking_ = start_in_thinking_;
+        mistral_think_pending_ = false;
+    }
     think_tail_.clear();
     prefix_pos_ = 0;
     saw_tool_call_close_ = false;
     tool_tail_.clear();
+    mistral_saw_args_ = false;
+    mistral_saw_name_char_ = false;
+    mistral_tool_name_buf_.clear();
     if (json_constraint_.has_value()) {
         json_constraint_->reset();
+    }
+    if (mistral_args_json_.has_value()) {
+        mistral_args_json_->reset();
     }
 }
 
 void StructuredConstraint::mark_prefix_injected() {
+    in_thinking_ = false;
+    mistral_think_pending_ = false;
     prefix_pos_ = forced_prefix_cached_.size();
-    update_tail(tool_tail_, forced_prefix_cached_, kToolCallCloseTag.size() - 1);
+    const size_t tail_cap = (tool_format_ == ToolCallFormat::Mistral5)
+                                ? (kMistralToolCallsTag.size() - 1)
+                                : (kToolCallCloseTag.size() - 1);
+    update_tail(tool_tail_, forced_prefix_cached_, tail_cap);
+    if (tool_format_ == ToolCallFormat::Mistral5 &&
+        tool_choice_.mode == ToolChoiceMode::ForcedFunction) {
+        mistral_saw_args_ = true;
+        mistral_saw_name_char_ = true;
+    }
 }
 
 bool StructuredConstraint::can_accept_post_thinking(std::string_view piece) const {
     if (piece.empty()) return true;
 
     // 1. Forced tool-call prefix enforcement
+    std::string_view after_prefix = piece;
     if (prefix_pos_ < forced_prefix_cached_.size()) {
         const std::string_view rem = std::string_view(forced_prefix_cached_).substr(prefix_pos_);
         const size_t cmp_len = std::min(rem.size(), piece.size());
         if (piece.substr(0, cmp_len) != rem.substr(0, cmp_len)) {
             return false;
         }
+        after_prefix = piece.substr(cmp_len);
     }
 
-    // 2. tool_choice == "none": forbid <tool_call> / </tool_call> (even across token boundaries)
+    // 2. tool_choice == "none": forbid tool-call boundary tags (even across token boundaries)
     if (tool_choice_.mode == ToolChoiceMode::None) {
-        if (contains_tool_call_boundary(tool_tail_, piece)) {
+        if (contains_tool_call_boundary(tool_tail_, piece, tool_format_)) {
             return false;
+        }
+    }
+
+    // 2b. Mistral 5 Required / ForcedFunction: enforce [TOOL_CALLS]name[ARGS]{valid_json_obj}
+    if (tool_format_ == ToolCallFormat::Mistral5 &&
+        (tool_choice_.mode == ToolChoiceMode::Required ||
+         tool_choice_.mode == ToolChoiceMode::ForcedFunction) &&
+        mistral_args_json_.has_value()) {
+        const bool prefix_done = (prefix_pos_ + (piece.size() - after_prefix.size()) >= forced_prefix_cached_.size());
+        if (prefix_done && !after_prefix.empty()) {
+            const bool eff_saw_args =
+                mistral_saw_args_ ||
+                (tool_choice_.mode == ToolChoiceMode::ForcedFunction &&
+                 prefix_pos_ < forced_prefix_cached_.size());
+            if (!eff_saw_args) {
+                // Expecting exact declared tool name (or valid identifier) followed by [ARGS]
+                if (after_prefix.find(kMistralToolCallsTag) != std::string_view::npos) {
+                    return false;
+                }
+                const std::string cand = mistral_tool_name_buf_ + std::string(after_prefix);
+                if (!allowed_tool_names_.empty()) {
+                    bool matched_any = false;
+                    for (const auto& tname : allowed_tool_names_) {
+                        const std::string target = tname + std::string(kMistralArgsTag);
+                        if (cand.size() <= target.size()) {
+                            if (target.compare(0, cand.size(), cand) == 0) {
+                                matched_any = true;
+                                break;
+                            }
+                        } else if (cand.compare(0, target.size(), target) == 0) {
+                            const std::string_view json_part =
+                                std::string_view(cand).substr(target.size());
+                            if (mistral_args_json_->can_accept_bytes(json_part)) {
+                                matched_any = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!matched_any) return false;
+                } else {
+                    const size_t args_pos = cand.find(kMistralArgsTag);
+                    const std::string_view name_part =
+                        (args_pos == std::string::npos)
+                            ? std::string_view(cand)
+                            : std::string_view(cand).substr(0, args_pos);
+                    // Only allow identifier chars [A-Za-z0-9_.-] (and optional partial suffix of "[ARGS]")
+                    auto is_ident = [](char c) noexcept {
+                        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                               (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+                    };
+                    if (args_pos == std::string::npos) {
+                        size_t partial_args = 0;
+                        for (size_t k = std::min(cand.size(), kMistralArgsTag.size() - 1); k > 0; --k) {
+                            if (std::string_view(cand).substr(cand.size() - k) ==
+                                kMistralArgsTag.substr(0, k)) {
+                                partial_args = k;
+                                break;
+                            }
+                        }
+                        const size_t check_end = cand.size() - partial_args;
+                        if (partial_args > 0 && check_end == 0) return false;
+                        for (size_t i = 0; i < check_end; ++i) {
+                            if (!is_ident(cand[i])) return false;
+                        }
+                    } else {
+                        if (name_part.empty()) return false;
+                        for (char c : name_part) {
+                            if (!is_ident(c)) return false;
+                        }
+                        const std::string_view json_part =
+                            std::string_view(cand).substr(args_pos + kMistralArgsTag.size());
+                        if (!json_part.empty() && !mistral_args_json_->can_accept_bytes(json_part)) {
+                            return false;
+                        }
+                    }
+                }
+            } else if (!saw_tool_call_close_) {
+                // Inside JSON arguments of required/forced tool call
+                if (!mistral_args_json_->can_accept_bytes(after_prefix)) {
+                    return false;
+                }
+            }
         }
     }
 
@@ -2089,28 +2250,72 @@ bool StructuredConstraint::accept_post_thinking(std::string_view piece) {
     if (!can_accept_post_thinking(piece)) return false;
     if (piece.empty()) return true;
 
+    std::string_view after_prefix = piece;
     if (prefix_pos_ < forced_prefix_cached_.size()) {
         const size_t rem = forced_prefix_cached_.size() - prefix_pos_;
-        prefix_pos_ += std::min(rem, piece.size());
+        const size_t adv = std::min(rem, piece.size());
+        prefix_pos_ += adv;
+        after_prefix = piece.substr(adv);
+        if (tool_format_ == ToolCallFormat::Mistral5 &&
+            tool_choice_.mode == ToolChoiceMode::ForcedFunction &&
+            prefix_pos_ == forced_prefix_cached_.size()) {
+            mistral_saw_args_ = true;
+            mistral_saw_name_char_ = true;
+        }
     }
 
-    if (tool_choice_.mode == ToolChoiceMode::Required ||
-        tool_choice_.mode == ToolChoiceMode::ForcedFunction) {
-        if (!saw_tool_call_close_) {
-            if (piece.find(kToolCallCloseTag) != std::string_view::npos) {
-                saw_tool_call_close_ = true;
-            } else if (!tool_tail_.empty()) {
-                std::string combined = tool_tail_;
-                combined.append(piece.substr(0, std::min(piece.size(), kToolCallCloseTag.size() - 1)));
-                if (combined.find(kToolCallCloseTag) != std::string::npos) {
+    if (tool_format_ == ToolCallFormat::Mistral5) {
+        if ((tool_choice_.mode == ToolChoiceMode::Required ||
+             tool_choice_.mode == ToolChoiceMode::ForcedFunction) &&
+            mistral_args_json_.has_value() &&
+            prefix_pos_ == forced_prefix_cached_.size() &&
+            !after_prefix.empty()) {
+            if (!mistral_saw_args_) {
+                mistral_tool_name_buf_.append(after_prefix.data(), after_prefix.size());
+                const size_t args_pos = mistral_tool_name_buf_.find(kMistralArgsTag);
+                if (args_pos != std::string::npos) {
+                    mistral_saw_args_ = true;
+                    mistral_saw_name_char_ = true;
+                    const std::string json_part =
+                        mistral_tool_name_buf_.substr(args_pos + kMistralArgsTag.size());
+                    mistral_tool_name_buf_.clear();
+                    if (!json_part.empty()) {
+                        if (!mistral_args_json_->accept_bytes(json_part)) return false;
+                        if (mistral_args_json_->is_complete()) saw_tool_call_close_ = true;
+                    }
+                } else {
+                    mistral_saw_name_char_ = true;
+                }
+            } else if (!saw_tool_call_close_) {
+                if (!mistral_args_json_->accept_bytes(after_prefix)) {
+                    return false;
+                }
+                if (mistral_args_json_->is_complete()) {
                     saw_tool_call_close_ = true;
                 }
             }
         }
-    }
-
-    if (tool_choice_.mode != ToolChoiceMode::Auto) {
-        update_tail(tool_tail_, piece, kToolCallCloseTag.size() - 1);
+        if (tool_choice_.mode != ToolChoiceMode::Auto) {
+            update_tail(tool_tail_, piece, kMistralToolCallsTag.size() - 1);
+        }
+    } else {
+        if (tool_choice_.mode == ToolChoiceMode::Required ||
+            tool_choice_.mode == ToolChoiceMode::ForcedFunction) {
+            if (!saw_tool_call_close_) {
+                if (piece.find(kToolCallCloseTag) != std::string_view::npos) {
+                    saw_tool_call_close_ = true;
+                } else if (!tool_tail_.empty()) {
+                    std::string combined = tool_tail_;
+                    combined.append(piece.substr(0, std::min(piece.size(), kToolCallCloseTag.size() - 1)));
+                    if (combined.find(kToolCallCloseTag) != std::string::npos) {
+                        saw_tool_call_close_ = true;
+                    }
+                }
+            }
+        }
+        if (tool_choice_.mode != ToolChoiceMode::Auto) {
+            update_tail(tool_tail_, piece, kToolCallCloseTag.size() - 1);
+        }
     }
 
     if (json_constraint_.has_value()) {
@@ -2122,14 +2327,33 @@ bool StructuredConstraint::accept_post_thinking(std::string_view piece) {
 bool StructuredConstraint::can_accept_bytes(std::string_view piece) const {
     if (!is_active() || piece.empty()) return true;
 
+    const std::string_view close_tag =
+        (tool_format_ == ToolCallFormat::Mistral5) ? kMistralThinkCloseTag : kThinkCloseTag;
+
+    if (mistral_think_pending_) {
+        if (piece == kMistralThinkOpenTag) {
+            return true;
+        }
+        if (piece.size() > kMistralThinkOpenTag.size() &&
+            piece.substr(0, kMistralThinkOpenTag.size()) == kMistralThinkOpenTag) {
+            const std::string_view rest = piece.substr(kMistralThinkOpenTag.size());
+            const size_t close_pos = rest.find(kMistralThinkCloseTag);
+            if (close_pos == std::string_view::npos) return true;
+            const size_t after = close_pos + kMistralThinkCloseTag.size();
+            if (after >= rest.size()) return true;
+            return can_accept_post_thinking(rest.substr(after));
+        }
+        return can_accept_post_thinking(piece);
+    }
+
     if (in_thinking_) {
         std::string combined = think_tail_;
         combined.append(piece.data(), piece.size());
-        const size_t close_pos = combined.find(kThinkCloseTag);
+        const size_t close_pos = combined.find(close_tag);
         if (close_pos == std::string::npos) {
             return true;
         }
-        const size_t after = close_pos + kThinkCloseTag.size();
+        const size_t after = close_pos + close_tag.size();
         if (after >= combined.size()) return true;
         return can_accept_post_thinking(std::string_view(combined).substr(after));
     }
@@ -2140,15 +2364,34 @@ bool StructuredConstraint::can_accept_bytes(std::string_view piece) const {
 bool StructuredConstraint::accept_bytes(std::string_view piece) {
     if (!is_active() || piece.empty()) return true;
 
+    const std::string_view close_tag =
+        (tool_format_ == ToolCallFormat::Mistral5) ? kMistralThinkCloseTag : kThinkCloseTag;
+
+    if (mistral_think_pending_) {
+        mistral_think_pending_ = false;
+        if (piece == kMistralThinkOpenTag) {
+            in_thinking_ = true;
+            think_tail_.clear();
+            return true;
+        }
+        if (piece.size() > kMistralThinkOpenTag.size() &&
+            piece.substr(0, kMistralThinkOpenTag.size()) == kMistralThinkOpenTag) {
+            in_thinking_ = true;
+            think_tail_.clear();
+            return accept_bytes(piece.substr(kMistralThinkOpenTag.size()));
+        }
+        return accept_post_thinking(piece);
+    }
+
     if (in_thinking_) {
         std::string combined = think_tail_;
         combined.append(piece.data(), piece.size());
-        const size_t close_pos = combined.find(kThinkCloseTag);
+        const size_t close_pos = combined.find(close_tag);
         if (close_pos == std::string::npos) {
-            update_tail(think_tail_, piece, kThinkCloseTag.size() - 1);
+            update_tail(think_tail_, piece, close_tag.size() - 1);
             return true;
         }
-        const size_t after = close_pos + kThinkCloseTag.size();
+        const size_t after = close_pos + close_tag.size();
         const std::string_view rem = (after < combined.size())
                                          ? std::string_view(combined).substr(after)
                                          : std::string_view{};
@@ -2166,7 +2409,7 @@ bool StructuredConstraint::accept_bytes(std::string_view piece) {
 bool StructuredConstraint::is_complete() const noexcept {
     if (!is_active()) return true;
 
-    if (in_thinking_) {
+    if (in_thinking_ || mistral_think_pending_) {
         if (has_json_constraint() ||
             tool_choice_.mode == ToolChoiceMode::Required ||
             tool_choice_.mode == ToolChoiceMode::ForcedFunction) {
@@ -2206,19 +2449,21 @@ size_t StructuredConstraint::build_allowed_token_mask(
         return n;
     }
 
-    // Fast path: pure JSON constraint outside thinking
-    if (!in_thinking_ && has_json_constraint() && tool_choice_.mode == ToolChoiceMode::Auto) {
+    // Fast path: pure JSON constraint outside thinking (and not awaiting optional [THINK])
+    if (!in_thinking_ && !mistral_think_pending_ &&
+        has_json_constraint() && tool_choice_.mode == ToolChoiceMode::Auto) {
         return json_constraint_->build_allowed_token_mask(vocab_pieces, out_mask, eos_token_ids);
     }
 
-    // Inside thinking: almost all tokens pass unless they complete "</think>"
+    // Inside thinking: almost all tokens pass unless they complete "</think>" / "[/THINK]"
     if (in_thinking_) {
+        const char close_lead = (tool_format_ == ToolCallFormat::Mistral5) ? '[' : '<';
         out_mask.assign(n, 0);
         for (size_t i = 0; i < n; ++i) {
             const std::string_view p = vocab_pieces[i];
             if (p.empty()) continue;
-            // Quick check: can `p` possibly participate in "</think>"?
-            if (think_tail_.empty() && p.find('<') == std::string_view::npos) {
+            // Quick check: can `p` possibly participate in close tag?
+            if (think_tail_.empty() && p.find(close_lead) == std::string_view::npos) {
                 out_mask[i] = 1;
             } else if (can_accept_bytes(p)) {
                 out_mask[i] = 1;
@@ -2237,13 +2482,20 @@ size_t StructuredConstraint::build_allowed_token_mask(
         return allowed;
     }
 
-    // Post-thinking with JSON + tool_choice == None
+    // Post-thinking (or Mistral optional leading [THINK]) with JSON constraint
     if (has_json_constraint()) {
         json_constraint_->build_allowed_token_mask(vocab_pieces, out_mask, eos_token_ids);
         if (tool_choice_.mode == ToolChoiceMode::None) {
             for (size_t i = 0; i < n; ++i) {
-                if (out_mask[i] && contains_tool_call_boundary(tool_tail_, vocab_pieces[i])) {
+                if (out_mask[i] && contains_tool_call_boundary(tool_tail_, vocab_pieces[i], tool_format_)) {
                     out_mask[i] = 0;
+                }
+            }
+        }
+        if (mistral_think_pending_) {
+            for (size_t i = 0; i < n; ++i) {
+                if (vocab_pieces[i] == kMistralThinkOpenTag) {
+                    out_mask[i] = 1;
                 }
             }
         }
@@ -2261,11 +2513,22 @@ size_t StructuredConstraint::build_allowed_token_mask(
     }
 
     // Pure tool_choice constraint (None / Required / ForcedFunction)
+    // Fast path for Mistral5 inside [ARGS] JSON object: reuse JsonSchemaConstraint's 256-entry lead table!
+    if (tool_format_ == ToolCallFormat::Mistral5 &&
+        !mistral_think_pending_ &&
+        (tool_choice_.mode == ToolChoiceMode::Required ||
+         tool_choice_.mode == ToolChoiceMode::ForcedFunction) &&
+        prefix_pos_ == forced_prefix_cached_.size() &&
+        mistral_saw_args_ && !saw_tool_call_close_ &&
+        mistral_args_json_.has_value()) {
+        return mistral_args_json_->build_allowed_token_mask(vocab_pieces, out_mask, eos_token_ids);
+    }
+
     out_mask.assign(n, 0);
     for (size_t i = 0; i < n; ++i) {
         const std::string_view p = vocab_pieces[i];
         if (p.empty()) continue;
-        if (can_accept_post_thinking(p)) {
+        if (can_accept_bytes(p)) {
             out_mask[i] = 1;
         }
     }

@@ -38,12 +38,15 @@ constexpr const char* kChecksumCandidateFiles[] = {
     "weights.hmq",
     "weights_base.hmq",
     "weights_delta.hmq",
+    "vision.hmq",
     "ple.bin",
     "embed.bin",
 };
 
 constexpr const char* kAuxCheckpointFiles[] = {
     "config.json",
+    "params.json",
+    "tekken.json",
     "generation_config.json",
     "tiktoken.model",
     "tokenizer.json",
@@ -592,6 +595,7 @@ void upsert_model_in_config(
     const DiscoveredModel dm = inspect_hmq_dir(installed_dir);
     const bool is_bailing = (dm.model_type == "bailing_moe_v3");
     const bool is_dory2 = (dm.model_type == "dory2");
+    const bool is_nemochonk = (dm.model_type == "nemochonk");
 
     ModelEntryConfig* existing = nullptr;
     for (auto& m : cfg.models) {
@@ -606,6 +610,14 @@ void upsert_model_in_config(
         if (is_bailing || is_dory2) {
             existing->enable_lite = false;
             existing->mtp3_enabled = false;
+        } else if (is_nemochonk) {
+            existing->enable_lite = false;
+            existing->mtp3_enabled = true;
+            if (!existing->mtp_k.has_value()) existing->mtp_k = 2;
+            if (!existing->has_kv_quant) {
+                existing->kv_quant = "q8_0";
+                existing->has_kv_quant = true;
+            }
         } else if (lite_only && ends_with(model_id, "-lite")) {
             existing->enable_lite = false;
         }
@@ -625,12 +637,25 @@ void upsert_model_in_config(
             entry.max_loops = 4;
             entry.recurrent_kv_cache_mode = "per_loop";
             entry.kv_quant = "q8_0";
+            entry.has_kv_quant = true;
             entry.effort_scales_loops = true;
             entry.loop_draft = true;
             entry.draft_loops = 1;
             entry.loop_draft_k = 3;
             entry.max_seq_len = 262144;
             entry.cache_dir = cfg.cache_dir.parent_path() / "kv_l2_dory2_4b_q8";
+        } else if (is_nemochonk) {
+            entry.enable_lite = false;
+            entry.mtp3_enabled = true;
+            entry.mtp_k = 2;
+            entry.kv_quant = "q8_0";
+            entry.has_kv_quant = true;
+            entry.max_slots = 4;
+            entry.max_seq_len = 262144;
+            entry.kv_pool_pages = 4096;
+            entry.gdn_anchors = 8;
+            entry.max_l2_bytes = 32ULL * 1024 * 1024 * 1024;
+            entry.cache_dir = cfg.cache_dir.parent_path() / "kv_l2_nemochonk_nano_q8";
         } else {
             entry.enable_lite = !(lite_only && ends_with(model_id, "-lite"));
             entry.mtp3_enabled = true;
@@ -717,12 +742,13 @@ PullResult pull_from_local_dir(
     std::filesystem::create_directories(staging_dir);
 
     const bool is_hmq = std::filesystem::exists(src_dir / "manifest.json", ec);
-    const bool is_safetensors = !is_hmq && std::filesystem::exists(src_dir / "config.json", ec) &&
-                                dir_has_safetensors(src_dir);
+    const bool has_model_cfg = std::filesystem::exists(src_dir / "config.json", ec) ||
+                               std::filesystem::exists(src_dir / "params.json", ec);
+    const bool is_safetensors = !is_hmq && has_model_cfg && dir_has_safetensors(src_dir);
 
     if (!is_hmq && !is_safetensors) {
         res.message = "Local directory is neither an HMQ checkpoint (missing manifest.json) "
-                      "nor a safetensors checkpoint (missing config.json / *.safetensors): " +
+                      "nor a safetensors checkpoint (missing config.json/params.json or *.safetensors): " +
                       src_dir.string();
         return res;
     }
@@ -771,6 +797,10 @@ PullResult pull_from_local_dir(
             copts.src_dir = src_dir;
             copts.dst_dir = staging_dir;
             copts.verbose = false;
+            if (detect_source_model_type_from_dir(copts.src_dir) == "nemochonk") {
+                copts.mode = QuantMode::Dory5b6b;
+                copts.cpu_embed = true;
+            }
             convert_checkpoint(copts);
             add_checksums_to_manifest(staging_dir);
             if (opts.verify_checksums) {
@@ -846,7 +876,7 @@ PullResult pull_from_hf_repo(
     for (const auto& tf : tree_files) {
         tree_set.insert(tf.path);
         if (tf.path == "manifest.json") has_manifest = true;
-        if (tf.path == "config.json") has_config = true;
+        if (tf.path == "config.json" || tf.path == "params.json") has_config = true;
         if (tf.path.find('/') == std::string::npos && ends_with(tf.path, ".safetensors")) {
             has_safetensors = true;
         }
@@ -855,7 +885,7 @@ PullResult pull_from_hf_repo(
     if (!has_manifest && !(has_config && has_safetensors)) {
         res.message = "Repository '" + repo_id +
                       "' is neither an HMQ repository (missing manifest.json) "
-                      "nor a safetensors checkpoint (missing config.json / *.safetensors)";
+                      "nor a safetensors checkpoint (missing config.json/params.json or *.safetensors)";
         return res;
     }
 
@@ -956,6 +986,7 @@ PullResult pull_from_hf_repo(
                 if (!is_safe_filename(tf.path)) continue;
                 if (ends_with(tf.path, ".safetensors") ||
                     tf.path == "model.safetensors.index.json" ||
+                    tf.path == "consolidated.safetensors.index.json" ||
                     is_aux_file_name(tf.path)) {
                     enqueue(tf.path);
                 }
@@ -973,6 +1004,10 @@ PullResult pull_from_hf_repo(
             copts.src_dir = raw_dir;
             copts.dst_dir = staging_dir;
             copts.verbose = false;
+            if (detect_source_model_type_from_dir(copts.src_dir) == "nemochonk") {
+                copts.mode = QuantMode::Dory5b6b;
+                copts.cpu_embed = true;
+            }
             convert_checkpoint(copts);
             add_checksums_to_manifest(staging_dir);
 
@@ -1072,6 +1107,21 @@ void add_checksums_to_manifest(const std::filesystem::path& hmq_dir) {
         entry.set("blake3", JsonValue(hex));
         entry.set("bytes", JsonValue(static_cast<int64_t>(bytes)));
         checksums.set(fname, std::move(entry));
+    }
+    for (const char* aux_cs : {"tekken.json", "params.json"}) {
+        const auto fp = dir / aux_cs;
+        if (!std::filesystem::exists(fp, ec) || !std::filesystem::is_regular_file(fp, ec)) {
+            continue;
+        }
+        const uint64_t bytes = std::filesystem::file_size(fp, ec);
+        if (ec) {
+            throw std::runtime_error("Failed to stat file for checksum: " + fp.string());
+        }
+        const std::string hex = compute_file_blake3_hex(fp);
+        JsonValue entry = JsonValue::object();
+        entry.set("blake3", JsonValue(hex));
+        entry.set("bytes", JsonValue(static_cast<int64_t>(bytes)));
+        checksums.set(aux_cs, std::move(entry));
     }
 
     root.set("checksums", std::move(checksums));
@@ -1219,6 +1269,8 @@ ChecksumReport verify_hmq_checksums(
             check_size("weights.hmq", m.weights_file_bytes);
         }
         check_size("ple.bin", m.ple_file_bytes);
+        check_size("vision.hmq", m.vision_file_bytes);
+        check_size("embed.bin", m.embed_file_bytes);
     } catch (const std::exception& e) {
         report.errors.push_back(std::string("Invalid HMQ manifest: ") + e.what());
         return report;
@@ -1320,6 +1372,27 @@ const std::vector<BuiltinModelAlias>& builtin_model_aliases() {
             "dory2-4b",
             false,
             "Dory2.0-4B (Calibrated HMQ ABI v2 5b6b + RHT-128 LM5 + BLAKE3, 3.36 GiB)"
+        },
+        {
+            "nemochonk",
+            "thepiratelab/NemoChonk-Nano-95B-A7B-HMQ",
+            "nemochonk-nano",
+            false,
+            "Mistral 5 Nano NemoChonk-95B-A7B (Calibrated 5b6b MXFP4 + 32L GDP + 8L DSA + MTP + Pixtral Vision, 49.1 GiB GPU)"
+        },
+        {
+            "nemochonk-nano",
+            "thepiratelab/NemoChonk-Nano-95B-A7B-HMQ",
+            "nemochonk-nano",
+            false,
+            "Mistral 5 Nano NemoChonk-95B-A7B (Calibrated 5b6b MXFP4 + 32L GDP + 8L DSA + MTP + Pixtral Vision, 49.1 GiB GPU)"
+        },
+        {
+            "nemochonk-5b6b",
+            "thepiratelab/NemoChonk-Nano-95B-A7B-HMQ",
+            "nemochonk-nano",
+            false,
+            "Mistral 5 Nano NemoChonk-95B-A7B (Calibrated 5b6b MXFP4 + 32L GDP + 8L DSA + MTP + Pixtral Vision, 49.1 GiB GPU)"
         },
     };
     return kAliases;

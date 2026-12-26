@@ -1119,4 +1119,219 @@ inline void quantize_affine6_t_inline_tile(
     std::memcpy(dst208 + 4 * kAffine6GroupBytes, sb4, 4 * sizeof(AffineScaleBias));
 }
 
+// ---------------------------------------------------------------------------
+// NemoChonk (Mistral 5 Nano) ABI v2: RHT-128 Site Seeds & Native OCP MXFP4
+// ---------------------------------------------------------------------------
+
+// Shared input sites for NemoChonk RHT128_LM5_G128 projections.
+// Tensors reading the exact same normed activation share a single rht_seed so
+// Metal can fuse `wide_read + RMSNorm + RHT-128` ONCE per input site:
+//   - MixerIn     : gdp.wqkv_gate (fused wq/wk/wv/wo_gate), dsa.qkv (fused wq/wk/wv)
+//   - MixerOut    : gdp.wo, dsa.wo
+//   - IdxQIn      : dsa.idx.wq_b
+//   - FfnIn       : dense.w1, moe.shared_w1
+//   - ShortcutIn  : moe.latent_down
+//   - LatentUpIn  : moe.latent_up
+//   - MtpLinearIn : mtp.linear (block_idx = kNemoChonkMtpBlockIdx = 40)
+enum class NemoChonkRhtSite : uint32_t {
+    MixerIn = 1u,
+    MixerOut = 2u,
+    IdxQIn = 3u,
+    FfnIn = 4u,
+    ShortcutIn = 5u,
+    LatentUpIn = 6u,
+    MtpLinearIn = 7u,
+};
+
+inline constexpr int kNemoChonkMtpBlockIdx = 40;
+
+// Deterministic NemoChonk RHT-128 input sign seed (hm_rht_sign_v1),
+// matching dory2_rht128_seed's exact mixing structure with domain prefix 0x4E430000u ("NC").
+inline uint32_t nemochonk_rht128_seed(int block_idx, NemoChonkRhtSite site) noexcept {
+    uint32_t seed = 0x4E430000u ^ (static_cast<uint32_t>(block_idx) * 0x9E3779B1u) ^
+                    (static_cast<uint32_t>(site) * 0x85EBCA77u);
+    return (seed == 0u) ? 1u : seed;
+}
+
+// Exact OCP E2M1 4-bit floating-point lookup table (sign in bit 3, magnitude in bits 2..0)
+inline constexpr float kMxfp4E2m1Table[16] = {
+     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+
+// Exact OCP E8M0 unsigned 8-bit exponent scale -> IEEE-754 float32
+// Matches PyTorch `torch.float8_e8m0fnu`:
+//   s == 0       -> 2^-127 (0x00400000 subnormal float32)
+//   1 <= s <= 254 -> 2^(s - 127)
+//   s == 255     -> quiet NaN
+inline float e8m0_to_float(uint8_t s) noexcept {
+    if (s == 255u) {
+        return std::bit_cast<float>(0x7FC00000u);
+    }
+    if (s == 0u) {
+        return std::bit_cast<float>(0x00400000u); // exact 2^-127
+    }
+    return std::bit_cast<float>(static_cast<uint32_t>(s) << 23u);
+}
+
+// Bit-exact transpose of one OCP MXFP4 matrix [N, K] from row-major MXFP4_G32:
+//   src_q [N, K/2]  (even k in lo nibble, odd k in hi nibble)
+//   src_s [N, K/32] (E8M0 scale per 32 consecutive K elements)
+// into neuron-major MXFP4_G32_T (logical [N, K], 0-ULP bit-exact):
+//   dst_q [K, N/2]  (even n in lo nibble, odd n in hi nibble)
+//   dst_s [K/32, N] (E8M0 scale for (k/32, n))
+// Requires N % 2 == 0 and K % 32 == 0.
+inline void transpose_mxfp4_g32_to_t(
+    const uint8_t* src_q,
+    const uint8_t* src_s,
+    size_t N,
+    size_t K,
+    uint8_t* dst_q,
+    uint8_t* dst_s
+) noexcept {
+    const size_t half_k = K >> 1u;
+    const size_t half_n = N >> 1u;
+    const size_t k_groups = K / kMxfp4GroupSize;
+
+    // Cache-tiled 2x2 nibble block transpose:
+    //   b0 = src_q[2*j,   c] = nib(2j,   2c) | (nib(2j,   2c+1) << 4)
+    //   b1 = src_q[2*j+1, c] = nib(2j+1, 2c) | (nib(2j+1, 2c+1) << 4)
+    //   dst_q[2*c,   j] = (b0 & 0x0F) | ((b1 & 0x0F) << 4)
+    //   dst_q[2*c+1, j] = (b0 >> 4)   | (b1 & 0xF0)
+    constexpr size_t kTileJ = 16u;
+    constexpr size_t kTileC = 32u;
+    for (size_t j0 = 0; j0 < half_n; j0 += kTileJ) {
+        const size_t j1 = std::min(half_n, j0 + kTileJ);
+        for (size_t c0 = 0; c0 < half_k; c0 += kTileC) {
+            const size_t c1 = std::min(half_k, c0 + kTileC);
+            for (size_t j = j0; j < j1; ++j) {
+                const uint8_t* row0 = src_q + (2u * j) * half_k;
+                const uint8_t* row1 = src_q + (2u * j + 1u) * half_k;
+                for (size_t c = c0; c < c1; ++c) {
+                    const uint8_t b0 = row0[c];
+                    const uint8_t b1 = row1[c];
+                    dst_q[(2u * c) * half_n + j] =
+                        static_cast<uint8_t>((b0 & 0x0Fu) | ((b1 & 0x0Fu) << 4u));
+                    dst_q[(2u * c + 1u) * half_n + j] =
+                        static_cast<uint8_t>((b0 >> 4u) | (b1 & 0xF0u));
+                }
+            }
+        }
+    }
+
+    // Cache-tiled E8M0 scale transpose [N, K/32] -> [K/32, N]
+    constexpr size_t kScaleTile = 32u;
+    for (size_t n0 = 0; n0 < N; n0 += kScaleTile) {
+        const size_t n1 = std::min(N, n0 + kScaleTile);
+        for (size_t g0 = 0; g0 < k_groups; g0 += kScaleTile) {
+            const size_t g1 = std::min(k_groups, g0 + kScaleTile);
+            for (size_t n = n0; n < n1; ++n) {
+                const uint8_t* s_row = src_s + n * k_groups;
+                for (size_t g = g0; g < g1; ++g) {
+                    dst_s[g * N + n] = s_row[g];
+                }
+            }
+        }
+    }
+}
+
+// Exact inverse of transpose_mxfp4_g32_to_t: MXFP4_G32_T [K, N/2] + [K/32, N] -> MXFP4_G32 [N, K/2] + [N, K/32].
+inline void transpose_mxfp4_g32_t_to_rowmajor(
+    const uint8_t* src_q,
+    const uint8_t* src_s,
+    size_t N,
+    size_t K,
+    uint8_t* dst_q,
+    uint8_t* dst_s
+) noexcept {
+    const size_t half_k = K >> 1u;
+    const size_t half_n = N >> 1u;
+    const size_t k_groups = K / kMxfp4GroupSize;
+
+    constexpr size_t kTileC = 16u;
+    constexpr size_t kTileJ = 32u;
+    for (size_t c0 = 0; c0 < half_k; c0 += kTileC) {
+        const size_t c1 = std::min(half_k, c0 + kTileC);
+        for (size_t j0 = 0; j0 < half_n; j0 += kTileJ) {
+            const size_t j1 = std::min(half_n, j0 + kTileJ);
+            for (size_t c = c0; c < c1; ++c) {
+                const uint8_t* row0 = src_q + (2u * c) * half_n;
+                const uint8_t* row1 = src_q + (2u * c + 1u) * half_n;
+                for (size_t j = j0; j < j1; ++j) {
+                    const uint8_t t0 = row0[j];
+                    const uint8_t t1 = row1[j];
+                    dst_q[(2u * j) * half_k + c] =
+                        static_cast<uint8_t>((t0 & 0x0Fu) | ((t1 & 0x0Fu) << 4u));
+                    dst_q[(2u * j + 1u) * half_k + c] =
+                        static_cast<uint8_t>((t0 >> 4u) | (t1 & 0xF0u));
+                }
+            }
+        }
+    }
+
+    constexpr size_t kScaleTile = 32u;
+    for (size_t g0 = 0; g0 < k_groups; g0 += kScaleTile) {
+        const size_t g1 = std::min(k_groups, g0 + kScaleTile);
+        for (size_t n0 = 0; n0 < N; n0 += kScaleTile) {
+            const size_t n1 = std::min(N, n0 + kScaleTile);
+            for (size_t g = g0; g < g1; ++g) {
+                const uint8_t* s_row = src_s + g * N;
+                for (size_t n = n0; n < n1; ++n) {
+                    dst_s[n * k_groups + g] = s_row[n];
+                }
+            }
+        }
+    }
+}
+
+// Reference CPU dequantization of row-major MXFP4_G32 [N, K] into FP32 [N, K]
+inline void dequantize_mxfp4_g32_matrix(
+    const uint8_t* src_q,
+    const uint8_t* src_s,
+    size_t N,
+    size_t K,
+    float* dst_f32
+) noexcept {
+    const size_t half_k = K >> 1u;
+    const size_t k_groups = K / kMxfp4GroupSize;
+    for (size_t n = 0; n < N; ++n) {
+        const uint8_t* q_row = src_q + n * half_k;
+        const uint8_t* s_row = src_s + n * k_groups;
+        float* out_row = dst_f32 + n * K;
+        for (size_t g = 0; g < k_groups; ++g) {
+            const float sc = e8m0_to_float(s_row[g]);
+            const uint8_t* qg = q_row + g * kMxfp4GroupBytes;
+            float* og = out_row + g * kMxfp4GroupSize;
+            for (size_t b = 0; b < kMxfp4GroupBytes; ++b) {
+                const uint8_t byte = qg[b];
+                og[2u * b] = kMxfp4E2m1Table[byte & 0x0Fu] * sc;
+                og[2u * b + 1u] = kMxfp4E2m1Table[(byte >> 4u) & 0x0Fu] * sc;
+            }
+        }
+    }
+}
+
+// Reference CPU dequantization of transposed neuron-major MXFP4_G32_T (logical [N, K]) into row-major FP32 [N, K]
+inline void dequantize_mxfp4_g32_t_matrix(
+    const uint8_t* src_q,
+    const uint8_t* src_s,
+    size_t N,
+    size_t K,
+    float* dst_f32
+) noexcept {
+    const size_t half_n = N >> 1u;
+    for (size_t k = 0; k < K; ++k) {
+        const size_t g = k / kMxfp4GroupSize;
+        const uint8_t* q_row = src_q + k * half_n;
+        const uint8_t* s_row = src_s + g * N;
+        for (size_t j = 0; j < half_n; ++j) {
+            const uint8_t byte = q_row[j];
+            const size_t n0 = 2u * j;
+            const size_t n1 = n0 + 1u;
+            dst_f32[n0 * K + k] = kMxfp4E2m1Table[byte & 0x0Fu] * e8m0_to_float(s_row[n0]);
+            dst_f32[n1 * K + k] = kMxfp4E2m1Table[(byte >> 4u) & 0x0Fu] * e8m0_to_float(s_row[n1]);
+        }
+    }
+}
+
 } // namespace hm

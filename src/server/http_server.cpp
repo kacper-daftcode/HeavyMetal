@@ -673,6 +673,15 @@ ChatCompletionRequest HttpServer::parse_chat_completion_request(
         req.sampling.top_p = static_cast<float>(v);
     }
 
+    if (const auto* mp = body.find("min_p"); mp && !mp->is_null()) {
+        if (!mp->is_number()) throw std::invalid_argument("'min_p' must be a number");
+        double v = mp->as_double();
+        if (!std::isfinite(v) || v < 0.0 || v > 1.0) {
+            throw std::invalid_argument("'min_p' must be a finite number in [0, 1]");
+        }
+        req.sampling.min_p = static_cast<float>(v);
+    }
+
     if (const auto* tk = body.find("top_k"); tk && !tk->is_null()) {
         if (!tk->is_int()) throw std::invalid_argument("'top_k' must be an integer");
         int64_t v = tk->as_int();
@@ -898,19 +907,43 @@ ChatCompletionRequest HttpServer::parse_chat_completion_request(
         parse_chat_template_kwargs_obj(*ctk, "chat_template_kwargs.");
     }
 
-    // Validate superset thinking settings upfront (rejects unknown strings & enable_thinking conflicts).
-    // Architecture-specific validation (e.g. Qwen4 rejecting "medium" vs Dory2 accepting "medium")
-    // runs in handle_chat_completions AFTER target model resolution (including "auto" routing).
+    // Normalize reasoning_effort to lowercase and validate the valid superset across
+    // Qwen4 / Dory2 / Mistral5 upfront (rejecting unknown strings & universal conflicts).
+    // Architecture-specific validation (e.g., Qwen4/Dory2 rejecting enable_thinking=false + "low"
+    // or Qwen4 rejecting "medium"/"minimal"/"max") runs post-routing after target resolution.
+    if (req.reasoning_effort.has_value()) {
+        for (char& ch : *req.reasoning_effort) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
     {
-        const Dory2ThinkingControls pre_ctrl = Dory2ChatRenderer::normalize_thinking_controls(
-            req.enable_thinking, req.reasoning_effort, req.medium_effort);
-        req.effective_reasoning_effort = pre_ctrl.effective_reasoning_effort;
+        const bool mistral_superset_case =
+            req.reasoning_effort.has_value() &&
+            (*req.reasoning_effort == "minimal" ||
+             (*req.reasoning_effort == "low" &&
+              req.enable_thinking.has_value() && !*req.enable_thinking));
+        if (mistral_superset_case) {
+            req.effective_reasoning_effort = Mistral5ChatRenderer::normalize_reasoning_effort(
+                req.enable_thinking, req.reasoning_effort);
+        } else {
+            const Dory2ThinkingControls pre_ctrl = Dory2ChatRenderer::normalize_thinking_controls(
+                req.enable_thinking, req.reasoning_effort, req.medium_effort);
+            req.effective_reasoning_effort = pre_ctrl.effective_reasoning_effort;
+        }
     }
+    ResponseFormatSpec rf_spec;
     if (!req.response_format.is_null()) {
-        (void)parse_response_format(req.response_format);
+        rf_spec = parse_response_format(req.response_format);
     }
+    ToolChoiceSpec tc_spec;
     if (!req.tool_choice.is_null()) {
-        (void)parse_tool_choice(req.tool_choice, req.tools.empty() ? nullptr : &req.tools);
+        tc_spec = parse_tool_choice(req.tool_choice, req.tools.empty() ? nullptr : &req.tools);
+    }
+    if (rf_spec.active() &&
+        (tc_spec.mode == ToolChoiceMode::Required || tc_spec.mode == ToolChoiceMode::ForcedFunction)) {
+        throw std::invalid_argument(
+            "Conflicting request parameters: 'response_format' (json_object/json_schema) "
+            "cannot be combined with 'tool_choice' ('required' or forced function)");
     }
     (void)Qwen4ChatRenderer::normalize_messages(req.messages, req.preserve_thinking, false);
     validate_image_uris_policy(req.messages, allow_local_files);
@@ -1000,6 +1033,15 @@ CompletionRequest HttpServer::parse_completion_request(
             throw std::invalid_argument("'top_p' must be a finite number in (0, 1]");
         }
         req.sampling.top_p = static_cast<float>(v);
+    }
+
+    if (const auto* mp = body.find("min_p"); mp && !mp->is_null()) {
+        if (!mp->is_number()) throw std::invalid_argument("'min_p' must be a number");
+        double v = mp->as_double();
+        if (!std::isfinite(v) || v < 0.0 || v > 1.0) {
+            throw std::invalid_argument("'min_p' must be a finite number in [0, 1]");
+        }
+        req.sampling.min_p = static_cast<float>(v);
     }
     if (const auto* tk = body.find("top_k"); tk && !tk->is_null()) {
         if (!tk->is_int()) throw std::invalid_argument("'top_k' must be an integer");
@@ -2597,9 +2639,14 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
     }
 
     // Apply target-model-specific thinking/effort validation AFTER model resolution (including "auto"):
-    // Dory2 accepts "medium" (mapping to medium_effort=true); Qwen4 strictly rejects "medium" with HTTP 400.
+    // Mistral5 accepts ("off"/"none"/"minimal"/"low" -> "low", "medium"/"high"/"on" -> "high", "xhigh"/"max" -> "max");
+    // Dory2 accepts "medium" (mapping to medium_effort=true); Qwen4 strictly rejects "medium"/"minimal" with HTTP 400.
+    const bool is_mistral5 = backend_->uses_mistral5_format_for_model(parsed.model);
     try {
-        if (backend_->supports_medium_effort_for_model(parsed.model)) {
+        if (is_mistral5) {
+            parsed.effective_reasoning_effort = Mistral5ChatRenderer::normalize_reasoning_effort(
+                parsed.enable_thinking, parsed.reasoning_effort);
+        } else if (backend_->supports_medium_effort_for_model(parsed.model)) {
             const Dory2ThinkingControls ctrl = Dory2ChatRenderer::normalize_thinking_controls(
                 parsed.enable_thinking, parsed.reasoning_effort, parsed.medium_effort);
             parsed.effective_reasoning_effort = ctrl.effective_reasoning_effort;
@@ -2615,12 +2662,30 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
     total_requests_.fetch_add(1, std::memory_order_relaxed);
     const int64_t created = unix_timestamp_now();
 
-    StreamParserConfig pcfg;
-    pcfg.start_in_thinking = (parsed.effective_reasoning_effort != "off") && !parsed.effective_force_empty_think();
-    pcfg.tools = parsed.tools;
-    pcfg.call_id_prefix = "call_";
-    pcfg.bailing_tool_format = backend_->uses_bailing_tool_format_for_model(parsed.model);
-    Qwen4StreamParser stream_parser(std::move(pcfg));
+    std::unique_ptr<Qwen4StreamParser> qwen_parser;
+    std::unique_ptr<Mistral5StreamParser> mistral_parser;
+    if (is_mistral5) {
+        Mistral5StreamParserConfig mcfg;
+        mcfg.start_in_thinking = false; // Mistral 5 emits explicit [THINK]...[/THINK] tokens
+        mcfg.call_id_prefix = "call_";
+        mistral_parser = std::make_unique<Mistral5StreamParser>(std::move(mcfg));
+    } else {
+        StreamParserConfig pcfg;
+        pcfg.start_in_thinking = (parsed.effective_reasoning_effort != "off") && !parsed.effective_force_empty_think();
+        pcfg.tools = parsed.tools;
+        pcfg.call_id_prefix = "call_";
+        pcfg.bailing_tool_format = backend_->uses_bailing_tool_format_for_model(parsed.model);
+        qwen_parser = std::make_unique<Qwen4StreamParser>(std::move(pcfg));
+    }
+    auto feed_raw_stream = [&](std::string_view raw) -> StreamDelta {
+        return mistral_parser ? mistral_parser->feed(raw) : qwen_parser->feed(raw);
+    };
+    auto finish_raw_stream = [&]() -> StreamDelta {
+        return mistral_parser ? mistral_parser->finish() : qwen_parser->finish();
+    };
+    auto raw_stream_has_tools = [&]() -> bool {
+        return mistral_parser ? mistral_parser->has_tool_calls() : qwen_parser->has_tool_calls();
+    };
 
     std::atomic<bool> client_disconnected{false};
     parsed.poll_disconnected = [client_fd, this, &client_disconnected]() -> bool {
@@ -2760,7 +2825,7 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
                 return;
             }
             if (!sc.raw_text.empty()) {
-                StreamDelta d = stream_parser.feed(sc.raw_text);
+                StreamDelta d = feed_raw_stream(sc.raw_text);
                 emit_sse_delta(d);
             } else if (!sc.reasoning_delta.empty() || !sc.content_delta.empty() || !sc.tool_calls.empty()) {
                 StreamDelta d;
@@ -2833,11 +2898,11 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
         }
 
         if (!client_disconnected.load(std::memory_order_acquire)) {
-            StreamDelta tail = stream_parser.finish();
+            StreamDelta tail = finish_raw_stream();
             emit_sse_delta(tail);
         }
 
-        if (stream_parser.has_tool_calls()) {
+        if (raw_stream_has_tools()) {
             has_any_tool_calls = true;
         }
 
@@ -2913,7 +2978,7 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
             return;
         }
         if (!sc.raw_text.empty()) {
-            append_delta(stream_parser.feed(sc.raw_text));
+            append_delta(feed_raw_stream(sc.raw_text));
         } else {
             acc_reasoning += sc.reasoning_delta;
             acc_content += sc.content_delta;
@@ -2955,7 +3020,7 @@ bool HttpServer::handle_chat_completions(int client_fd, const HttpRequest& req, 
                                      parsed.model, t_req_start, final_usage, status_code, backend_error);
     }
 
-    append_delta(stream_parser.finish());
+    append_delta(finish_raw_stream());
 
     total_prompt_tokens_.fetch_add(final_usage.prompt_tokens, std::memory_order_relaxed);
     total_completion_tokens_.fetch_add(final_usage.completion_tokens, std::memory_order_relaxed);
@@ -3333,8 +3398,12 @@ bool HttpServer::handle_anthropic_messages(int client_fd, const HttpRequest& req
         }
     }
 
+    const bool is_mistral5 = backend_->uses_mistral5_format_for_model(parsed.model);
     try {
-        if (backend_->supports_medium_effort_for_model(parsed.model)) {
+        if (is_mistral5) {
+            parsed.effective_reasoning_effort = Mistral5ChatRenderer::normalize_reasoning_effort(
+                parsed.enable_thinking, parsed.reasoning_effort);
+        } else if (backend_->supports_medium_effort_for_model(parsed.model)) {
             const Dory2ThinkingControls ctrl = Dory2ChatRenderer::normalize_thinking_controls(
                 parsed.enable_thinking, parsed.reasoning_effort, parsed.medium_effort);
             parsed.effective_reasoning_effort = ctrl.effective_reasoning_effort;
@@ -3349,12 +3418,27 @@ bool HttpServer::handle_anthropic_messages(int client_fd, const HttpRequest& req
 
     total_requests_.fetch_add(1, std::memory_order_relaxed);
 
-    StreamParserConfig pcfg;
-    pcfg.start_in_thinking = (parsed.effective_reasoning_effort != "off") && !parsed.effective_force_empty_think();
-    pcfg.tools = parsed.tools;
-    pcfg.call_id_prefix = "toolu_";
-    pcfg.bailing_tool_format = backend_->uses_bailing_tool_format_for_model(parsed.model);
-    Qwen4StreamParser stream_parser(std::move(pcfg));
+    std::unique_ptr<Qwen4StreamParser> qwen_parser;
+    std::unique_ptr<Mistral5StreamParser> mistral_parser;
+    if (is_mistral5) {
+        Mistral5StreamParserConfig mcfg;
+        mcfg.start_in_thinking = false;
+        mcfg.call_id_prefix = "toolu_";
+        mistral_parser = std::make_unique<Mistral5StreamParser>(std::move(mcfg));
+    } else {
+        StreamParserConfig pcfg;
+        pcfg.start_in_thinking = (parsed.effective_reasoning_effort != "off") && !parsed.effective_force_empty_think();
+        pcfg.tools = parsed.tools;
+        pcfg.call_id_prefix = "toolu_";
+        pcfg.bailing_tool_format = backend_->uses_bailing_tool_format_for_model(parsed.model);
+        qwen_parser = std::make_unique<Qwen4StreamParser>(std::move(pcfg));
+    }
+    auto feed_raw_stream = [&](std::string_view raw) -> StreamDelta {
+        return mistral_parser ? mistral_parser->feed(raw) : qwen_parser->feed(raw);
+    };
+    auto finish_raw_stream = [&]() -> StreamDelta {
+        return mistral_parser ? mistral_parser->finish() : qwen_parser->finish();
+    };
 
     std::atomic<bool> client_disconnected{false};
     parsed.poll_disconnected = [client_fd, this, &client_disconnected]() -> bool {
@@ -3440,7 +3524,7 @@ bool HttpServer::handle_anthropic_messages(int client_fd, const HttpRequest& req
                 return;
             }
             if (!sc.raw_text.empty()) {
-                emit_delta(stream_parser.feed(sc.raw_text));
+                emit_delta(feed_raw_stream(sc.raw_text));
             } else if (!sc.reasoning_delta.empty() || !sc.content_delta.empty() || !sc.tool_calls.empty()) {
                 StreamDelta d;
                 d.reasoning_content = sc.reasoning_delta;
@@ -3495,7 +3579,7 @@ bool HttpServer::handle_anthropic_messages(int client_fd, const HttpRequest& req
         }
 
         if (!client_disconnected.load(std::memory_order_acquire)) {
-            emit_delta(stream_parser.finish());
+            emit_delta(finish_raw_stream());
         }
 
         total_prompt_tokens_.fetch_add(final_usage.prompt_tokens, std::memory_order_relaxed);
@@ -3545,7 +3629,7 @@ bool HttpServer::handle_anthropic_messages(int client_fd, const HttpRequest& req
             return;
         }
         if (!sc.raw_text.empty()) {
-            append_delta(stream_parser.feed(sc.raw_text));
+            append_delta(feed_raw_stream(sc.raw_text));
         } else {
             acc_reasoning += sc.reasoning_delta;
             acc_content += sc.content_delta;
@@ -3582,7 +3666,7 @@ bool HttpServer::handle_anthropic_messages(int client_fd, const HttpRequest& req
                                      parsed.model, t_req_start, final_usage, status_code, backend_error);
     }
 
-    append_delta(stream_parser.finish());
+    append_delta(finish_raw_stream());
 
     total_prompt_tokens_.fetch_add(final_usage.prompt_tokens, std::memory_order_relaxed);
     total_completion_tokens_.fetch_add(final_usage.completion_tokens, std::memory_order_relaxed);

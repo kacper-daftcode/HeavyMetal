@@ -15,6 +15,7 @@ namespace hm {
 struct SamplingParams {
     float temperature = 0.0f;       // 0.0 = deterministic greedy
     float top_p = 0.95f;
+    float min_p = 0.0f;             // 0.0 = disabled; keeps tokens with prob >= min_p * max_prob
     int32_t top_k = 20;
     float presence_penalty = 0.0f;
     float repetition_penalty = 1.0f;
@@ -84,8 +85,10 @@ public:
         const double inv_temp = 1.0 / static_cast<double>(std::max(p.temperature, 1e-6f));
         const bool use_topk = (p.top_k > 0 && static_cast<size_t>(p.top_k) < vocab_size);
         const bool use_topp = (p.top_p > 0.0f && p.top_p < 1.0f);
+        const bool use_minp = (p.min_p > 0.0f);
 
-        // Pure temperature softmax without top-k / top-p truncation: O(V) without sorting 248K pairs
+        // Pure temperature softmax (with optional min_p) without top-k / top-p truncation:
+        // O(V) without sorting 248K pairs! Note prob_i >= min_p * max_prob iff exp((v - max_l)*inv_temp) >= min_p.
         if (!use_topk && !use_topp) {
             float max_l = neg_inf;
             int32_t max_id = 0;
@@ -97,14 +100,19 @@ public:
                 }
             }
             if (!std::isfinite(max_l)) return max_id;
+            if (use_minp && p.min_p >= 1.0f) return max_id;
 
+            const double minp_thresh = use_minp ? static_cast<double>(p.min_p) : 0.0;
             std::vector<double> probs(vocab_size);
             double sum = 0.0;
             for (size_t i = 0; i < vocab_size; ++i) {
                 const float v = get_logit(i);
-                const double pr = std::isfinite(v)
-                                      ? std::exp((static_cast<double>(v) - static_cast<double>(max_l)) * inv_temp)
-                                      : 0.0;
+                double pr = std::isfinite(v)
+                                ? std::exp((static_cast<double>(v) - static_cast<double>(max_l)) * inv_temp)
+                                : 0.0;
+                if (use_minp && static_cast<int32_t>(i) != max_id && pr < minp_thresh) {
+                    pr = 0.0;
+                }
                 probs[i] = pr;
                 sum += pr;
             }
@@ -117,7 +125,7 @@ public:
                 acc += probs[i];
                 if (r < acc) return static_cast<int32_t>(i);
             }
-            return static_cast<int32_t>(vocab_size - 1);
+            return max_id;
         }
 
         // Candidate selection: size-k min-heap (zero 2 MiB full-vocab copy!) or full vocab for top-p only
@@ -172,11 +180,33 @@ public:
         const double inv_sum = 1.0 / sum;
         for (double& pr : probs) pr *= inv_sum;
 
-        // Top-p nucleus truncation
+        // min_p relative probability truncation (always keeps top-1)
         size_t keep = probs.size();
+        if (use_minp) {
+            if (p.min_p >= 1.0f) {
+                keep = 1;
+            } else {
+                const double min_thresh = static_cast<double>(p.min_p) * probs[0];
+                size_t k_minp = 1;
+                while (k_minp < keep && probs[k_minp] >= min_thresh) {
+                    ++k_minp;
+                }
+                keep = k_minp;
+            }
+            if (use_topp && keep > 1) {
+                double minp_sum = 0.0;
+                for (size_t i = 0; i < keep; ++i) minp_sum += probs[i];
+                if (minp_sum > 0.0 && std::isfinite(minp_sum)) {
+                    const double inv_minp = 1.0 / minp_sum;
+                    for (size_t i = 0; i < keep; ++i) probs[i] *= inv_minp;
+                }
+            }
+        }
+
+        // Top-p nucleus truncation
         if (use_topp) {
             double cum = 0.0;
-            for (size_t i = 0; i < probs.size(); ++i) {
+            for (size_t i = 0; i < keep; ++i) {
                 cum += probs[i];
                 if (cum >= static_cast<double>(p.top_p)) {
                     keep = i + 1;

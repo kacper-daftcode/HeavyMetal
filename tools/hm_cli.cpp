@@ -600,6 +600,17 @@ int cmd_inspect(int argc, char** argv) {
                     m.dory2_config.vocab_size,
                     m.dory2_config.max_position_embeddings,
                     m.converter_abi_version);
+    } else if (m.is_nemochonk()) {
+        const auto& nc = m.nemochonk_config;
+        std::printf("  NemoChonk: blocks=%d (sublayers=%d) dim=%d vocab=%d experts=%d(top%d,lat=%d) "
+                    "mtp=%d(d=%d) vision=%s(%.2f GiB) embed_mmap=%s abi=v%u\n",
+                    nc.n_blocks, nc.n_sublayers, nc.dim, nc.vocab_size,
+                    nc.moe_num_experts, nc.moe_num_experts_per_tok, nc.moe_expert_latent_dim,
+                    nc.mtp_n_layers, nc.mtp_depth,
+                    m.vision_file_bytes > 0 ? "YES" : "NO",
+                    static_cast<double>(m.vision_file_bytes) / (1024.0 * 1024.0 * 1024.0),
+                    m.embed_file_bytes > 0 ? "YES" : "NO",
+                    m.converter_abi_version);
     }
 
     std::map<std::string, std::pair<size_t, uint64_t>> by_role;
@@ -656,6 +667,18 @@ int cmd_inspect(int argc, char** argv) {
                 probes = {"model.language_model.layers.0.mlp.experts.gate_up_proj",
                           "model.language_model.layers.0.linear_attn.in_proj_qkvz.weight",
                           "lm_head.weight"};
+                break;
+            case hm::ModelArchitecture::NemoChonk:
+                probes = {"layers.0.gdp.wqkv_gate",
+                          "layers.0.dense.w2",
+                          "layers.3.dsa.qkv",
+                          "layers.3.moe.experts_w1",
+                          "layers.3.moe.experts_w2",
+                          "layers.3.moe.shared_w2",
+                          "mtp.linear",
+                          "mtp.moe.experts_w1",
+                          "mtp.moe.experts_w2",
+                          "lm_head"};
                 break;
             case hm::ModelArchitecture::Unknown:
                 break;
@@ -739,12 +762,11 @@ int cmd_convert(int argc, char** argv) {
         ropts.num_threads = opts.num_threads;
         hm::repack_hmq_v1_to_v2(ropts);
     } else {
-        const auto cfg_path = opts.src_dir / "config.json";
-        if (!std::filesystem::exists(cfg_path)) {
-            throw std::runtime_error("Missing config.json in source dir: " + opts.src_dir.string());
-        }
-        const std::string arch = hm::detect_source_model_type(cfg_path);
-        if (arch == "dory2") {
+        const std::string arch = hm::detect_source_model_type_from_dir(opts.src_dir);
+        if (arch == "nemochonk") {
+            if (cpu_embed_override < 0) opts.cpu_embed = true;
+            hm::convert_nemochonk_to_hmq(opts);
+        } else if (arch == "dory2") {
             hm::convert_dory2_to_hmq(opts);
         } else if (arch == "bailing_moe_v3") {
             hm::convert_bailing_checkpoint(opts);

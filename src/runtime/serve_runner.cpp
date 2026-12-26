@@ -72,12 +72,13 @@ void print_serve_usage(const char* prog) {
         "  --kv-pages <P>             KV pool pages (64 tok/page)\n"
         "  --gdn-anchors <N>          Max L1 RAM recurrent state anchors\n"
         "  --mtp3 / --no-mtp3         Enable/disable Qwen4 MTP3 speculative decoding\n"
+        "  --mtp-k <0..3>             NemoChonk native MTP speculative depth (default: 2)\n"
         "  --mtp-shortlist <N>        MTP3 draft vocab shortlist (0=full)\n"
         "  --fast-i8                  Enable INT8 dynamic prefill\n"
         "  --loops <1..4>             Dory 2.0 default recurrent loops (alias: --num-loops; default: 2)\n"
         "  --max-loops <1..4>         Dory 2.0 max allocated loops (default: 4)\n"
         "  --kv-mode <mode>           Dory 2.0 KV cache mode: per_loop | last_loop (alias: --kv-cache-mode)\n"
-        "  --kv-quant <dtype>         Dory 2.0 KV quant: bf16 | q8_0 (default: bf16)\n"
+        "  --kv-quant <dtype>         KV quant: bf16 | q8_0 | trellis4b (NemoChonk)\n"
         "  --loop-draft / --no-loop-draft  Toggle experimental Dory 2.0 loop self-speculation (default: OFF)\n"
         "  --draft-loops <1..3>       Dory 2.0 loop_draft draft loop count (default: 1)\n"
         "  --loop-draft-k <1..3>      Dory 2.0 loop_draft draft tokens per verify (default: 3)\n"
@@ -162,6 +163,7 @@ int run_serve_cli(int argc, char** argv, const char* prog_name) {
         bool explicit_kv_pages = false;
         bool explicit_gdn_anchors = false;
         bool explicit_mtp3 = false;
+        bool explicit_mtp_k = false;
         bool explicit_mtp_shortlist = false;
         bool explicit_fast_i8 = false;
         bool explicit_num_loops = false;
@@ -260,6 +262,10 @@ int run_serve_cli(int argc, char** argv, const char* prog_name) {
             } else if (a == "--no-mtp3") {
                 cli_model.mtp3_enabled = false;
                 explicit_mtp3 = true;
+            } else if (a == "--mtp-k") {
+                cli_model.mtp_k = static_cast<uint32_t>(parse_u64(a, need_val(a, i), 0, 3));
+                cli_model.mtp3_enabled = (*cli_model.mtp_k > 0u);
+                explicit_mtp_k = true;
             } else if (a == "--mtp-shortlist") {
                 cli_model.mtp3_draft_vocab_shortlist = static_cast<uint32_t>(parse_u64(a, need_val(a, i), 0, 1000000));
                 explicit_mtp_shortlist = true;
@@ -289,10 +295,13 @@ int run_serve_cli(int argc, char** argv, const char* prog_name) {
                     cli_model.kv_quant = "bf16";
                 } else if (q == "q8_0" || q == "Q8_0" || q == "q8_0_g64" || q == "Q8_0_G64") {
                     cli_model.kv_quant = "q8_0";
+                } else if (q == "trellis4b" || q == "TRELLIS4B" || q == "trellis_kv_4b" || q == "trellis") {
+                    cli_model.kv_quant = "trellis4b";
                 } else {
                     throw std::invalid_argument(
-                        "Invalid --kv-quant: '" + q + "' (expected bf16 or q8_0)");
+                        "Invalid --kv-quant: '" + q + "' (expected bf16, q8_0, or trellis4b)");
                 }
+                cli_model.has_kv_quant = true;
                 explicit_kv_quant = true;
             } else if (a == "--loop-draft") {
                 cli_model.loop_draft = true;
@@ -386,6 +395,8 @@ int run_serve_cli(int argc, char** argv, const char* prog_name) {
                     cli_model.cache_dir = default_cache_dir().parent_path() / "kv_l2_edge0_8b_q8";
                 } else if (dm.valid && dm.model_type == "dory2") {
                     cli_model.cache_dir = default_cache_dir().parent_path() / "kv_l2_dory2_4b";
+                } else if (dm.valid && dm.model_type == "nemochonk") {
+                    cli_model.cache_dir = default_cache_dir().parent_path() / "kv_l2_nemochonk_nano_q8";
                 } else {
                     cli_model.cache_dir = default_cache_dir();
                 }
@@ -405,6 +416,10 @@ int run_serve_cli(int argc, char** argv, const char* prog_name) {
                 if (explicit_kv_pages) m.kv_pool_pages = cli_model.kv_pool_pages;
                 if (explicit_gdn_anchors) m.gdn_anchors = cli_model.gdn_anchors;
                 if (explicit_mtp3) m.mtp3_enabled = cli_model.mtp3_enabled;
+                if (explicit_mtp_k) {
+                    m.mtp_k = cli_model.mtp_k;
+                    m.mtp3_enabled = cli_model.mtp3_enabled;
+                }
                 if (explicit_mtp_shortlist) m.mtp3_draft_vocab_shortlist = cli_model.mtp3_draft_vocab_shortlist;
                 if (explicit_fast_i8) m.fast_i8_prefill = true;
                 if (explicit_max_loops) m.max_loops = cli_model.max_loops;
@@ -418,7 +433,10 @@ int run_serve_cli(int argc, char** argv, const char* prog_name) {
                         ") exceeds max_loops (" + std::to_string(m.max_loops) + ")");
                 }
                 if (explicit_kv_mode) m.recurrent_kv_cache_mode = cli_model.recurrent_kv_cache_mode;
-                if (explicit_kv_quant) m.kv_quant = cli_model.kv_quant;
+                if (explicit_kv_quant) {
+                    m.kv_quant = cli_model.kv_quant;
+                    m.has_kv_quant = true;
+                }
                 if (explicit_loop_draft) m.loop_draft = cli_model.loop_draft;
                 if (explicit_draft_loops) m.draft_loops = cli_model.draft_loops;
                 if (explicit_loop_draft_k) m.loop_draft_k = cli_model.loop_draft_k;

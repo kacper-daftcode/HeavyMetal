@@ -44,6 +44,7 @@ std::string sanitize_id_for_path(std::string_view id) {
 std::string default_model_id_for(const DiscoveredModel& dm) {
     if (dm.model_type == "bailing_moe_v3") return "edge0-8b-a1b";
     if (dm.model_type == "dory2") return "dory2-4b";
+    if (dm.model_type == "nemochonk") return "nemochonk-nano";
     if (dm.model_type == "qwen4_moe") {
         if (dm.quant_mode == "3b") return "qwen4-35b-a3b-3b";
         if (dm.quant_mode == "2b3b") return "qwen4-35b-a3b-2b3b";
@@ -82,11 +83,15 @@ std::string normalize_dory2_kv_mode_str(std::string_view s, const std::string& k
         key_label + " must be 'per_loop' or 'last_loop' (got '" + std::string(s) + "')");
 }
 
-std::string normalize_dory2_kv_quant_str(std::string_view s, const std::string& key_label) {
+std::string normalize_kv_quant_str(std::string_view s, const std::string& key_label) {
     if (s == "bf16" || s == "BF16") return "bf16";
     if (s == "q8_0" || s == "Q8_0" || s == "q8_0_g64" || s == "Q8_0_G64") return "q8_0";
+    if (s == "trellis4b" || s == "TRELLIS4B" || s == "trellis_kv_4b" || s == "TRELLIS_KV_4B" ||
+        s == "trellis" || s == "tkv4b") {
+        return "trellis4b";
+    }
     throw std::invalid_argument(
-        key_label + " must be 'bf16' or 'q8_0' (got '" + std::string(s) + "')");
+        key_label + " must be 'bf16', 'q8_0', or 'trellis4b' (got '" + std::string(s) + "')");
 }
 
 void check_allowed_keys(
@@ -142,7 +147,7 @@ ModelEntryConfig parse_model_entry(const std::string& id, const JsonValue& obj) 
     static const std::set<std::string> kAllowed = {
         "id", "path", "default", "enable_lite", "lite_id", "lite_shortlist", "lite_topk",
         "max_slots", "max_seq", "prefill_chunk", "kv_pages", "gdn_anchors",
-        "mtp3", "mtp_shortlist", "fast_i8",
+        "mtp3", "mtp_k", "mtp_shortlist", "fast_i8",
         "num_loops", "max_loops", "recurrent_kv_cache_mode", "kv_quant",
         "loop_draft", "draft_loops", "loop_draft_k", "effort_scales_loops",
         "sparse_mlp_down", "int8_prefill",
@@ -218,6 +223,12 @@ ModelEntryConfig parse_model_entry(const std::string& id, const JsonValue& obj) 
         if (!v->is_bool()) throw std::invalid_argument("models." + m.id + ".mtp3 must be boolean");
         m.mtp3_enabled = v->as_bool();
     }
+    if (const auto* v = obj.find("mtp_k"); v && !v->is_null()) {
+        if (!v->is_int() || v->as_int() < 0 || v->as_int() > 3) {
+            throw std::invalid_argument("models." + m.id + ".mtp_k must be an integer in [0, 3]");
+        }
+        m.mtp_k = static_cast<uint32_t>(v->as_int());
+    }
     if (const auto* v = obj.find("mtp_shortlist"); v && !v->is_null()) {
         if (!v->is_int() || v->as_int() < 0 || v->as_int() > std::numeric_limits<uint32_t>::max()) {
             throw std::invalid_argument("models." + m.id + ".mtp_shortlist must be in [0, UINT32_MAX]");
@@ -261,7 +272,8 @@ ModelEntryConfig parse_model_entry(const std::string& id, const JsonValue& obj) 
         if (!v->is_string()) {
             throw std::invalid_argument("models." + m.id + ".kv_quant must be a string");
         }
-        m.kv_quant = normalize_dory2_kv_quant_str(v->as_string(), "models." + m.id + ".kv_quant");
+        m.kv_quant = normalize_kv_quant_str(v->as_string(), "models." + m.id + ".kv_quant");
+        m.has_kv_quant = true;
     }
     if (const auto* v = obj.find("loop_draft"); v && !v->is_null()) {
         if (!v->is_bool()) throw std::invalid_argument("models." + m.id + ".loop_draft must be boolean");
@@ -765,6 +777,7 @@ void save_app_config(const AppConfig& cfg, const std::filesystem::path& path) {
         if (m.kv_pool_pages > 0) mo.set("kv_pages", JsonValue(static_cast<int64_t>(m.kv_pool_pages)));
         if (m.gdn_anchors > 0) mo.set("gdn_anchors", JsonValue(static_cast<int64_t>(m.gdn_anchors)));
         if (!m.mtp3_enabled) mo.set("mtp3", JsonValue(false));
+        if (m.mtp_k.has_value()) mo.set("mtp_k", JsonValue(static_cast<int64_t>(*m.mtp_k)));
         mo.set("lite_shortlist", JsonValue(static_cast<int64_t>(m.lite_shortlist)));
         mo.set("lite_topk", JsonValue(static_cast<int64_t>(m.lite_topk)));
         mo.set("mtp_shortlist", JsonValue(static_cast<int64_t>(m.mtp3_draft_vocab_shortlist)));
@@ -774,7 +787,7 @@ void save_app_config(const AppConfig& cfg, const std::filesystem::path& path) {
         if (!m.recurrent_kv_cache_mode.empty() && m.recurrent_kv_cache_mode != "per_loop") {
             mo.set("recurrent_kv_cache_mode", JsonValue(m.recurrent_kv_cache_mode));
         }
-        if (!m.kv_quant.empty() && m.kv_quant != "bf16") {
+        if (!m.kv_quant.empty() && (m.has_kv_quant || m.kv_quant != "bf16")) {
             mo.set("kv_quant", JsonValue(m.kv_quant));
         }
         if (m.loop_draft) mo.set("loop_draft", JsonValue(true));
@@ -833,7 +846,8 @@ DiscoveredModel inspect_hmq_dir(const std::filesystem::path& dir) {
         dm.weights_bytes = m.weights_file_bytes;
         dm.delta_bytes = m.delta_file_bytes;
         dm.ple_bytes = m.ple_file_bytes;
-        dm.total_bytes = dm.weights_bytes + dm.delta_bytes + dm.ple_bytes + m.embed_file_bytes;
+        dm.total_bytes = dm.weights_bytes + dm.delta_bytes + dm.ple_bytes +
+                         m.embed_file_bytes + m.vision_file_bytes;
         dm.id = default_model_id_for(dm);
 
         auto verify_file = [&](const std::string& fname, uint64_t expected) -> bool {
@@ -860,6 +874,7 @@ DiscoveredModel inspect_hmq_dir(const std::filesystem::path& dir) {
         }
         if (!verify_file("ple.bin", m.ple_file_bytes)) return dm;
         if (!verify_file("embed.bin", m.embed_file_bytes)) return dm;
+        if (!verify_file("vision.hmq", m.vision_file_bytes)) return dm;
 
         dm.valid = true;
     } catch (const std::exception& e) {
@@ -949,9 +964,9 @@ AppConfig generate_recommended_config(
     const bool high_mem = (ws_gb >= 96.0);
     bool have_default = false;
 
-    // Emit in preferred order: qwen4 (full -> 3b -> 2b3b) first, then edge0, then dory2, then any others
+    // Emit in preferred order: qwen4 (full -> 3b -> 2b3b) first, then nemochonk, then edge0, then dory2
     std::vector<DiscoveredModel> ordered;
-    for (const char* pref : {"qwen4-35b-a3b", "qwen4-35b-a3b-3b", "qwen4-35b-a3b-2b3b", "edge0-8b-a1b", "dory2-4b"}) {
+    for (const char* pref : {"qwen4-35b-a3b", "qwen4-35b-a3b-3b", "qwen4-35b-a3b-2b3b", "nemochonk-nano", "edge0-8b-a1b", "dory2-4b"}) {
         if (auto it = best_by_id.find(pref); it != best_by_id.end()) {
             ordered.push_back(it->second);
             best_by_id.erase(it);
@@ -984,6 +999,7 @@ AppConfig generate_recommended_config(
             m.max_loops = 4;
             m.recurrent_kv_cache_mode = tight_mem ? "last_loop" : "per_loop";
             m.kv_quant = "q8_0";
+            m.has_kv_quant = true;
             m.loop_draft = !tight_mem;
             m.draft_loops = 1;
             m.loop_draft_k = 3;
@@ -994,6 +1010,18 @@ AppConfig generate_recommended_config(
             m.gdn_anchors = high_mem ? 16 : (tight_mem ? 4 : 12);
             m.max_l2_bytes = 16ULL * 1024 * 1024 * 1024;
             m.cache_dir = cfg.cache_dir.parent_path() / "kv_l2_dory2_4b_q8";
+        } else if (dm.model_type == "nemochonk") {
+            m.enable_lite = false;
+            m.mtp3_enabled = true;
+            m.mtp_k = 2;
+            m.kv_quant = "q8_0";
+            m.has_kv_quant = true;
+            m.max_slots = 4;
+            m.max_seq_len = 262144;
+            m.kv_pool_pages = 4096;
+            m.gdn_anchors = 8;
+            m.max_l2_bytes = 32ULL * 1024 * 1024 * 1024;
+            m.cache_dir = cfg.cache_dir.parent_path() / "kv_l2_nemochonk_nano_q8";
         } else if (dm.model_type == "qwen4_moe" && (dm.quant_mode == "3b" || dm.quant_mode == "2b3b")) {
             const bool ultra_low = (ws_gb > 0.0 && ws_gb <= 18.0) || dm.quant_mode == "2b3b";
             m.enable_lite = false;
@@ -1096,6 +1124,16 @@ ServerEngineConfig resolve_model_engine_config(
                 sc.kv_pool_pages = entry.kv_pool_pages > 0 ? entry.kv_pool_pages : (high_mem ? 16384u : 4096u);
                 sc.gdn_snapshot_budget = entry.gdn_anchors > 0 ? entry.gdn_anchors : (high_mem ? 16u : 8u);
             }
+            break;
+        case ModelArchitecture::NemoChonk:
+            sc.enable_lite_endpoint = false;
+            sc.mtp3_enabled = entry.mtp_k.has_value() ? (*entry.mtp_k > 0u) : entry.mtp3_enabled;
+            sc.max_slots = entry.max_slots > 0 ? std::min<uint32_t>(entry.max_slots, 16u) : (high_mem ? 4u : 1u);
+            sc.max_seq_len = entry.max_seq_len > 0
+                                 ? std::min<uint32_t>(entry.max_seq_len, 1048576u)
+                                 : (high_mem ? 262144u : 65536u);
+            sc.kv_pool_pages = entry.kv_pool_pages > 0 ? entry.kv_pool_pages : (high_mem ? 4096u : 1024u);
+            sc.gdn_snapshot_budget = entry.gdn_anchors > 0 ? entry.gdn_anchors : (high_mem ? 8u : 4u);
             break;
         case ModelArchitecture::Unknown:
             throw std::runtime_error("Unsupported model architecture in manifest: " + mpath.string());
@@ -1217,6 +1255,28 @@ uint64_t estimate_model_memory_bytes_impl(
                               : (2ULL * 1024 * 1024 * 1024);
                 return gpu_weights + kv_bytes + anchor_bytes + runtime_overhead;
             }
+            case ModelArchitecture::NemoChonk: {
+                // weights.hmq (GPU-resident) + DSA KV/Indexer + private MTP KV + 32x GDP verify ring +
+                // L1 anchors + scratch. embed.bin is CPU mmap'd; vision.hmq is lazy-loaded on first image.
+                const std::string q_str = (entry && entry->has_kv_quant) ? entry->kv_quant : "q8_0";
+                uint64_t kv_plane_b = 33792ULL; // Q8_0_G64 (64 * 256 * 2 * 1 + scales)
+                if (q_str == "bf16" || q_str == "BF16") kv_plane_b = 65536ULL;
+                else if (q_str == "trellis4b" || q_str == "trellis_kv_4b" || q_str == "trellis" || q_str == "tkv4b") {
+                    kv_plane_b = 16384ULL;
+                }
+                const uint64_t page_bytes = 8ULL * (kv_plane_b + 8448ULL);
+                const uint64_t mtp_page_bytes = cfg.mtp3_enabled ? (kv_plane_b + 8448ULL) : 0ULL;
+                const uint32_t pages = std::max<uint32_t>(cfg.kv_pool_pages, 64u);
+                const uint64_t kv_bytes = static_cast<uint64_t>(pages) * (page_bytes + mtp_page_bytes);
+                // 32 GDP layers x (24*64*128*4 + 16896*3*2) = 25,493,504 B (~24.3 MiB) per ring slot
+                constexpr uint64_t kNcOneGdpBytes = 25493504ULL;
+                const uint32_t slots = std::clamp<uint32_t>(cfg.max_slots, 1u, 16u);
+                const uint64_t gdp_ring_bytes = static_cast<uint64_t>(slots) * 5ULL * kNcOneGdpBytes;
+                const uint64_t anchor_bytes =
+                    (static_cast<uint64_t>(budget) + ephemeral) * kNcOneGdpBytes;
+                constexpr uint64_t runtime_overhead = 1536ULL * 1024 * 1024;
+                return gpu_weights + kv_bytes + gdp_ring_bytes + anchor_bytes + runtime_overhead;
+            }
             case ModelArchitecture::Unknown:
                 return 0;
         }
@@ -1323,6 +1383,27 @@ std::string compute_model_cache_fingerprint(
             if (!model_dir.empty()) {
                 oss << "|tok=" << hash_file_blake3_or_missing(model_dir / "tokenizer.json")
                     << "|tmpl=" << hash_file_blake3_or_missing(model_dir / "chat_template.jinja");
+            }
+            break;
+        }
+        case ModelArchitecture::NemoChonk: {
+            std::string norm_quant = "q8_0_g64";
+            if (dory2_kv_quant == "bf16" || dory2_kv_quant == "BF16") {
+                norm_quant = "bf16";
+            } else if (dory2_kv_quant == "trellis4b" || dory2_kv_quant == "trellis_kv_4b" ||
+                       dory2_kv_quant == "trellis" || dory2_kv_quant == "tkv4b" ||
+                       dory2_kv_quant == "TRELLIS4B") {
+                norm_quant = "trellis4b";
+            }
+            oss << "|abi=" << m.converter_abi_version
+                << "|vb=" << m.vision_file_bytes
+                << "|cb3=" << m.content_blake3
+                << "|kvdt=" << norm_quant;
+            if (!m.vision_blake3.empty()) oss << "|vb3=" << m.vision_blake3;
+            if (!m.calibration_digest.empty()) oss << "|calib=" << m.calibration_digest;
+            if (!model_dir.empty()) {
+                oss << "|tekken=" << hash_file_blake3_or_missing(model_dir / "tekken.json")
+                    << "|params=" << hash_file_blake3_or_missing(model_dir / "params.json");
             }
             break;
         }

@@ -119,7 +119,9 @@ int main(int argc, char** argv) {
 
         const auto& m = loader.manifest();
         const hm::ModelArchitecture arch = m.architecture();
-        const bool has_vision = (arch == hm::ModelArchitecture::Qwen4Moe) && (m.config.vision_depth > 0);
+        const bool has_vision =
+            ((arch == hm::ModelArchitecture::Qwen4Moe) && (m.config.vision_depth > 0)) ||
+            ((arch == hm::ModelArchitecture::NemoChonk) && (m.vision_file_bytes > 0));
         std::printf("[HeavyMetal] Loaded %s (HMQ v%u, %s, group=%u, tensors=%zu) in %.2f ms | PLE GPU NoCopy=%s | CPU embed.bin=%s | Vision=%s\n",
                     m.model_type.c_str(),
                     m.format_version,
@@ -149,6 +151,36 @@ int main(int argc, char** argv) {
                         dc.loop_input_mixing ? "true" : "false");
             if (!m.content_blake3.empty()) {
                 std::printf("[HeavyMetal] Dory 2.0 Provenance content_blake3: %s\n", m.content_blake3.c_str());
+            }
+        } else if (arch == hm::ModelArchitecture::NemoChonk) {
+            const auto& nc = m.nemochonk_config;
+            std::printf("[HeavyMetal] NemoChonk Config: blocks=%d (sublayers=%d) | D=%d | FFN=%d | Vocab=%d | Ctx=%d | ABI=v%u\n",
+                        nc.n_blocks, nc.n_sublayers, nc.dim, nc.hidden_dim,
+                        nc.vocab_size, nc.max_position_embeddings, m.converter_abi_version);
+            std::printf("[HeavyMetal] NemoChonk Mixers: GDP(Hqk=%dx%d, Hv=%dx%d, Hh=%d, conv=%d) | "
+                        "DSA(%dQ/%dKV x %d, topk=%d, idx=%dx%d) | WideRes(S=%d, max_forget=%.2f)\n",
+                        nc.gdp_n_qk_heads, nc.gdp_qk_head_dim,
+                        nc.gdp_n_v_heads, nc.gdp_v_head_dim,
+                        nc.gdp_num_householder, nc.gdp_conv_kernel_size,
+                        nc.n_heads, nc.n_kv_heads, nc.head_dim,
+                        nc.dsa_topk, nc.dsa_n_heads, nc.dsa_head_dim,
+                        nc.wide_num_residuals, nc.wide_max_forget);
+            std::printf("[HeavyMetal] NemoChonk MoE/MTP/Vision: MoE(%d exp, top-%d, lat=%d, hid=%d, scale=%.2f) | "
+                        "MTP(layers=%d, depth=%d) | Vision(layers=%d, %.2f GiB, GPU=%s)\n",
+                        nc.moe_num_experts, nc.moe_num_experts_per_tok, nc.moe_expert_latent_dim,
+                        nc.moe_expert_hidden_dim, nc.moe_routed_scale,
+                        nc.mtp_n_layers, nc.mtp_depth,
+                        nc.vision_num_hidden_layers,
+                        static_cast<double>(m.vision_file_bytes) / (1024.0 * 1024.0 * 1024.0),
+                        loader.vision_gpu_mapped() ? "YES" : "NO");
+            if (!m.content_blake3.empty()) {
+                std::printf("[HeavyMetal] NemoChonk Provenance content_blake3: %s\n", m.content_blake3.c_str());
+            }
+            if (!m.vision_blake3.empty()) {
+                std::printf("[HeavyMetal] NemoChonk Provenance vision_blake3 : %s\n", m.vision_blake3.c_str());
+            }
+            if (!m.calibration_digest.empty()) {
+                std::printf("[HeavyMetal] NemoChonk Calibration digest     : %s\n", m.calibration_digest.c_str());
             }
         }
 
@@ -260,6 +292,41 @@ int main(int argc, char** argv) {
                         probe_names.push_back("mtp.layers.0.mlp.experts.gate_up_proj");
                     }
                     break;
+                case hm::ModelArchitecture::NemoChonk:
+                    probe_names = {
+                        "tok_embeddings.weight",
+                        "wide_residual_readout.read_logit",
+                        "norm.weight",
+                        "layers.0.attn_conn.logits",
+                        "layers.0.gdp.wqkv_gate",
+                        "layers.0.gdp.wo",
+                        "layers.0.dense.w1",
+                        "layers.0.dense.w2",
+                        "layers.3.dsa.qkv",
+                        "layers.3.dsa.wo",
+                        "layers.3.dsa.idx.wq_b",
+                        "layers.3.moe.latent_down",
+                        "layers.3.moe.latent_up",
+                        "layers.3.moe.shared_w1",
+                        "layers.3.moe.shared_w2",
+                        "layers.3.moe.experts_w1",
+                        "layers.3.moe.experts_w2",
+                        "layers.39.dense.w2",
+                        "lm_head",
+                    };
+                    if (m.nemochonk_config.mtp_n_layers > 0) {
+                        probe_names.push_back("mtp.linear");
+                        probe_names.push_back("mtp.dsa.qkv");
+                        probe_names.push_back("mtp.moe.shared_w2");
+                        probe_names.push_back("mtp.moe.experts_w1");
+                        probe_names.push_back("mtp.moe.experts_w2");
+                    }
+                    if (m.vision_file_bytes > 0) {
+                        probe_names.push_back("vision.patch_conv.weight");
+                        probe_names.push_back("vision.layers.0.qkv");
+                        probe_names.push_back("vision.adapter.w_out");
+                    }
+                    break;
                 case hm::ModelArchitecture::Unknown:
                     throw std::runtime_error("Unsupported architecture for GPU verification: " + m.model_type);
             }
@@ -277,7 +344,8 @@ int main(int argc, char** argv) {
                 if (!entry->is_quantized()) {
                     const auto lt = loader.get_tensor(tn);
                     const bool needs_gpu_buf =
-                        (entry->file == "weights.hmq" || entry->file == "weights_base.hmq");
+                        (entry->file == "weights.hmq" || entry->file == "weights_base.hmq" ||
+                         entry->file == "vision.hmq");
                     if (lt.data_cpu == nullptr || entry->data_bytes == 0) {
                         std::fprintf(stderr, "  %-64s -> FAILED: empty/unmapped buffer\n", tn.c_str());
                         ++total_err;

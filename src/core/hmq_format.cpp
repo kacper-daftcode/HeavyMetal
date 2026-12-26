@@ -45,6 +45,7 @@ bool is_valid_lower_hex64(std::string_view s) noexcept {
 }
 
 std::string_view normalize_exact_source_model_type(std::string_view s) noexcept {
+    if (s == "nemochonk") return "nemochonk";
     if (s == "dory2") return "dory2";
     if (s == "bailing_moe_v3") return "bailing_moe_v3";
     if (s == "qwen4_moe" || s == "qwen4_moe_text" ||
@@ -116,6 +117,9 @@ void compute_exact_tensor_bytes(
     out_group_size = 0;
 
     switch (t.dtype) {
+        case DType::UINT8:
+            out_data_bytes = numel;
+            return;
         case DType::BF16:
         case DType::FP16:
             out_data_bytes = checked_mul(numel, 2u, "data_bytes");
@@ -127,6 +131,23 @@ void compute_exact_tensor_bytes(
         case DType::INT64:
             out_data_bytes = checked_mul(numel, 8u, "data_bytes");
             return;
+        case DType::MXFP4_G32:
+        case DType::MXFP4_G32_T: {
+            if (t.shape.size() < 2 || (t.shape.back() % static_cast<int64_t>(kMxfp4GroupSize)) != 0) {
+                throw std::runtime_error(
+                    "MXFP4 tensor '" + t.name + "' has invalid shape " + format_shape(t.shape));
+            }
+            if (t.dtype == DType::MXFP4_G32_T &&
+                (t.shape[t.shape.size() - 2] % 2) != 0) {
+                throw std::runtime_error(
+                    "MXFP4_G32_T tensor '" + t.name + "' dim[-2] must be even, got " +
+                    format_shape(t.shape));
+            }
+            out_group_size = kMxfp4GroupSize;
+            out_data_bytes = numel / 2u;
+            out_sb_bytes = numel / kMxfp4GroupSize;
+            return;
+        }
         case DType::AFFINE4_G128: {
             if (t.shape.back() % 128 != 0) {
                 throw std::runtime_error(
@@ -592,6 +613,314 @@ void validate_dory2_geometry_and_catalog(const HmqManifest& m) {
     }
 }
 
+void validate_nemochonk_geometry_and_catalog(const HmqManifest& m) {
+    const auto& nc = m.nemochonk_config;
+    if (m.format_version != kHmqFormatVersion) {
+        throw std::runtime_error("NemoChonk manifest requires HMQ format_version == 1");
+    }
+    const QuantMode mode = m.quant_mode;
+    if (mode != QuantMode::BF16 && mode != QuantMode::Dory5b6b) {
+        throw std::runtime_error(
+            "Unsupported NemoChonk quant_mode: " + std::string(quant_mode_name(mode)) +
+            " (expected 'bf16' or '5b6b')");
+    }
+    const bool is_5b6b = (mode == QuantMode::Dory5b6b);
+    if (m.converter_abi_version != 2u || nc.converter_abi_version != 2) {
+        throw std::runtime_error(
+            "Unsupported NemoChonk converter_abi_version: root=" + std::to_string(m.converter_abi_version) +
+            ", config=" + std::to_string(nc.converter_abi_version) + " (expected 2)");
+    }
+    if (is_5b6b) {
+        if (m.rht_sign_algo != "hm_rht_sign_v1") {
+            throw std::runtime_error(
+                "NemoChonk 5b6b manifest requires rht_sign_algo == 'hm_rht_sign_v1' (got '" +
+                m.rht_sign_algo + "')");
+        }
+        if (m.lm5_codebook_id != "lm5_v1") {
+            throw std::runtime_error(
+                "NemoChonk 5b6b manifest requires lm5_codebook_id == 'lm5_v1' (got '" +
+                m.lm5_codebook_id + "')");
+        }
+        if (m.calibration_digest != "rtn_uncalibrated" && !is_valid_lower_hex64(m.calibration_digest)) {
+            throw std::runtime_error(
+                "NemoChonk 5b6b manifest requires calibration_digest to be 64-lowercase-hex or 'rtn_uncalibrated'");
+        }
+        if (m.rht_sign_algo != nc.rht_sign_algo ||
+            m.lm5_codebook_id != nc.lm5_codebook_id ||
+            m.calibration_digest != nc.calibration_digest) {
+            throw std::runtime_error(
+                "NemoChonk 5b6b manifest provenance mismatch between root and nemochonk_config");
+        }
+    } else {
+        if (!m.rht_sign_algo.empty() || !m.lm5_codebook_id.empty() || !m.calibration_digest.empty()) {
+            throw std::runtime_error(
+                "NemoChonk bf16 manifest must not set rht_sign_algo, lm5_codebook_id, or calibration_digest");
+        }
+        if (!m.head_bf16) {
+            throw std::runtime_error("NemoChonk bf16 manifest must have head_bf16 == true");
+        }
+    }
+
+    if (m.delta_file_bytes != 0 || m.ple_file_bytes != 0) {
+        throw std::runtime_error("NemoChonk manifest must have delta_file_bytes == 0 and ple_file_bytes == 0");
+    }
+    if (nc.dim != 3072 || nc.n_sublayers != 72 || nc.n_blocks != 40 ||
+        nc.head_dim != 256 || nc.hidden_dim != 12288 || nc.n_heads != 16 || nc.n_kv_heads != 1 ||
+        nc.vocab_size != 262144) {
+        throw std::runtime_error("Invalid NemoChonk core dimensions");
+    }
+    if (static_cast<int>(nc.hybrid_layer_pattern.size()) != nc.n_sublayers ||
+        static_cast<int>(nc.block_mixer.size()) != nc.n_blocks ||
+        static_cast<int>(nc.block_ffn.size()) != nc.n_blocks ||
+        static_cast<int>(nc.block_has_indexer.size()) != nc.n_blocks) {
+        throw std::runtime_error("Invalid NemoChonk hybrid pattern / block array lengths");
+    }
+    if (nc.gdp_n_qk_heads != 24 || nc.gdp_n_v_heads != 24 || nc.gdp_qk_head_dim != 128 ||
+        nc.gdp_v_head_dim != 64 || nc.gdp_conv_kernel_size != 4 || nc.gdp_num_householder != 3) {
+        throw std::runtime_error("Invalid NemoChonk GDP parameters");
+    }
+    if (nc.dsa_n_heads != 4 || nc.dsa_head_dim != 128 || nc.dsa_topk <= 0) {
+        throw std::runtime_error("Invalid NemoChonk DSA parameters");
+    }
+    if (nc.moe_num_experts != 512 || nc.moe_num_experts_per_tok != 10 ||
+        nc.moe_expert_hidden_dim != 4096 || nc.moe_expert_latent_dim != 768 ||
+        nc.moe_num_shared_experts != 1) {
+        throw std::runtime_error("Invalid NemoChonk MoE parameters");
+    }
+    if (nc.wide_num_residuals != 3 || !std::isfinite(nc.wide_max_forget) ||
+        nc.wide_max_forget <= 0.0f || !std::isfinite(nc.norm_eps) || nc.norm_eps <= 0.0f) {
+        throw std::runtime_error("Invalid NemoChonk WideResidual / norm_eps parameters");
+    }
+
+    const int64_t D = nc.dim;                                 // 3072
+    const int64_t V = nc.vocab_size;                          // 262144
+    const int64_t D_ff = nc.hidden_dim;                       // 12288
+    const int64_t H_q = nc.n_heads;                           // 16
+    const int64_t H_kv = nc.n_kv_heads;                       // 1
+    const int64_t d_attn = nc.head_dim;                       // 256
+    const int64_t H_idx = nc.dsa_n_heads;                     // 4
+    const int64_t d_idx = nc.dsa_head_dim;                    // 128
+    const int64_t H_qk = nc.gdp_n_qk_heads;                   // 24
+    const int64_t H_v = nc.gdp_n_v_heads;                     // 24
+    const int64_t d_qk = nc.gdp_qk_head_dim;                  // 128
+    const int64_t d_v = nc.gdp_v_head_dim;                    // 64
+    const int64_t M_hh = nc.gdp_num_householder;              // 3
+    const int64_t W_conv = nc.gdp_conv_kernel_size;           // 4
+    const int64_t D_q = H_qk * d_qk;                          // 3072
+    const int64_t D_k = M_hh * H_qk * d_qk;                   // 9216
+    const int64_t D_v = M_hh * H_v * d_v;                     // 4608
+    const int64_t D_og = H_v * d_v;                           // 1536
+    const int64_t E = nc.moe_num_experts;                     // 512
+    const int64_t D_exp = nc.moe_expert_hidden_dim;           // 4096
+    const int64_t D_lat = nc.moe_expert_latent_dim;           // 768
+    const int64_t S_wr = nc.wide_num_residuals;               // 3
+
+    const DType dt_lm5 = is_5b6b ? DType::RHT128_LM5_G128 : DType::BF16;
+    const DType dt_w2 = is_5b6b ? DType::AFFINE6_G64_T_INLINE : DType::BF16;
+    const DType dt_head = (is_5b6b && !m.head_bf16) ? DType::AFFINE6_G64 : DType::BF16;
+
+    size_t expected_tensor_count = 0;
+
+    auto require_tensor = [&](const std::string& name,
+                              DType expected_dtype,
+                              std::initializer_list<int64_t> expected_shape,
+                              std::initializer_list<int64_t> expected_splits = {},
+                              uint32_t expected_rht_seed = 0u,
+                              const char* expected_file = nullptr) {
+        ++expected_tensor_count;
+        const HmqTensorEntry* e = m.find(name);
+        if (!e) {
+            throw std::runtime_error("NemoChonk manifest missing required tensor: " + name);
+        }
+        if (e->dtype != expected_dtype) {
+            throw std::runtime_error(
+                "NemoChonk tensor '" + name + "' dtype mismatch: got " +
+                std::string(dtype_name(e->dtype)) + ", expected " +
+                std::string(dtype_name(expected_dtype)));
+        }
+        const std::vector<int64_t> exp_sh(expected_shape);
+        if (e->shape != exp_sh) {
+            throw std::runtime_error(
+                "NemoChonk tensor '" + name + "' shape mismatch: got " +
+                format_shape(e->shape) + ", expected " + format_shape(exp_sh));
+        }
+        if (e->rht_seed != expected_rht_seed) {
+            throw std::runtime_error(
+                "NemoChonk tensor '" + name + "' rht_seed mismatch: got " +
+                std::to_string(e->rht_seed) + ", expected " + std::to_string(expected_rht_seed));
+        }
+        if (expected_file && e->file != expected_file) {
+            throw std::runtime_error(
+                "NemoChonk tensor '" + name + "' file mismatch: got '" + e->file +
+                "', expected '" + expected_file + "'");
+        }
+        if (expected_splits.size() > 0) {
+            if (e->splits.size() != expected_splits.size()) {
+                throw std::runtime_error(
+                    "NemoChonk fused tensor '" + name + "' split count mismatch: got " +
+                    std::to_string(e->splits.size()) + ", expected " +
+                    std::to_string(expected_splits.size()));
+            }
+            size_t si = 0;
+            for (int64_t exp_dim0 : expected_splits) {
+                if (e->splits[si].dim0_size != exp_dim0) {
+                    throw std::runtime_error(
+                        "NemoChonk fused tensor '" + name + "' split[" + std::to_string(si) +
+                        "] dim0 mismatch");
+                }
+                ++si;
+            }
+        }
+    };
+
+    int n_gdp = 0, n_dsa = 0, n_dense = 0, n_moe = 0;
+    for (int b = 0; b < nc.n_blocks; ++b) {
+        const std::string p = "layers." + std::to_string(b) + ".";
+        require_tensor(p + "attention_norm.weight", DType::BF16, {D}, {}, 0u, "weights.hmq");
+        require_tensor(p + "attn_conn.logits", DType::FP32, {3 * S_wr}, {S_wr, S_wr, S_wr}, 0u, "weights.hmq");
+
+        if (nc.is_gdp_block(b)) {
+            ++n_gdp;
+            const uint32_t s_in = is_5b6b ? nemochonk_rht128_seed(b, NemoChonkRhtSite::MixerIn) : 0u;
+            const uint32_t s_out = is_5b6b ? nemochonk_rht128_seed(b, NemoChonkRhtSite::MixerOut) : 0u;
+            require_tensor(p + "gdp.wqkv_gate", dt_lm5, {D_q + D_k + D_v + D_og, D},
+                           {D_q, D_k, D_v, D_og}, s_in, "weights.hmq");
+            require_tensor(p + "gdp.w_decay_beta", DType::BF16, {H_v + M_hh * H_v, D},
+                           {H_v, M_hh * H_v}, 0u, "weights.hmq");
+            require_tensor(p + "gdp.conv1d", DType::BF16, {D_q + D_k + D_v, W_conv},
+                           {D_q, D_k, D_v}, 0u, "weights.hmq");
+            require_tensor(p + "gdp.A_log", DType::FP32, {H_v}, {}, 0u, "weights.hmq");
+            require_tensor(p + "gdp.dt_bias", DType::FP32, {H_v}, {}, 0u, "weights.hmq");
+            require_tensor(p + "gdp.o_norm.weight", DType::BF16, {D_og}, {}, 0u, "weights.hmq");
+            require_tensor(p + "gdp.wo", dt_lm5, {D, D_og}, {}, s_out, "weights.hmq");
+        } else {
+            ++n_dsa;
+            const uint32_t s_in = is_5b6b ? nemochonk_rht128_seed(b, NemoChonkRhtSite::MixerIn) : 0u;
+            const uint32_t s_out = is_5b6b ? nemochonk_rht128_seed(b, NemoChonkRhtSite::MixerOut) : 0u;
+            const uint32_t s_idx = is_5b6b ? nemochonk_rht128_seed(b, NemoChonkRhtSite::IdxQIn) : 0u;
+            require_tensor(p + "dsa.qkv", dt_lm5, {(H_q + 2 * H_kv) * d_attn, D},
+                           {H_q * d_attn, H_kv * d_attn, H_kv * d_attn}, s_in, "weights.hmq");
+            require_tensor(p + "dsa.wo", dt_lm5, {D, H_q * d_attn}, {}, s_out, "weights.hmq");
+            require_tensor(p + "dsa.idx.q_input_norm.weight", DType::BF16, {D}, {}, 0u, "weights.hmq");
+            require_tensor(p + "dsa.idx.q_input_norm.bias", DType::BF16, {D}, {}, 0u, "weights.hmq");
+            require_tensor(p + "dsa.idx.wq_b", dt_lm5, {H_idx * d_idx, D}, {}, s_idx, "weights.hmq");
+            require_tensor(p + "dsa.idx.wk_weights", DType::BF16, {d_idx + H_idx, D},
+                           {d_idx, H_idx}, 0u, "weights.hmq");
+            require_tensor(p + "dsa.idx.k_norm.weight", DType::BF16, {d_idx}, {}, 0u, "weights.hmq");
+            require_tensor(p + "dsa.idx.k_norm.bias", DType::BF16, {d_idx}, {}, 0u, "weights.hmq");
+        }
+
+        if (nc.has_ffn_block(b)) {
+            require_tensor(p + "ffn_norm.weight", DType::BF16, {D}, {}, 0u, "weights.hmq");
+            require_tensor(p + "ffn_conn.logits", DType::FP32, {3 * S_wr}, {S_wr, S_wr, S_wr}, 0u, "weights.hmq");
+        }
+        if (nc.is_dense_ffn_block(b)) {
+            ++n_dense;
+            const uint32_t s_ffn = is_5b6b ? nemochonk_rht128_seed(b, NemoChonkRhtSite::FfnIn) : 0u;
+            require_tensor(p + "dense.w1", dt_lm5, {D_ff, D}, {}, s_ffn, "weights.hmq");
+            require_tensor(p + "dense.w2", dt_w2, {D, D_ff}, {}, 0u, "weights.hmq");
+        } else if (nc.is_moe_block(b)) {
+            ++n_moe;
+            const uint32_t s_ffn = is_5b6b ? nemochonk_rht128_seed(b, NemoChonkRhtSite::FfnIn) : 0u;
+            const uint32_t s_sc = is_5b6b ? nemochonk_rht128_seed(b, NemoChonkRhtSite::ShortcutIn) : 0u;
+            const uint32_t s_up = is_5b6b ? nemochonk_rht128_seed(b, NemoChonkRhtSite::LatentUpIn) : 0u;
+            require_tensor(p + "moe.shortcut_read_logit", DType::FP32, {S_wr}, {}, 0u, "weights.hmq");
+            require_tensor(p + "moe.shortcut_norm.weight", DType::BF16, {D}, {}, 0u, "weights.hmq");
+            require_tensor(p + "moe.gate", DType::BF16, {E, D}, {}, 0u, "weights.hmq");
+            require_tensor(p + "moe.router_biases", DType::FP32, {E}, {}, 0u, "weights.hmq");
+            require_tensor(p + "moe.latent_down", dt_lm5, {D_lat, D}, {}, s_sc, "weights.hmq");
+            require_tensor(p + "moe.latent_norm.weight", DType::BF16, {D_lat}, {}, 0u, "weights.hmq");
+            require_tensor(p + "moe.latent_up", dt_lm5, {D, D_lat}, {}, s_up, "weights.hmq");
+            require_tensor(p + "moe.shared_w1", dt_lm5, {D_exp, D}, {}, s_ffn, "weights.hmq");
+            require_tensor(p + "moe.shared_w2", dt_w2, {D, D_exp}, {}, 0u, "weights.hmq");
+            require_tensor(p + "moe.experts_w1", DType::MXFP4_G32, {E, D_exp, D_lat}, {}, 0u, "weights.hmq");
+            require_tensor(p + "moe.experts_w2", DType::MXFP4_G32_T, {E, D_lat, D_exp}, {}, 0u, "weights.hmq");
+        }
+    }
+
+    if (n_gdp != 32 || n_dsa != 8 || n_dense != 4 || n_moe != 28) {
+        throw std::runtime_error(
+            "Invalid NemoChonk block distribution: GDP=" + std::to_string(n_gdp) +
+            " DSA=" + std::to_string(n_dsa) + " Dense=" + std::to_string(n_dense) +
+            " MoE=" + std::to_string(n_moe));
+    }
+
+    // Global trunk & head
+    require_tensor("wide_residual_readout.read_logit", DType::FP32, {S_wr}, {}, 0u, "weights.hmq");
+    require_tensor("norm.weight", DType::BF16, {D}, {}, 0u, "weights.hmq");
+    require_tensor("lm_head", dt_head, {V, D}, {}, 0u, "weights.hmq");
+    require_tensor("tok_embeddings.weight", DType::BF16, {V, D}, {}, 0u,
+                   (m.embed_file_bytes > 0) ? "embed.bin" : "weights.hmq");
+
+    // MTP (optional if mtp_n_layers == 0)
+    if (nc.mtp_n_layers > 0) {
+        const int mb = kNemoChonkMtpBlockIdx;
+        const uint32_t s_lin = is_5b6b ? nemochonk_rht128_seed(mb, NemoChonkRhtSite::MtpLinearIn) : 0u;
+        const uint32_t s_in = is_5b6b ? nemochonk_rht128_seed(mb, NemoChonkRhtSite::MixerIn) : 0u;
+        const uint32_t s_out = is_5b6b ? nemochonk_rht128_seed(mb, NemoChonkRhtSite::MixerOut) : 0u;
+        const uint32_t s_idx = is_5b6b ? nemochonk_rht128_seed(mb, NemoChonkRhtSite::IdxQIn) : 0u;
+        const uint32_t s_ffn = is_5b6b ? nemochonk_rht128_seed(mb, NemoChonkRhtSite::FfnIn) : 0u;
+        const uint32_t s_sc = is_5b6b ? nemochonk_rht128_seed(mb, NemoChonkRhtSite::ShortcutIn) : 0u;
+        const uint32_t s_up = is_5b6b ? nemochonk_rht128_seed(mb, NemoChonkRhtSite::LatentUpIn) : 0u;
+
+        require_tensor("mtp.norm_e.weight", DType::BF16, {D}, {}, 0u, "weights.hmq");
+        require_tensor("mtp.norm_h.weight", DType::BF16, {D}, {}, 0u, "weights.hmq");
+        require_tensor("mtp.norm.weight", DType::BF16, {D}, {}, 0u, "weights.hmq");
+        require_tensor("mtp.linear", dt_lm5, {D, 2 * D}, {}, s_lin, "weights.hmq");
+        require_tensor("mtp.attention_norm.weight", DType::BF16, {D}, {}, 0u, "weights.hmq");
+        require_tensor("mtp.ffn_norm.weight", DType::BF16, {D}, {}, 0u, "weights.hmq");
+        require_tensor("mtp.shortcut_norm.weight", DType::BF16, {D}, {}, 0u, "weights.hmq");
+        require_tensor("mtp.dsa.qkv", dt_lm5, {(H_q + 2 * H_kv) * d_attn, D},
+                       {H_q * d_attn, H_kv * d_attn, H_kv * d_attn}, s_in, "weights.hmq");
+        require_tensor("mtp.dsa.wo", dt_lm5, {D, H_q * d_attn}, {}, s_out, "weights.hmq");
+        require_tensor("mtp.dsa.idx.q_input_norm.weight", DType::BF16, {D}, {}, 0u, "weights.hmq");
+        require_tensor("mtp.dsa.idx.q_input_norm.bias", DType::BF16, {D}, {}, 0u, "weights.hmq");
+        require_tensor("mtp.dsa.idx.wq_b", dt_lm5, {H_idx * d_idx, D}, {}, s_idx, "weights.hmq");
+        require_tensor("mtp.dsa.idx.wk_weights", DType::BF16, {d_idx + H_idx, D},
+                       {d_idx, H_idx}, 0u, "weights.hmq");
+        require_tensor("mtp.dsa.idx.k_norm.weight", DType::BF16, {d_idx}, {}, 0u, "weights.hmq");
+        require_tensor("mtp.dsa.idx.k_norm.bias", DType::BF16, {d_idx}, {}, 0u, "weights.hmq");
+        require_tensor("mtp.moe.gate", DType::BF16, {E, D}, {}, 0u, "weights.hmq");
+        require_tensor("mtp.moe.router_biases", DType::FP32, {E}, {}, 0u, "weights.hmq");
+        require_tensor("mtp.moe.latent_down", dt_lm5, {D_lat, D}, {}, s_sc, "weights.hmq");
+        require_tensor("mtp.moe.latent_norm.weight", DType::BF16, {D_lat}, {}, 0u, "weights.hmq");
+        require_tensor("mtp.moe.latent_up", dt_lm5, {D, D_lat}, {}, s_up, "weights.hmq");
+        require_tensor("mtp.moe.shared_w1", dt_lm5, {D_exp, D}, {}, s_ffn, "weights.hmq");
+        require_tensor("mtp.moe.shared_w2", dt_w2, {D, D_exp}, {}, 0u, "weights.hmq");
+        require_tensor("mtp.moe.experts_w1", DType::MXFP4_G32, {E, D_exp, D_lat}, {}, 0u, "weights.hmq");
+        require_tensor("mtp.moe.experts_w2", DType::MXFP4_G32_T, {E, D_lat, D_exp}, {}, 0u, "weights.hmq");
+    }
+
+    // Vision (vision.hmq, ALL lossless BF16 when present)
+    if (m.vision_file_bytes > 0) {
+        const int64_t Dv = nc.vision_hidden_size;                  // 2048
+        const int64_t Dv_ff = nc.vision_intermediate_size;         // 6144
+        const int64_t patch_in = 3LL * nc.vision_patch_size * nc.vision_patch_size; // 588
+        const int64_t merge_in = Dv * nc.vision_spatial_merge_size * nc.vision_spatial_merge_size; // 8192
+        require_tensor("vision.patch_conv.weight", DType::BF16, {Dv, patch_in}, {}, 0u, "vision.hmq");
+        require_tensor("vision.ln_pre.weight", DType::BF16, {Dv}, {}, 0u, "vision.hmq");
+        for (int v = 0; v < nc.vision_num_hidden_layers; ++v) {
+            const std::string vp = "vision.layers." + std::to_string(v) + ".";
+            require_tensor(vp + "attention_norm.weight", DType::BF16, {Dv}, {}, 0u, "vision.hmq");
+            require_tensor(vp + "ffn_norm.weight", DType::BF16, {Dv}, {}, 0u, "vision.hmq");
+            require_tensor(vp + "qkv", DType::BF16, {3 * Dv, Dv}, {Dv, Dv, Dv}, 0u, "vision.hmq");
+            require_tensor(vp + "wo", DType::BF16, {Dv, Dv}, {}, 0u, "vision.hmq");
+            require_tensor(vp + "w13", DType::BF16, {2 * Dv_ff, Dv}, {Dv_ff, Dv_ff}, 0u, "vision.hmq");
+            require_tensor(vp + "w2", DType::BF16, {Dv, Dv_ff}, {}, 0u, "vision.hmq");
+        }
+        require_tensor("vision.pre_mm_projector_norm.weight", DType::BF16, {Dv}, {}, 0u, "vision.hmq");
+        require_tensor("vision.patch_merger.weight", DType::BF16, {Dv, merge_in}, {}, 0u, "vision.hmq");
+        require_tensor("vision.adapter.w_in", DType::BF16, {D, Dv}, {}, 0u, "vision.hmq");
+        require_tensor("vision.adapter.w_out", DType::BF16, {D, D}, {}, 0u, "vision.hmq");
+    }
+
+    if (m.tensors.size() != expected_tensor_count) {
+        throw std::runtime_error(
+            "NemoChonk manifest tensor count mismatch: got " + std::to_string(m.tensors.size()) +
+            ", expected exact catalog count " + std::to_string(expected_tensor_count));
+    }
+}
+
 std::string read_text_file(const std::filesystem::path& path) {
     std::ifstream ifs(path);
     if (!ifs) throw std::runtime_error("Cannot open file for reading: " + path.string());
@@ -950,7 +1279,372 @@ Dory2Config deserialize_dory2_config(const JsonValue& o) {
     return c;
 }
 
+bool parse_nemochonk_mixer_type(std::string_view s, NemoChonkMixerType& out) noexcept {
+    if (s == "GDP" || s == "gdp" || s == "linear_attention") {
+        out = NemoChonkMixerType::GDP;
+        return true;
+    }
+    if (s == "DSA" || s == "dsa" || s == "full_attention") {
+        out = NemoChonkMixerType::DSA;
+        return true;
+    }
+    return false;
+}
+
+bool parse_nemochonk_ffn_type(std::string_view s, NemoChonkFfnType& out) noexcept {
+    if (s == "NONE" || s == "none") {
+        out = NemoChonkFfnType::NONE;
+        return true;
+    }
+    if (s == "DENSE" || s == "dense") {
+        out = NemoChonkFfnType::DENSE;
+        return true;
+    }
+    if (s == "MOE" || s == "moe") {
+        out = NemoChonkFfnType::MOE;
+        return true;
+    }
+    return false;
+}
+
+JsonValue serialize_nemochonk_config(const NemoChonkConfig& c) {
+    JsonValue o = JsonValue::object();
+    o.set("dim", c.dim);
+    o.set("n_sublayers", c.n_sublayers);
+    o.set("n_blocks", c.n_blocks);
+    o.set("head_dim", c.head_dim);
+    o.set("hidden_dim", c.hidden_dim);
+    o.set("n_heads", c.n_heads);
+    o.set("n_kv_heads", c.n_kv_heads);
+    o.set("norm_eps", static_cast<double>(c.norm_eps));
+    o.set("vocab_size", c.vocab_size);
+    o.set("max_position_embeddings", c.max_position_embeddings);
+    o.set("tied_embeddings", c.tied_embeddings);
+    o.set("unemb_logits_in_fp32", c.unemb_logits_in_fp32);
+    o.set("squared_relu_tanh_clamp_scale", static_cast<double>(c.squared_relu_tanh_clamp_scale));
+
+    o.set("hybrid_layer_pattern", c.hybrid_layer_pattern);
+    if (!c.dsa_sharing.empty()) o.set("dsa_sharing", c.dsa_sharing);
+    {
+        JsonValue bm = JsonValue::array();
+        for (auto m : c.block_mixer) bm.push_back(std::string(nemochonk_mixer_name(m)));
+        o.set("block_mixer", std::move(bm));
+    }
+    {
+        JsonValue bf = JsonValue::array();
+        for (auto f : c.block_ffn) bf.push_back(std::string(nemochonk_ffn_name(f)));
+        o.set("block_ffn", std::move(bf));
+    }
+    {
+        JsonValue bi = JsonValue::array();
+        for (bool has : c.block_has_indexer) bi.push_back(has);
+        o.set("block_has_indexer", std::move(bi));
+    }
+
+    {
+        JsonValue dsa = JsonValue::object();
+        dsa.set("topk", c.dsa_topk);
+        dsa.set("n_heads", c.dsa_n_heads);
+        dsa.set("head_dim", c.dsa_head_dim);
+        dsa.set("norm_eps", static_cast<double>(c.dsa_norm_eps));
+        dsa.set("fp8_indexer", c.dsa_fp8_indexer);
+        dsa.set("fp8_kv_cache", c.dsa_fp8_kv_cache);
+        o.set("dsa", std::move(dsa));
+    }
+    {
+        JsonValue moe = JsonValue::object();
+        moe.set("num_experts", c.moe_num_experts);
+        moe.set("num_experts_per_tok", c.moe_num_experts_per_tok);
+        moe.set("routed_scale", static_cast<double>(c.moe_routed_scale));
+        moe.set("expert_hidden_dim", c.moe_expert_hidden_dim);
+        moe.set("num_shared_experts", c.moe_num_shared_experts);
+        moe.set("expert_latent_dim", c.moe_expert_latent_dim);
+        moe.set("shortcut_moe_pos1", c.moe_shortcut_moe_pos1);
+        moe.set("router_bias_space", c.moe_router_bias_space);
+        o.set("moe", std::move(moe));
+    }
+    {
+        JsonValue gdp = JsonValue::object();
+        gdp.set("n_qk_heads", c.gdp_n_qk_heads);
+        gdp.set("n_v_heads", c.gdp_n_v_heads);
+        gdp.set("qk_head_dim", c.gdp_qk_head_dim);
+        gdp.set("v_head_dim", c.gdp_v_head_dim);
+        gdp.set("conv_kernel_size", c.gdp_conv_kernel_size);
+        gdp.set("num_householder", c.gdp_num_householder);
+        o.set("gdp", std::move(gdp));
+    }
+    {
+        JsonValue wr = JsonValue::object();
+        wr.set("num_residuals", c.wide_num_residuals);
+        wr.set("max_forget", static_cast<double>(c.wide_max_forget));
+        o.set("wide_residual", std::move(wr));
+    }
+    {
+        JsonValue mtp = JsonValue::object();
+        mtp.set("n_layers", c.mtp_n_layers);
+        mtp.set("depth", c.mtp_depth);
+        mtp.set("is_moe", c.mtp_is_moe);
+        mtp.set("shortcut_moe", c.mtp_shortcut_moe);
+        mtp.set("dsa_topk", c.mtp_dsa_topk);
+        mtp.set("dsa_n_heads", c.mtp_dsa_n_heads);
+        mtp.set("dsa_head_dim", c.mtp_dsa_head_dim);
+        mtp.set("dsa_norm_eps", static_cast<double>(c.mtp_dsa_norm_eps));
+        mtp.set("dsa_fp8_indexer", c.mtp_dsa_fp8_indexer);
+        mtp.set("dsa_fp8_kv_cache", c.mtp_dsa_fp8_kv_cache);
+        o.set("mtp", std::move(mtp));
+    }
+    {
+        JsonValue vis = JsonValue::object();
+        vis.set("hidden_size", c.vision_hidden_size);
+        vis.set("intermediate_size", c.vision_intermediate_size);
+        vis.set("num_hidden_layers", c.vision_num_hidden_layers);
+        vis.set("num_attention_heads", c.vision_num_attention_heads);
+        vis.set("patch_size", c.vision_patch_size);
+        vis.set("spatial_merge_size", c.vision_spatial_merge_size);
+        vis.set("image_size", c.vision_image_size);
+        vis.set("rope_theta", static_cast<double>(c.vision_rope_theta));
+        vis.set("image_token_id", c.vision_image_token_id);
+        vis.set("image_break_token_id", c.vision_image_break_token_id);
+        vis.set("image_end_token_id", c.vision_image_end_token_id);
+        o.set("vision", std::move(vis));
+    }
+
+    o.set("converter_abi_version", c.converter_abi_version);
+    if (!c.content_blake3.empty()) o.set("content_blake3", c.content_blake3);
+    if (!c.rht_sign_algo.empty()) o.set("rht_sign_algo", c.rht_sign_algo);
+    if (!c.lm5_codebook_id.empty()) o.set("lm5_codebook_id", c.lm5_codebook_id);
+    if (!c.calibration_digest.empty()) o.set("calibration_digest", c.calibration_digest);
+    return o;
+}
+
+NemoChonkConfig deserialize_nemochonk_config(const JsonValue& o) {
+    NemoChonkConfig c;
+    auto gi = [](const JsonValue& obj, const char* k, int def) {
+        if (const auto* v = obj.find(k); v && !v->is_null()) return static_cast<int>(v->as_int());
+        return def;
+    };
+    auto gd = [](const JsonValue& obj, const char* k, double def) {
+        if (const auto* v = obj.find(k); v && !v->is_null()) return v->as_double();
+        return def;
+    };
+    auto gb = [](const JsonValue& obj, const char* k, bool def) {
+        if (const auto* v = obj.find(k); v && v->is_bool()) return v->as_bool();
+        return def;
+    };
+
+    c.dim = gi(o, "dim", c.dim);
+    c.n_sublayers = gi(o, "n_sublayers", gi(o, "n_layers", c.n_sublayers));
+    c.n_blocks = gi(o, "n_blocks", c.n_blocks);
+    c.head_dim = gi(o, "head_dim", c.head_dim);
+    c.hidden_dim = gi(o, "hidden_dim", c.hidden_dim);
+    c.n_heads = gi(o, "n_heads", c.n_heads);
+    c.n_kv_heads = gi(o, "n_kv_heads", c.n_kv_heads);
+    c.norm_eps = static_cast<float>(gd(o, "norm_eps", c.norm_eps));
+    c.vocab_size = gi(o, "vocab_size", c.vocab_size);
+    c.max_position_embeddings = gi(o, "max_position_embeddings", c.max_position_embeddings);
+    c.tied_embeddings = gb(o, "tied_embeddings", c.tied_embeddings);
+    c.unemb_logits_in_fp32 = gb(o, "unemb_logits_in_fp32", c.unemb_logits_in_fp32);
+    c.squared_relu_tanh_clamp_scale =
+        static_cast<float>(gd(o, "squared_relu_tanh_clamp_scale", c.squared_relu_tanh_clamp_scale));
+
+    if (const auto* hp = o.find("hybrid_layer_pattern"); hp && hp->is_string()) {
+        c.hybrid_layer_pattern = hp->as_string();
+    }
+    if (const auto* ds = o.find("dsa_sharing"); ds && ds->is_string()) {
+        c.dsa_sharing = ds->as_string();
+    }
+
+    if (const auto* dsa = o.find("dsa"); dsa && dsa->is_object()) {
+        c.dsa_topk = gi(*dsa, "topk", c.dsa_topk);
+        c.dsa_n_heads = gi(*dsa, "n_heads", c.dsa_n_heads);
+        c.dsa_head_dim = gi(*dsa, "head_dim", c.dsa_head_dim);
+        c.dsa_norm_eps = static_cast<float>(gd(*dsa, "norm_eps", c.dsa_norm_eps));
+        c.dsa_fp8_indexer = gb(*dsa, "fp8_indexer", c.dsa_fp8_indexer);
+        c.dsa_fp8_kv_cache = gb(*dsa, "fp8_kv_cache", c.dsa_fp8_kv_cache);
+        if (const auto* sh = dsa->find("sharing"); sh && sh->is_string()) {
+            c.dsa_sharing = sh->as_string();
+        }
+    }
+    if (const auto* moe = o.find("moe"); moe && moe->is_object()) {
+        c.moe_num_experts = gi(*moe, "num_experts", c.moe_num_experts);
+        c.moe_num_experts_per_tok = gi(*moe, "num_experts_per_tok", c.moe_num_experts_per_tok);
+        c.moe_routed_scale = static_cast<float>(gd(*moe, "routed_scale", c.moe_routed_scale));
+        c.moe_expert_hidden_dim = gi(*moe, "expert_hidden_dim", c.moe_expert_hidden_dim);
+        c.moe_num_shared_experts = gi(*moe, "num_shared_experts", c.moe_num_shared_experts);
+        c.moe_expert_latent_dim = gi(*moe, "expert_latent_dim", c.moe_expert_latent_dim);
+        c.moe_shortcut_moe_pos1 = gb(*moe, "shortcut_moe_pos1", c.moe_shortcut_moe_pos1);
+        if (const auto* rbs = moe->find("router_bias_space"); rbs && rbs->is_string()) {
+            c.moe_router_bias_space = rbs->as_string();
+        }
+    }
+    if (const auto* gdp = o.find("gdp"); gdp && gdp->is_object()) {
+        c.gdp_n_qk_heads = gi(*gdp, "n_qk_heads", c.gdp_n_qk_heads);
+        c.gdp_n_v_heads = gi(*gdp, "n_v_heads", c.gdp_n_v_heads);
+        c.gdp_qk_head_dim = gi(*gdp, "qk_head_dim", c.gdp_qk_head_dim);
+        c.gdp_v_head_dim = gi(*gdp, "v_head_dim", c.gdp_v_head_dim);
+        c.gdp_conv_kernel_size = gi(*gdp, "conv_kernel_size", c.gdp_conv_kernel_size);
+        c.gdp_num_householder = gi(*gdp, "num_householder", c.gdp_num_householder);
+    }
+    if (const auto* wr = o.find("wide_residual"); wr && wr->is_object()) {
+        c.wide_num_residuals = gi(*wr, "num_residuals", c.wide_num_residuals);
+        c.wide_max_forget = static_cast<float>(gd(*wr, "max_forget", c.wide_max_forget));
+    } else if (const auto* res = o.find("residual"); res && res->is_object()) {
+        if (const auto* rwr = res->find("wide_residual"); rwr && rwr->is_object()) {
+            c.wide_num_residuals = gi(*rwr, "num_residuals", c.wide_num_residuals);
+            if (const auto* ret = rwr->find("retention"); ret && ret->is_object()) {
+                c.wide_max_forget = static_cast<float>(gd(*ret, "max_forget", c.wide_max_forget));
+            }
+        }
+    }
+    if (const auto* mtp = o.find("mtp"); mtp && mtp->is_object()) {
+        c.mtp_n_layers = gi(*mtp, "n_layers", c.mtp_n_layers);
+        c.mtp_depth = gi(*mtp, "depth", c.mtp_depth);
+        c.mtp_is_moe = gb(*mtp, "is_moe", c.mtp_is_moe);
+        c.mtp_shortcut_moe = gb(*mtp, "shortcut_moe", c.mtp_shortcut_moe);
+        if (const auto* mdsa = mtp->find("dsa"); mdsa && mdsa->is_object()) {
+            c.mtp_dsa_topk = gi(*mdsa, "topk", c.mtp_dsa_topk);
+            c.mtp_dsa_n_heads = gi(*mdsa, "n_heads", c.mtp_dsa_n_heads);
+            c.mtp_dsa_head_dim = gi(*mdsa, "head_dim", c.mtp_dsa_head_dim);
+            c.mtp_dsa_norm_eps = static_cast<float>(gd(*mdsa, "norm_eps", c.mtp_dsa_norm_eps));
+            c.mtp_dsa_fp8_indexer = gb(*mdsa, "fp8_indexer", c.mtp_dsa_fp8_indexer);
+            c.mtp_dsa_fp8_kv_cache = gb(*mdsa, "fp8_kv_cache", c.mtp_dsa_fp8_kv_cache);
+        } else {
+            c.mtp_dsa_topk = gi(*mtp, "dsa_topk", c.mtp_dsa_topk);
+            c.mtp_dsa_n_heads = gi(*mtp, "dsa_n_heads", c.mtp_dsa_n_heads);
+            c.mtp_dsa_head_dim = gi(*mtp, "dsa_head_dim", c.mtp_dsa_head_dim);
+            c.mtp_dsa_norm_eps = static_cast<float>(gd(*mtp, "dsa_norm_eps", c.mtp_dsa_norm_eps));
+            c.mtp_dsa_fp8_indexer = gb(*mtp, "dsa_fp8_indexer", c.mtp_dsa_fp8_indexer);
+            c.mtp_dsa_fp8_kv_cache = gb(*mtp, "dsa_fp8_kv_cache", c.mtp_dsa_fp8_kv_cache);
+        }
+    }
+    const JsonValue* vis = o.find("vision");
+    if (!vis || !vis->is_object()) vis = o.find("vision_encoder");
+    if (vis && vis->is_object()) {
+        c.vision_hidden_size = gi(*vis, "hidden_size", c.vision_hidden_size);
+        c.vision_intermediate_size = gi(*vis, "intermediate_size", c.vision_intermediate_size);
+        c.vision_num_hidden_layers = gi(*vis, "num_hidden_layers", c.vision_num_hidden_layers);
+        c.vision_num_attention_heads = gi(*vis, "num_attention_heads", c.vision_num_attention_heads);
+        c.vision_patch_size = gi(*vis, "patch_size", c.vision_patch_size);
+        c.vision_spatial_merge_size = gi(*vis, "spatial_merge_size", c.vision_spatial_merge_size);
+        c.vision_image_size = gi(*vis, "image_size", c.vision_image_size);
+        c.vision_rope_theta = static_cast<float>(gd(*vis, "rope_theta", c.vision_rope_theta));
+        c.vision_image_token_id = gi(*vis, "image_token_id", c.vision_image_token_id);
+        c.vision_image_break_token_id = gi(*vis, "image_break_token_id", c.vision_image_break_token_id);
+        c.vision_image_end_token_id = gi(*vis, "image_end_token_id", c.vision_image_end_token_id);
+    }
+
+    c.converter_abi_version = gi(o, "converter_abi_version", c.converter_abi_version);
+    if (const auto* cb3 = o.find("content_blake3"); cb3 && !cb3->is_null()) {
+        if (!cb3->is_string()) throw std::runtime_error("Manifest 'config.content_blake3' must be a string");
+        c.content_blake3 = cb3->as_string();
+    }
+    if (const auto* rsa = o.find("rht_sign_algo"); rsa && !rsa->is_null()) {
+        if (!rsa->is_string()) throw std::runtime_error("Manifest 'config.rht_sign_algo' must be a string");
+        c.rht_sign_algo = rsa->as_string();
+    }
+    if (const auto* lmc = o.find("lm5_codebook_id"); lmc && !lmc->is_null()) {
+        if (!lmc->is_string()) throw std::runtime_error("Manifest 'config.lm5_codebook_id' must be a string");
+        c.lm5_codebook_id = lmc->as_string();
+    }
+    if (const auto* cd = o.find("calibration_digest"); cd && !cd->is_null()) {
+        if (!cd->is_string()) throw std::runtime_error("Manifest 'config.calibration_digest' must be a string");
+        c.calibration_digest = cd->as_string();
+    }
+
+    // Parse per-block arrays from hybrid_layer_pattern first, then cross-check explicit arrays if present
+    c.rebuild_blocks_from_pattern();
+
+    if (const auto* bm = o.find("block_mixer"); bm && bm->is_array()) {
+        if (bm->as_array().size() != c.block_mixer.size()) {
+            throw std::runtime_error("NemoChonk manifest 'block_mixer' length != parsed block count");
+        }
+        for (size_t i = 0; i < bm->as_array().size(); ++i) {
+            NemoChonkMixerType parsed = NemoChonkMixerType::GDP;
+            if (!parse_nemochonk_mixer_type(bm->as_array()[i].as_string(), parsed) ||
+                parsed != c.block_mixer[i]) {
+                throw std::runtime_error("NemoChonk manifest 'block_mixer' disagrees with hybrid_layer_pattern");
+            }
+        }
+    }
+    if (const auto* bf = o.find("block_ffn"); bf && bf->is_array()) {
+        if (bf->as_array().size() != c.block_ffn.size()) {
+            throw std::runtime_error("NemoChonk manifest 'block_ffn' length != parsed block count");
+        }
+        for (size_t i = 0; i < bf->as_array().size(); ++i) {
+            NemoChonkFfnType parsed = NemoChonkFfnType::NONE;
+            if (!parse_nemochonk_ffn_type(bf->as_array()[i].as_string(), parsed) ||
+                parsed != c.block_ffn[i]) {
+                throw std::runtime_error("NemoChonk manifest 'block_ffn' disagrees with hybrid_layer_pattern");
+            }
+        }
+    }
+    if (const auto* bi = o.find("block_has_indexer"); bi && bi->is_array()) {
+        if (bi->as_array().size() != c.block_has_indexer.size()) {
+            throw std::runtime_error("NemoChonk manifest 'block_has_indexer' length != parsed block count");
+        }
+        for (size_t i = 0; i < bi->as_array().size(); ++i) {
+            c.block_has_indexer[i] = bi->as_array()[i].as_bool();
+        }
+    }
+    return c;
+}
+
 } // namespace
+
+void NemoChonkConfig::rebuild_blocks_from_pattern() {
+    if (hybrid_layer_pattern.empty()) {
+        throw std::runtime_error("NemoChonkConfig: hybrid_layer_pattern is empty");
+    }
+    std::vector<std::string> sharing_parts;
+    if (!dsa_sharing.empty()) {
+        std::stringstream ss(dsa_sharing);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) {
+            sharing_parts.push_back(tok);
+        }
+        if (sharing_parts.size() != hybrid_layer_pattern.size()) {
+            throw std::runtime_error(
+                "NemoChonkConfig: dsa.sharing entry count (" + std::to_string(sharing_parts.size()) +
+                ") != hybrid_layer_pattern length (" + std::to_string(hybrid_layer_pattern.size()) + ")");
+        }
+    }
+
+    block_mixer.clear();
+    block_ffn.clear();
+    block_has_indexer.clear();
+    block_mixer_sublayer.clear();
+    block_ffn_sublayer.clear();
+
+    for (size_t i = 0; i < hybrid_layer_pattern.size(); ++i) {
+        const char ch = hybrid_layer_pattern[i];
+        if (ch == 'M' || ch == '*') {
+            block_mixer.push_back(ch == 'M' ? NemoChonkMixerType::GDP : NemoChonkMixerType::DSA);
+            block_ffn.push_back(NemoChonkFfnType::NONE);
+            const bool has_idx = (ch == '*') &&
+                                 (sharing_parts.empty() || sharing_parts[i] == "full");
+            block_has_indexer.push_back(has_idx);
+            block_mixer_sublayer.push_back(static_cast<int>(i));
+            block_ffn_sublayer.push_back(-1);
+        } else if (ch == '-' || ch == 'E') {
+            if (block_ffn.empty() || block_ffn.back() != NemoChonkFfnType::NONE) {
+                throw std::runtime_error(
+                    "NemoChonkConfig: invalid hybrid_layer_pattern at index " + std::to_string(i));
+            }
+            block_ffn.back() = (ch == '-') ? NemoChonkFfnType::DENSE : NemoChonkFfnType::MOE;
+            block_ffn_sublayer.back() = static_cast<int>(i);
+        } else {
+            throw std::runtime_error(
+                std::string("NemoChonkConfig: unexpected char '") + ch + "' in hybrid_layer_pattern");
+        }
+    }
+    n_sublayers = static_cast<int>(hybrid_layer_pattern.size());
+    n_blocks = static_cast<int>(block_mixer.size());
+}
+
+NemoChonkConfig parse_nemochonk_params_file(const std::filesystem::path& params_json_path) {
+    JsonValue root = JsonValue::parse(read_text_file(params_json_path));
+    return deserialize_nemochonk_config(root);
+}
 
 Qwen4Config parse_qwen4_config_file(const std::filesystem::path& config_json_path) {
     JsonValue root = JsonValue::parse(read_text_file(config_json_path));
@@ -1094,7 +1788,26 @@ std::string detect_source_model_type(const std::filesystem::path& config_json_pa
     if (!norm_mt.empty()) return norm_mt;
     if (!arch_mt.empty()) return arch_mt;
     if (!first_raw_arch.empty()) return first_raw_arch;
+
+    // 3. Mistral params.json signature for NemoChonk (hybrid_layer_pattern + gdp + dsa + moe)
+    if (root.find("hybrid_layer_pattern") && root.find("gdp") &&
+        root.find("dsa") && root.find("moe")) {
+        return "nemochonk";
+    }
     return "unknown";
+}
+
+std::string detect_source_model_type_from_dir(const std::filesystem::path& src_dir) {
+    const auto cfg_path = src_dir / "config.json";
+    if (std::filesystem::exists(cfg_path)) {
+        return detect_source_model_type(cfg_path);
+    }
+    const auto params_path = src_dir / "params.json";
+    if (std::filesystem::exists(params_path)) {
+        return detect_source_model_type(params_path);
+    }
+    throw std::runtime_error(
+        "Missing config.json or params.json in source dir: " + src_dir.string());
 }
 
 void HmqManifest::sync_dory2_compat_config() noexcept {
@@ -1156,6 +1869,54 @@ void HmqManifest::sync_dory2_compat_config() noexcept {
     config.content_blake3 = dory2_config.content_blake3;
 }
 
+void HmqManifest::sync_nemochonk_compat_config() noexcept {
+    if (!is_nemochonk()) return;
+    if (nemochonk_config.converter_abi_version <= 0) {
+        nemochonk_config.converter_abi_version = static_cast<int>(converter_abi_version);
+    }
+    if (!content_blake3.empty() && nemochonk_config.content_blake3.empty()) {
+        nemochonk_config.content_blake3 = content_blake3;
+    } else if (content_blake3.empty() && !nemochonk_config.content_blake3.empty()) {
+        content_blake3 = nemochonk_config.content_blake3;
+    }
+    if (!rht_sign_algo.empty() && nemochonk_config.rht_sign_algo.empty()) {
+        nemochonk_config.rht_sign_algo = rht_sign_algo;
+    } else if (rht_sign_algo.empty() && !nemochonk_config.rht_sign_algo.empty()) {
+        rht_sign_algo = nemochonk_config.rht_sign_algo;
+    }
+    if (!lm5_codebook_id.empty() && nemochonk_config.lm5_codebook_id.empty()) {
+        nemochonk_config.lm5_codebook_id = lm5_codebook_id;
+    } else if (lm5_codebook_id.empty() && !nemochonk_config.lm5_codebook_id.empty()) {
+        lm5_codebook_id = nemochonk_config.lm5_codebook_id;
+    }
+    if (!calibration_digest.empty() && nemochonk_config.calibration_digest.empty()) {
+        nemochonk_config.calibration_digest = calibration_digest;
+    } else if (calibration_digest.empty() && !nemochonk_config.calibration_digest.empty()) {
+        calibration_digest = nemochonk_config.calibration_digest;
+    }
+
+    // Mirror key fields onto `config` so generic tools see consistent metadata
+    config.num_hidden_layers = nemochonk_config.n_blocks;
+    config.hidden_size = nemochonk_config.dim;
+    config.vocab_size = nemochonk_config.vocab_size;
+    config.num_attention_heads = nemochonk_config.n_heads;
+    config.num_key_value_heads = nemochonk_config.n_kv_heads;
+    config.head_dim = nemochonk_config.head_dim;
+    config.num_experts = nemochonk_config.moe_num_experts;
+    config.num_experts_per_tok = nemochonk_config.moe_num_experts_per_tok;
+    config.mtp_num_hidden_layers = nemochonk_config.mtp_n_layers;
+    config.vision_depth = (vision_file_bytes > 0) ? nemochonk_config.vision_num_hidden_layers : 0;
+    config.vision_hidden_size = nemochonk_config.vision_hidden_size;
+    config.vision_intermediate_size = nemochonk_config.vision_intermediate_size;
+    config.vision_num_heads = nemochonk_config.vision_num_attention_heads;
+    config.vision_patch_size = nemochonk_config.vision_patch_size;
+    config.vision_spatial_merge_size = nemochonk_config.vision_spatial_merge_size;
+    config.rms_norm_eps = nemochonk_config.norm_eps;
+    config.max_position_embeddings = nemochonk_config.max_position_embeddings;
+    config.converter_abi_version = nemochonk_config.converter_abi_version;
+    config.content_blake3 = nemochonk_config.content_blake3;
+}
+
 void HmqManifest::rebuild_index() {
     index.clear();
     index.reserve(tensors.size());
@@ -1171,14 +1932,14 @@ const HmqTensorEntry* HmqManifest::find(const std::string& name) const noexcept 
 }
 
 void HmqManifest::save_to_file(const std::filesystem::path& path) const {
-    if (!is_qwen4() && !is_bailing() && !is_dory2()) {
+    if (!is_qwen4() && !is_bailing() && !is_dory2() && !is_nemochonk()) {
         throw std::runtime_error("Unsupported model_type in HmqManifest::save_to_file: " + model_type);
     }
 
     JsonValue root = JsonValue::object();
     root.set("format", format_version >= kHmqFormatVersionV2 ? "heavymetal-hmq/2" : "heavymetal-hmq/1");
     root.set("format_version", static_cast<int64_t>(format_version));
-    if (is_dory2() || converter_abi_version != 1u) {
+    if (is_dory2() || is_nemochonk() || converter_abi_version != 1u) {
         root.set("converter_abi_version", static_cast<int64_t>(converter_abi_version));
     }
     root.set("model_type", model_type);
@@ -1192,6 +1953,12 @@ void HmqManifest::save_to_file(const std::filesystem::path& path) const {
     root.set("ple_file_bytes", static_cast<int64_t>(ple_file_bytes));
     if (embed_file_bytes > 0) {
         root.set("embed_file_bytes", static_cast<int64_t>(embed_file_bytes));
+    }
+    if (vision_file_bytes > 0) {
+        root.set("vision_file_bytes", static_cast<int64_t>(vision_file_bytes));
+        if (!vision_blake3.empty()) {
+            root.set("vision_blake3", vision_blake3);
+        }
     }
     if (!content_blake3.empty()) {
         root.set("content_blake3", content_blake3);
@@ -1215,6 +1982,14 @@ void HmqManifest::save_to_file(const std::filesystem::path& path) const {
         if (!lm5_codebook_id.empty() && dc.lm5_codebook_id.empty()) dc.lm5_codebook_id = lm5_codebook_id;
         if (!calibration_digest.empty() && dc.calibration_digest.empty()) dc.calibration_digest = calibration_digest;
         root.set("config", serialize_dory2_config(dc));
+    } else if (is_nemochonk()) {
+        NemoChonkConfig nc = nemochonk_config;
+        nc.converter_abi_version = static_cast<int>(converter_abi_version);
+        if (!content_blake3.empty() && nc.content_blake3.empty()) nc.content_blake3 = content_blake3;
+        if (!rht_sign_algo.empty() && nc.rht_sign_algo.empty()) nc.rht_sign_algo = rht_sign_algo;
+        if (!lm5_codebook_id.empty() && nc.lm5_codebook_id.empty()) nc.lm5_codebook_id = lm5_codebook_id;
+        if (!calibration_digest.empty() && nc.calibration_digest.empty()) nc.calibration_digest = calibration_digest;
+        root.set("config", serialize_nemochonk_config(nc));
     } else {
         root.set("config", serialize_config(config));
     }
@@ -1337,7 +2112,8 @@ HmqManifest HmqManifest::load_from_file(const std::filesystem::path& path) {
             throw std::runtime_error(
                 "Manifest provenance mismatch: root content_blake3 != config.content_blake3");
         }
-        if (!has_root_b3 && m.architecture() != ModelArchitecture::Dory2) {
+        if (!has_root_b3 && m.architecture() != ModelArchitecture::Dory2 &&
+            m.architecture() != ModelArchitecture::NemoChonk) {
             m.content_blake3 = nested_b3;
         }
     }
@@ -1388,6 +2164,15 @@ HmqManifest HmqManifest::load_from_file(const std::filesystem::path& path) {
     m.ple_file_bytes = require_nonneg_u64(root.at("ple_file_bytes"), "ple_file_bytes");
     if (const auto* efb = root.find("embed_file_bytes"); efb && !efb->is_null()) {
         m.embed_file_bytes = require_nonneg_u64(*efb, "embed_file_bytes");
+    }
+    if (const auto* vfb = root.find("vision_file_bytes"); vfb && !vfb->is_null()) {
+        m.vision_file_bytes = require_nonneg_u64(*vfb, "vision_file_bytes");
+    }
+    if (const auto* vb3 = root.find("vision_blake3"); vb3 && !vb3->is_null()) {
+        if (!vb3->is_string()) {
+            throw std::runtime_error("Manifest 'vision_blake3' must be a string");
+        }
+        m.vision_blake3 = vb3->as_string();
     }
 
     switch (m.architecture()) {
@@ -1483,6 +2268,49 @@ HmqManifest HmqManifest::load_from_file(const std::filesystem::path& path) {
         case ModelArchitecture::Qwen4Moe:
             m.config = deserialize_config(cfg_val);
             break;
+        case ModelArchitecture::NemoChonk: {
+            m.nemochonk_config = deserialize_nemochonk_config(cfg_val);
+            const auto& nc = m.nemochonk_config;
+            if (m.converter_abi_version != 2u ||
+                (cfg_abi && !cfg_abi->is_null() && nc.converter_abi_version != 2)) {
+                throw std::runtime_error(
+                    "Unsupported NemoChonk converter_abi_version: " +
+                    std::to_string(m.converter_abi_version) + " (expected 2)");
+            }
+            if (has_root_b3 != has_cfg_b3 || m.content_blake3 != nc.content_blake3) {
+                throw std::runtime_error(
+                    "Manifest provenance mismatch: root content_blake3 != config.content_blake3");
+            }
+            if (m.quant_mode == QuantMode::Dory5b6b) {
+                if (!has_root_rsa || !has_cfg_rsa ||
+                    !has_root_lmc || !has_cfg_lmc ||
+                    !has_root_cd || !has_cfg_cd) {
+                    throw std::runtime_error(
+                        "NemoChonk 5b6b manifest requires rht_sign_algo, lm5_codebook_id, and calibration_digest "
+                        "in both root and config");
+                }
+                if (m.rht_sign_algo != nc.rht_sign_algo ||
+                    m.lm5_codebook_id != nc.lm5_codebook_id ||
+                    m.calibration_digest != nc.calibration_digest) {
+                    throw std::runtime_error(
+                        "Manifest provenance mismatch between root and config ABI v2 fields");
+                }
+                if (m.rht_sign_algo != "hm_rht_sign_v1" || m.lm5_codebook_id != "lm5_v1") {
+                    throw std::runtime_error(
+                        "NemoChonk 5b6b manifest requires rht_sign_algo=='hm_rht_sign_v1' and lm5_codebook_id=='lm5_v1'");
+                }
+                if (m.calibration_digest != "rtn_uncalibrated" && !is_valid_lower_hex64(m.calibration_digest)) {
+                    throw std::runtime_error(
+                        "NemoChonk 5b6b manifest requires valid 64-hex calibration_digest or 'rtn_uncalibrated'");
+                }
+            } else if (has_root_rsa || has_cfg_rsa || has_root_lmc || has_cfg_lmc || has_root_cd || has_cfg_cd) {
+                throw std::runtime_error(
+                    "NemoChonk bf16 manifest must not set rht_sign_algo, lm5_codebook_id, or calibration_digest");
+            }
+            m.nemochonk_config.converter_abi_version = static_cast<int>(m.converter_abi_version);
+            m.sync_nemochonk_compat_config();
+            break;
+        }
         case ModelArchitecture::Unknown:
             throw std::runtime_error("Unsupported model_type in manifest: " + m.model_type);
     }
@@ -1602,6 +2430,7 @@ HmqManifest HmqManifest::load_from_file(const std::filesystem::path& path) {
             break;
         }
         case ModelArchitecture::BailingMoeV3:
+        case ModelArchitecture::NemoChonk:
             break;
         case ModelArchitecture::Unknown:
             throw std::runtime_error("Unsupported model_type in manifest: " + m.model_type);
@@ -1677,6 +2506,25 @@ void HmqManifest::validate(const std::filesystem::path& model_dir) const {
                     "HmqManifest::validate: root converter_abi_version != dory2_config.converter_abi_version");
             }
             break;
+        case ModelArchitecture::NemoChonk:
+            if (!is_valid_lower_hex64(content_blake3)) {
+                throw std::runtime_error(
+                    "HmqManifest::validate: NemoChonk manifest requires valid 64-lowercase-hex content_blake3");
+            }
+            if (!is_valid_lower_hex64(nemochonk_config.content_blake3) ||
+                content_blake3 != nemochonk_config.content_blake3) {
+                throw std::runtime_error(
+                    "HmqManifest::validate: root content_blake3 != nemochonk_config.content_blake3");
+            }
+            if (static_cast<int>(converter_abi_version) != nemochonk_config.converter_abi_version) {
+                throw std::runtime_error(
+                    "HmqManifest::validate: root converter_abi_version != nemochonk_config.converter_abi_version");
+            }
+            if (vision_file_bytes > 0 && !vision_blake3.empty() && !is_valid_lower_hex64(vision_blake3)) {
+                throw std::runtime_error(
+                    "HmqManifest::validate: invalid vision_blake3 hex digest");
+            }
+            break;
         case ModelArchitecture::Unknown:
             break;
     }
@@ -1736,6 +2584,31 @@ void HmqManifest::validate(const std::filesystem::path& model_dir) const {
     if (embed_file_bytes > 0) {
         check_backing_file("embed.bin", embed_file_bytes, false);
     }
+    if (vision_file_bytes > 0) {
+        const auto vfp = model_dir / "vision.hmq";
+        std::error_code ec;
+        if (!std::filesystem::exists(vfp, ec) || !std::filesystem::is_regular_file(vfp, ec)) {
+            throw std::runtime_error(
+                "HmqManifest::validate: missing required backing file: " + vfp.string());
+        }
+        const uint64_t vdisk = std::filesystem::file_size(vfp, ec);
+        if (ec || vdisk != vision_file_bytes) {
+            throw std::runtime_error(
+                "HmqManifest::validate: backing file size mismatch for vision.hmq: disk=" +
+                std::to_string(vdisk) + ", manifest=" + std::to_string(vision_file_bytes));
+        }
+        if ((vdisk % kPageSize) != 0) {
+            throw std::runtime_error(
+                "HmqManifest::validate: vision.hmq is not 16 KiB page-aligned: " + vfp.string());
+        }
+        uint64_t vision_tensor_count = 0;
+        for (const auto& t : tensors) {
+            if (t.file == "vision.hmq") ++vision_tensor_count;
+        }
+        validate_hmq_binary_header(
+            vfp, vdisk, kHmqFormatVersion, group_size, QuantMode::BF16, vision_tensor_count);
+        file_sizes.emplace("vision.hmq", vdisk);
+    }
 
     // Per-tensor validation + non-overlapping storage interval tracking
     struct StorageInterval {
@@ -1748,6 +2621,9 @@ void HmqManifest::validate(const std::filesystem::path& model_dir) const {
     intervals_by_file[primary_weights_file].push_back({0u, sizeof(HmqFileHeader), "<HmqFileHeader>"});
     if (file_sizes.count("weights_delta.hmq")) {
         intervals_by_file["weights_delta.hmq"].push_back({0u, sizeof(HmqFileHeader), "<HmqFileHeader>"});
+    }
+    if (file_sizes.count("vision.hmq")) {
+        intervals_by_file["vision.hmq"].push_back({0u, sizeof(HmqFileHeader), "<HmqFileHeader>"});
     }
 
     std::unordered_set<std::string_view> seen_names;
@@ -1768,9 +2644,15 @@ void HmqManifest::validate(const std::filesystem::path& model_dir) const {
         }
 
         // Backing file name must be a known, present file for this manifest
-        if (t.file != primary_weights_file && t.file != "ple.bin" && t.file != "embed.bin") {
+        if (t.file != primary_weights_file && t.file != "ple.bin" &&
+            t.file != "embed.bin" && t.file != "vision.hmq") {
             throw std::runtime_error(
                 "HmqManifest::validate: unsupported backing file '" + t.file + "' for tensor '" + t.name + "'");
+        }
+        if (t.file == "vision.hmq" && t.role != "vision") {
+            throw std::runtime_error(
+                "HmqManifest::validate: vision.hmq is restricted strictly to 'vision' role tensors (got role='" +
+                t.role + "' on '" + t.name + "')");
         }
         if (t.file == "embed.bin") {
             if (t.role != "embed") {
@@ -1783,6 +2665,11 @@ void HmqManifest::validate(const std::filesystem::path& model_dir) const {
                     "HmqManifest::validate: Dory2 embed.bin is restricted to 'model.embed_tokens.weight' (got '" +
                     t.name + "')");
             }
+            if (arch == ModelArchitecture::NemoChonk && t.name != "tok_embeddings.weight") {
+                throw std::runtime_error(
+                    "HmqManifest::validate: NemoChonk embed.bin is restricted to 'tok_embeddings.weight' (got '" +
+                    t.name + "')");
+            }
         }
         auto fs_it = file_sizes.find(t.file);
         if (fs_it == file_sizes.end()) {
@@ -1790,7 +2677,7 @@ void HmqManifest::validate(const std::filesystem::path& model_dir) const {
                 "HmqManifest::validate: tensor '" + t.name + "' references undeclared/missing file '" + t.file + "'");
         }
         const uint64_t backing_size = fs_it->second;
-        const bool backing_is_hmq = (t.file == primary_weights_file);
+        const bool backing_is_hmq = (t.file == primary_weights_file || t.file == "vision.hmq");
 
         // Exact recomputed byte size check
         uint64_t exp_data = 0, exp_sb = 0, exp_delta = 0;
@@ -1929,9 +2816,11 @@ void HmqManifest::validate(const std::filesystem::path& model_dir) const {
         }
     }
 
-    // Dory2 exhaustive geometry + required tensor catalog validation
+    // Architecture-specific exhaustive geometry + required tensor catalog validation
     if (arch == ModelArchitecture::Dory2) {
         validate_dory2_geometry_and_catalog(*this);
+    } else if (arch == ModelArchitecture::NemoChonk) {
+        validate_nemochonk_geometry_and_catalog(*this);
     }
 }
 

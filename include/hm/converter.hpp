@@ -30,6 +30,7 @@ struct ConvertStats {
     uint64_t weights_bytes = 0;
     uint64_t ple_bytes = 0;
     uint64_t embed_bytes = 0;
+    uint64_t vision_bytes = 0;
     double elapsed_weights_sec = 0.0;
     double elapsed_ple_sec = 0.0;
     double elapsed_total_sec = 0.0;
@@ -61,6 +62,12 @@ ConvertStats convert_dory2_to_hmq(const ConvertOptions& opts);
 inline ConvertStats convert_dory2_checkpoint(const ConvertOptions& opts) {
     return convert_dory2_to_hmq(opts);
 }
+
+// Convert a Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) safetensors checkpoint
+// into HeavyMetal HMQ ABI v2 (`--mode bf16` lossless or `--mode 5b6b` RTN / `--calib-dir` calibrated).
+// Streams all 46.22 GiB of OCP MXFP4 routed experts layer-by-layer with bit-exact MXFP4_G32_T transpose,
+// lossless BF16 vision.hmq, and CPU-mmap embed.bin.
+ConvertStats convert_nemochonk_to_hmq(const ConvertOptions& opts);
 
 // Losslessly repack an HMQ v1 directory (weights.hmq) into Progressive HMQ v2
 // (weights_base.hmq + weights_delta.hmq), optionally symlinking ple.bin.

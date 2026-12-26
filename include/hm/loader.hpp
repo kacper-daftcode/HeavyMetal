@@ -3,10 +3,12 @@
 #include "hm/hmq_format.hpp"
 #include "hm/metal_context.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 
 namespace hm {
@@ -38,12 +40,17 @@ public:
     // into unified memory as zero-copy MTLBuffers.
     // Maps ple.bin with mmap; if `ple_gpu_nocopy` is false (recommended for Qwen4Engine),
     // ple.bin stays pure CPU mmap (saving 38.15 GiB GPU working set and ~19 s GPU IOMMU wiring!).
+    // Maps optional vision.hmq into a separate zero-copy MTLBuffer when `load_vision` is true
+    // (pass false for text-only startup and call `load_vision_weights(ctx)` lazily on first image!).
     void load(
         const MetalContext& ctx,
         const std::filesystem::path& model_dir,
         bool load_ple = true,
-        bool ple_gpu_nocopy = true
+        bool ple_gpu_nocopy = true,
+        bool load_vision = true
     );
+    void load_vision_weights(const MetalContext& ctx);
+    void unload_vision_weights();
     void unload();
 
     const HmqManifest& manifest() const noexcept;
@@ -62,11 +69,14 @@ public:
     double last_load_ms() const noexcept;
     bool ple_gpu_mapped() const noexcept;
     bool ple_cpu_mapped() const noexcept;
+    bool vision_gpu_mapped() const noexcept;
     bool is_progressive_v2() const noexcept;
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    mutable std::mutex vision_mu_;
+    std::atomic<bool> vision_gpu_mapped_{false};
 };
 
 } // namespace hm

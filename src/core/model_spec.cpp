@@ -198,8 +198,30 @@ void compute_tensor_storage_bytes(
         return;
     }
 
+    if (dtype == DType::MXFP4_G32 || dtype == DType::MXFP4_G32_T) {
+        if (shape.size() < 2) {
+            throw std::runtime_error("MXFP4 tensor must be at least 2D");
+        }
+        const uint64_t K = static_cast<uint64_t>(shape.back());
+        if (K % kMxfp4GroupSize != 0) {
+            throw std::runtime_error("MXFP4 tensor last dim " + std::to_string(K) + " not divisible by 32");
+        }
+        if (dtype == DType::MXFP4_G32_T) {
+            const uint64_t N = static_cast<uint64_t>(shape[shape.size() - 2]);
+            if ((N % 2u) != 0) {
+                throw std::runtime_error("MXFP4_G32_T tensor dim[-2] " + std::to_string(N) + " must be even");
+            }
+        }
+        out_data_bytes = numel / 2u;
+        out_sb_bytes = numel / kMxfp4GroupSize;
+        return;
+    }
+
     out_sb_bytes = 0;
     switch (dtype) {
+        case DType::UINT8:
+            out_data_bytes = numel;
+            return;
         case DType::BF16:
         case DType::FP16:
             out_data_bytes = numel * 2;
@@ -828,6 +850,471 @@ std::vector<Dory2ConversionItem> build_dory2_conversion_plan(
 
     // Sort deterministically by (dst_file, dst_name)
     std::sort(plan.begin(), plan.end(), [](const Dory2ConversionItem& a, const Dory2ConversionItem& b) {
+        if (a.dst_file != b.dst_file) return a.dst_file < b.dst_file;
+        return a.dst_name < b.dst_name;
+    });
+
+    return plan;
+}
+
+std::vector<NemoChonkConversionItem> build_nemochonk_conversion_plan(
+    const NemoChonkConfig& cfg,
+    const std::unordered_map<std::string, SourceTensorMeta>& src_tensors,
+    QuantMode mode,
+    bool head_bf16,
+    bool cpu_embed,
+    bool no_mtp,
+    bool no_vision,
+    size_t* out_skipped_qscale_count
+) {
+    if (mode != QuantMode::BF16 && mode != QuantMode::Dory5b6b) {
+        throw std::runtime_error(
+            "QuantMode '" + std::string(quant_mode_name(mode)) +
+            "' is not supported for NemoChonk (expected 'bf16' or '5b6b')");
+    }
+    if (static_cast<int>(cfg.block_mixer.size()) != cfg.n_blocks ||
+        static_cast<int>(cfg.block_ffn.size()) != cfg.n_blocks ||
+        static_cast<int>(cfg.block_mixer_sublayer.size()) != cfg.n_blocks ||
+        static_cast<int>(cfg.block_ffn_sublayer.size()) != cfg.n_blocks) {
+        throw std::runtime_error(
+            "NemoChonkConfig block arrays not initialized (call rebuild_blocks_from_pattern)");
+    }
+
+    const int64_t D = cfg.dim;                                 // 3072
+    const int64_t V = cfg.vocab_size;                          // 262144
+    const int64_t D_ff = cfg.hidden_dim;                       // 12288
+    const int64_t H_q = cfg.n_heads;                           // 16
+    const int64_t H_kv = cfg.n_kv_heads;                       // 1
+    const int64_t d_attn = cfg.head_dim;                       // 256
+    const int64_t H_idx = cfg.dsa_n_heads;                     // 4
+    const int64_t d_idx = cfg.dsa_head_dim;                    // 128
+    const int64_t H_qk = cfg.gdp_n_qk_heads;                   // 24
+    const int64_t H_v = cfg.gdp_n_v_heads;                     // 24
+    const int64_t d_qk = cfg.gdp_qk_head_dim;                  // 128
+    const int64_t d_v = cfg.gdp_v_head_dim;                    // 64
+    const int64_t M_hh = cfg.gdp_num_householder;              // 3
+    const int64_t W_conv = cfg.gdp_conv_kernel_size;           // 4
+    const int64_t D_q = H_qk * d_qk;                           // 3072
+    const int64_t D_k = M_hh * H_qk * d_qk;                    // 9216
+    const int64_t D_v = M_hh * H_v * d_v;                      // 4608
+    const int64_t D_og = H_v * d_v;                            // 1536
+    const int64_t E = cfg.moe_num_experts;                     // 512
+    const int64_t D_exp = cfg.moe_expert_hidden_dim;           // 4096
+    const int64_t D_lat = cfg.moe_expert_latent_dim;           // 768
+    const int64_t S_wr = cfg.wide_num_residuals;               // 3
+    const int64_t Dv = cfg.vision_hidden_size;                 // 2048
+    const int64_t Dv_ff = cfg.vision_intermediate_size;        // 6144
+    const int64_t P = cfg.vision_patch_size;                   // 14
+    const int64_t M_sp = cfg.vision_spatial_merge_size;        // 2
+
+    const bool is_5b6b = (mode == QuantMode::Dory5b6b);
+    const DType dt_lm5 = is_5b6b ? DType::RHT128_LM5_G128 : DType::BF16;
+    const DType dt_w2 = is_5b6b ? DType::AFFINE6_G64_T_INLINE : DType::BF16;
+    const DType dt_head = (is_5b6b && !head_bf16) ? DType::AFFINE6_G64 : DType::BF16;
+
+    auto fmt_shape = [](const std::vector<int64_t>& sh) {
+        std::ostringstream oss;
+        oss << "[";
+        for (size_t i = 0; i < sh.size(); ++i) {
+            if (i) oss << ", ";
+            oss << sh[i];
+        }
+        oss << "]";
+        return oss.str();
+    };
+
+    std::unordered_set<std::string> consumed;
+    consumed.reserve(src_tensors.size());
+
+    auto require_src = [&](const std::string& name, DType expected_dt, const std::vector<int64_t>& expected_sh) {
+        auto it = src_tensors.find(name);
+        if (it == src_tensors.end()) {
+            throw std::runtime_error("Missing required NemoChonk source tensor: " + name);
+        }
+        const auto& meta = it->second;
+        if (meta.dtype != expected_dt) {
+            throw std::runtime_error(
+                "DType mismatch for NemoChonk tensor " + name + ": expected " +
+                std::string(dtype_name(expected_dt)) + ", got " + std::string(dtype_name(meta.dtype)));
+        }
+        if (meta.shape != expected_sh) {
+            throw std::runtime_error(
+                "Shape mismatch for NemoChonk tensor " + name + ": expected " +
+                fmt_shape(expected_sh) + ", got " + fmt_shape(meta.shape));
+        }
+        if (!consumed.insert(name).second) {
+            throw std::runtime_error("Duplicate consumption of NemoChonk source tensor: " + name);
+        }
+    };
+
+    std::vector<NemoChonkConversionItem> plan;
+    plan.reserve(1024);
+
+    auto add_copy = [&](const std::string& dst_name,
+                        const std::string& role,
+                        const std::string& src_name,
+                        DType dt,
+                        const std::vector<int64_t>& src_sh,
+                        const std::vector<int64_t>& dst_sh,
+                        const std::string& dst_file = "weights.hmq",
+                        int block_idx = -1) {
+        require_src(src_name, dt, src_sh);
+        NemoChonkConversionItem it;
+        it.dst_name = dst_name;
+        it.role = role;
+        it.dst_file = dst_file;
+        it.dst_dtype = dt;
+        it.dst_shape = dst_sh;
+        it.kind = NemoChonkOpKind::CopyRaw;
+        it.block_idx = block_idx;
+        it.src_names = {src_name};
+        plan.push_back(std::move(it));
+    };
+
+    auto add_bf16_to_fp32 = [&](const std::string& dst_name,
+                                const std::string& role,
+                                const std::string& src_name,
+                                const std::vector<int64_t>& sh,
+                                int block_idx = -1) {
+        require_src(src_name, DType::BF16, sh);
+        NemoChonkConversionItem it;
+        it.dst_name = dst_name;
+        it.role = role;
+        it.dst_file = "weights.hmq";
+        it.dst_dtype = DType::FP32;
+        it.dst_shape = sh;
+        it.kind = NemoChonkOpKind::Bf16ToFp32;
+        it.block_idx = block_idx;
+        it.src_names = {src_name};
+        plan.push_back(std::move(it));
+    };
+
+    auto add_conn_logits = [&](const std::string& dst_name,
+                               const std::string& src_conn_prefix,
+                               int block_idx) {
+        const std::string s_r = src_conn_prefix + ".reader.read_logit";
+        const std::string s_w = src_conn_prefix + ".writer.write_logit";
+        const std::string s_t = src_conn_prefix + ".writer.discount.retention_logit";
+        require_src(s_r, DType::BF16, {S_wr});
+        require_src(s_w, DType::BF16, {S_wr});
+        require_src(s_t, DType::BF16, {S_wr});
+        NemoChonkConversionItem it;
+        it.dst_name = dst_name;
+        it.role = "conn";
+        it.dst_file = "weights.hmq";
+        it.dst_dtype = DType::FP32;
+        it.dst_shape = {3 * S_wr};
+        it.kind = NemoChonkOpKind::FusedAxis0Bf16ToFp32;
+        it.block_idx = block_idx;
+        it.src_names = {s_r, s_w, s_t};
+        it.splits = {{s_r, S_wr}, {s_w, S_wr}, {s_t, S_wr}};
+        plan.push_back(std::move(it));
+    };
+
+    auto add_linear = [&](const std::string& dst_name,
+                          const std::string& role,
+                          const std::string& src_name,
+                          DType dst_dt,
+                          int64_t N,
+                          int64_t K,
+                          uint32_t rht_seed,
+                          int block_idx,
+                          const std::string& dst_file = "weights.hmq") {
+        require_src(src_name, DType::BF16, {N, K});
+        NemoChonkConversionItem it;
+        it.dst_name = dst_name;
+        it.role = role;
+        it.dst_file = dst_file;
+        it.dst_dtype = dst_dt;
+        it.dst_shape = {N, K};
+        it.kind = (dst_dt == DType::BF16) ? NemoChonkOpKind::CopyRaw : NemoChonkOpKind::QuantizeSingle;
+        it.block_idx = block_idx;
+        it.src_names = {src_name};
+        it.rht_seed = rht_seed;
+        plan.push_back(std::move(it));
+    };
+
+    auto add_fused_2d = [&](const std::string& dst_name,
+                            const std::string& role,
+                            DType dst_dt,
+                            int64_t K,
+                            const std::vector<std::pair<std::string, int64_t>>& members,
+                            uint32_t rht_seed,
+                            int block_idx,
+                            const std::string& dst_file = "weights.hmq") {
+        int64_t total_n = 0;
+        std::vector<std::string> srcs;
+        std::vector<HmqSplitInfo> splits;
+        srcs.reserve(members.size());
+        splits.reserve(members.size());
+        for (const auto& [mname, mn] : members) {
+            require_src(mname, DType::BF16, {mn, K});
+            total_n += mn;
+            srcs.push_back(mname);
+            splits.push_back({mname, mn});
+        }
+        NemoChonkConversionItem it;
+        it.dst_name = dst_name;
+        it.role = role;
+        it.dst_file = dst_file;
+        it.dst_dtype = dst_dt;
+        it.dst_shape = {total_n, K};
+        it.kind = (dst_dt == DType::BF16) ? NemoChonkOpKind::FusedAxis0Bf16 : NemoChonkOpKind::QuantizeFusedAxis0;
+        it.block_idx = block_idx;
+        it.src_names = std::move(srcs);
+        it.splits = std::move(splits);
+        it.rht_seed = rht_seed;
+        plan.push_back(std::move(it));
+    };
+
+    auto add_mxfp4_experts = [&](const std::string& dst_prefix,
+                                 const std::string& src_layer_prefix,
+                                 const std::string& role,
+                                 int block_idx) {
+        // Validate all 512 experts x (w1.weight, w1.weight_scale, w2.weight, w2.weight_scale)
+        for (int64_t e = 0; e < E; ++e) {
+            const std::string ep = src_layer_prefix + ".experts." + std::to_string(e) + ".";
+            require_src(ep + "w1.weight", DType::UINT8, {D_exp, D_lat / 2});
+            require_src(ep + "w1.weight_scale", DType::UINT8, {D_exp, D_lat / kMxfp4GroupSize});
+            require_src(ep + "w2.weight", DType::UINT8, {D_lat, D_exp / 2});
+            require_src(ep + "w2.weight_scale", DType::UINT8, {D_lat, D_exp / kMxfp4GroupSize});
+        }
+        {
+            NemoChonkConversionItem w1;
+            w1.dst_name = dst_prefix + "experts_w1";
+            w1.role = role;
+            w1.dst_file = "weights.hmq";
+            w1.dst_dtype = DType::MXFP4_G32;
+            w1.dst_shape = {E, D_exp, D_lat};
+            w1.kind = NemoChonkOpKind::StackMxfp4RowMajor;
+            w1.block_idx = block_idx;
+            w1.expert_src_prefix = src_layer_prefix;
+            w1.expert_proj = "w1";
+            plan.push_back(std::move(w1));
+        }
+        {
+            NemoChonkConversionItem w2;
+            w2.dst_name = dst_prefix + "experts_w2";
+            w2.role = role;
+            w2.dst_file = "weights.hmq";
+            w2.dst_dtype = DType::MXFP4_G32_T;
+            w2.dst_shape = {E, D_lat, D_exp};
+            w2.kind = NemoChonkOpKind::StackMxfp4Transposed;
+            w2.block_idx = block_idx;
+            w2.expert_src_prefix = src_layer_prefix;
+            w2.expert_proj = "w2";
+            plan.push_back(std::move(w2));
+        }
+    };
+
+    // 1. All 40 sequential fused trunk blocks
+    for (int b = 0; b < cfg.n_blocks; ++b) {
+        const std::string dp = "layers." + std::to_string(b) + ".";
+        const std::string mp = "layers." + std::to_string(cfg.block_mixer_sublayer[static_cast<size_t>(b)]);
+
+        add_copy(dp + "attention_norm.weight", "norm", mp + ".attention_norm.weight", DType::BF16, {D}, {D}, "weights.hmq", b);
+        add_conn_logits(dp + "attn_conn.logits", mp + ".attention_connection", b);
+
+        if (cfg.is_gdp_block(b)) {
+            const uint32_t s_in = is_5b6b ? nemochonk_rht128_seed(b, NemoChonkRhtSite::MixerIn) : 0u;
+            const uint32_t s_out = is_5b6b ? nemochonk_rht128_seed(b, NemoChonkRhtSite::MixerOut) : 0u;
+            add_fused_2d(dp + "gdp.wqkv_gate", "dense", dt_lm5, D, {
+                {mp + ".attention.wq.weight", D_q},
+                {mp + ".attention.wk.weight", D_k},
+                {mp + ".attention.wv.weight", D_v},
+                {mp + ".attention.wo_gate.weight", D_og},
+            }, s_in, b);
+            add_fused_2d(dp + "gdp.w_decay_beta", "micro_bf16", DType::BF16, D, {
+                {mp + ".attention.w_decay.weight", H_v},
+                {mp + ".attention.w_beta.weight", M_hh * H_v},
+            }, 0u, b);
+            add_fused_2d(dp + "gdp.conv1d", "norm", DType::BF16, W_conv, {
+                {mp + ".attention.q_conv1d.weight", D_q},
+                {mp + ".attention.k_conv1d.weight", D_k},
+                {mp + ".attention.v_conv1d.weight", D_v},
+            }, 0u, b);
+            add_bf16_to_fp32(dp + "gdp.A_log", "norm", mp + ".attention.decay.A_log", {H_v}, b);
+            add_bf16_to_fp32(dp + "gdp.dt_bias", "norm", mp + ".attention.decay.dt_bias", {H_v}, b);
+            add_copy(dp + "gdp.o_norm.weight", "norm", mp + ".attention.o_norm.weight", DType::BF16, {D_og}, {D_og}, "weights.hmq", b);
+            add_linear(dp + "gdp.wo", "dense", mp + ".attention.wo.weight", dt_lm5, D, D_og, s_out, b);
+        } else {
+            const uint32_t s_in = is_5b6b ? nemochonk_rht128_seed(b, NemoChonkRhtSite::MixerIn) : 0u;
+            const uint32_t s_out = is_5b6b ? nemochonk_rht128_seed(b, NemoChonkRhtSite::MixerOut) : 0u;
+            const uint32_t s_idx = is_5b6b ? nemochonk_rht128_seed(b, NemoChonkRhtSite::IdxQIn) : 0u;
+            add_fused_2d(dp + "dsa.qkv", "attn", dt_lm5, D, {
+                {mp + ".attention.wq.weight", H_q * d_attn},
+                {mp + ".attention.wk.weight", H_kv * d_attn},
+                {mp + ".attention.wv.weight", H_kv * d_attn},
+            }, s_in, b);
+            add_linear(dp + "dsa.wo", "attn", mp + ".attention.wo.weight", dt_lm5, D, H_q * d_attn, s_out, b);
+            add_copy(dp + "dsa.idx.q_input_norm.weight", "norm", mp + ".attention.indexer.q_input_norm.weight",
+                     DType::BF16, {D}, {D}, "weights.hmq", b);
+            add_copy(dp + "dsa.idx.q_input_norm.bias", "norm", mp + ".attention.indexer.q_input_norm.bias",
+                     DType::BF16, {D}, {D}, "weights.hmq", b);
+            add_linear(dp + "dsa.idx.wq_b", "attn", mp + ".attention.indexer.wq_b.weight", dt_lm5, H_idx * d_idx, D, s_idx, b);
+            add_fused_2d(dp + "dsa.idx.wk_weights", "micro_bf16", DType::BF16, D, {
+                {mp + ".attention.indexer.wk.weight", d_idx},
+                {mp + ".attention.indexer.weights_proj.weight", H_idx},
+            }, 0u, b);
+            add_copy(dp + "dsa.idx.k_norm.weight", "norm", mp + ".attention.indexer.k_norm.weight",
+                     DType::BF16, {d_idx}, {d_idx}, "weights.hmq", b);
+            add_copy(dp + "dsa.idx.k_norm.bias", "norm", mp + ".attention.indexer.k_norm.bias",
+                     DType::BF16, {d_idx}, {d_idx}, "weights.hmq", b);
+        }
+
+        if (cfg.is_dense_ffn_block(b)) {
+            const std::string fp = "layers." + std::to_string(cfg.block_ffn_sublayer[static_cast<size_t>(b)]);
+            const uint32_t s_ffn = is_5b6b ? nemochonk_rht128_seed(b, NemoChonkRhtSite::FfnIn) : 0u;
+            add_copy(dp + "ffn_norm.weight", "norm", fp + ".ffn_norm.weight", DType::BF16, {D}, {D}, "weights.hmq", b);
+            add_conn_logits(dp + "ffn_conn.logits", fp + ".ffn_connection", b);
+            add_linear(dp + "dense.w1", "mlp", fp + ".ffn.ffn.w1.weight", dt_lm5, D_ff, D, s_ffn, b);
+            add_linear(dp + "dense.w2", "mlp", fp + ".ffn.ffn.w2.weight", dt_w2, D, D_ff, 0u, b);
+        } else if (cfg.is_moe_block(b)) {
+            const uint32_t s_ffn = is_5b6b ? nemochonk_rht128_seed(b, NemoChonkRhtSite::FfnIn) : 0u;
+            const uint32_t s_sc = is_5b6b ? nemochonk_rht128_seed(b, NemoChonkRhtSite::ShortcutIn) : 0u;
+            const uint32_t s_up = is_5b6b ? nemochonk_rht128_seed(b, NemoChonkRhtSite::LatentUpIn) : 0u;
+            add_copy(dp + "ffn_norm.weight", "norm", mp + ".ffn_norm.weight", DType::BF16, {D}, {D}, "weights.hmq", b);
+            add_conn_logits(dp + "ffn_conn.logits", mp + ".ffn_connection", b);
+            add_bf16_to_fp32(dp + "moe.shortcut_read_logit", "conn", mp + ".shortcut_moe_reader.read_logit", {S_wr}, b);
+            add_copy(dp + "moe.shortcut_norm.weight", "norm", mp + ".shortcut_moe_pre_norm.weight", DType::BF16, {D}, {D}, "weights.hmq", b);
+            add_copy(dp + "moe.gate", "micro_bf16", mp + ".gate.weight", DType::BF16, {E, D}, {E, D}, "weights.hmq", b);
+            add_copy(dp + "moe.router_biases", "norm", mp + ".router_biases", DType::FP32, {E}, {E}, "weights.hmq", b);
+            add_linear(dp + "moe.latent_down", "dense", mp + ".routed_expert_down_proj.weight", dt_lm5, D_lat, D, s_sc, b);
+            add_copy(dp + "moe.latent_norm.weight", "norm", mp + ".routed_expert_norm.weight", DType::BF16, {D_lat}, {D_lat}, "weights.hmq", b);
+            add_linear(dp + "moe.latent_up", "dense", mp + ".routed_expert_up_proj.weight", dt_lm5, D, D_lat, s_up, b);
+            add_linear(dp + "moe.shared_w1", "mlp", mp + ".shared_experts.w1.weight", dt_lm5, D_exp, D, s_ffn, b);
+            add_linear(dp + "moe.shared_w2", "mlp", mp + ".shared_experts.w2.weight", dt_w2, D, D_exp, 0u, b);
+            add_mxfp4_experts(dp + "moe.", mp, "routed", b);
+        }
+    }
+
+    // 2. Global trunk & head
+    add_bf16_to_fp32("wide_residual_readout.read_logit", "conn", "wide_residual_readout.read_logit", {S_wr}, -1);
+    add_copy("norm.weight", "norm", "norm.weight", DType::BF16, {D}, {D}, "weights.hmq", -1);
+    add_linear("lm_head", "head", "output.weight", dt_head, V, D, 0u, -1);
+    add_copy("tok_embeddings.weight", "embed", "tok_embeddings.weight", DType::BF16, {V, D}, {V, D},
+             cpu_embed ? "embed.bin" : "weights.hmq", -1);
+
+    // 3. MTP (1 layer)
+    if (!no_mtp && cfg.mtp_n_layers > 0) {
+        const int mb = kNemoChonkMtpBlockIdx;
+        const std::string mp = "mtp_layers.0";
+        const uint32_t s_lin = is_5b6b ? nemochonk_rht128_seed(mb, NemoChonkRhtSite::MtpLinearIn) : 0u;
+        const uint32_t s_in = is_5b6b ? nemochonk_rht128_seed(mb, NemoChonkRhtSite::MixerIn) : 0u;
+        const uint32_t s_out = is_5b6b ? nemochonk_rht128_seed(mb, NemoChonkRhtSite::MixerOut) : 0u;
+        const uint32_t s_idx = is_5b6b ? nemochonk_rht128_seed(mb, NemoChonkRhtSite::IdxQIn) : 0u;
+        const uint32_t s_ffn = is_5b6b ? nemochonk_rht128_seed(mb, NemoChonkRhtSite::FfnIn) : 0u;
+        const uint32_t s_sc = is_5b6b ? nemochonk_rht128_seed(mb, NemoChonkRhtSite::ShortcutIn) : 0u;
+        const uint32_t s_up = is_5b6b ? nemochonk_rht128_seed(mb, NemoChonkRhtSite::LatentUpIn) : 0u;
+
+        add_copy("mtp.norm_e.weight", "norm", "mtp_norm_e.weight", DType::BF16, {D}, {D}, "weights.hmq", mb);
+        add_copy("mtp.norm_h.weight", "norm", "mtp_norm_h.weight", DType::BF16, {D}, {D}, "weights.hmq", mb);
+        add_copy("mtp.norm.weight", "norm", "mtp_norm.weight", DType::BF16, {D}, {D}, "weights.hmq", mb);
+        add_linear("mtp.linear", "mtp_dense", "mtp_linear.weight", dt_lm5, D, 2 * D, s_lin, mb);
+        add_copy("mtp.attention_norm.weight", "norm", mp + ".attention_norm.weight", DType::BF16, {D}, {D}, "weights.hmq", mb);
+        add_copy("mtp.ffn_norm.weight", "norm", mp + ".ffn_norm.weight", DType::BF16, {D}, {D}, "weights.hmq", mb);
+        add_copy("mtp.shortcut_norm.weight", "norm", mp + ".shortcut_moe_pre_norm.weight", DType::BF16, {D}, {D}, "weights.hmq", mb);
+        add_fused_2d("mtp.dsa.qkv", "mtp_dense", dt_lm5, D, {
+            {mp + ".attention.wq.weight", H_q * d_attn},
+            {mp + ".attention.wk.weight", H_kv * d_attn},
+            {mp + ".attention.wv.weight", H_kv * d_attn},
+        }, s_in, mb);
+        add_linear("mtp.dsa.wo", "mtp_dense", mp + ".attention.wo.weight", dt_lm5, D, H_q * d_attn, s_out, mb);
+        add_copy("mtp.dsa.idx.q_input_norm.weight", "norm", mp + ".attention.indexer.q_input_norm.weight",
+                 DType::BF16, {D}, {D}, "weights.hmq", mb);
+        add_copy("mtp.dsa.idx.q_input_norm.bias", "norm", mp + ".attention.indexer.q_input_norm.bias",
+                 DType::BF16, {D}, {D}, "weights.hmq", mb);
+        add_linear("mtp.dsa.idx.wq_b", "mtp_dense", mp + ".attention.indexer.wq_b.weight", dt_lm5, H_idx * d_idx, D, s_idx, mb);
+        add_fused_2d("mtp.dsa.idx.wk_weights", "micro_bf16", DType::BF16, D, {
+            {mp + ".attention.indexer.wk.weight", d_idx},
+            {mp + ".attention.indexer.weights_proj.weight", H_idx},
+        }, 0u, mb);
+        add_copy("mtp.dsa.idx.k_norm.weight", "norm", mp + ".attention.indexer.k_norm.weight",
+                 DType::BF16, {d_idx}, {d_idx}, "weights.hmq", mb);
+        add_copy("mtp.dsa.idx.k_norm.bias", "norm", mp + ".attention.indexer.k_norm.bias",
+                 DType::BF16, {d_idx}, {d_idx}, "weights.hmq", mb);
+        add_copy("mtp.moe.gate", "micro_bf16", mp + ".gate.weight", DType::BF16, {E, D}, {E, D}, "weights.hmq", mb);
+        add_copy("mtp.moe.router_biases", "norm", mp + ".router_biases", DType::FP32, {E}, {E}, "weights.hmq", mb);
+        add_linear("mtp.moe.latent_down", "mtp_dense", mp + ".routed_expert_down_proj.weight", dt_lm5, D_lat, D, s_sc, mb);
+        add_copy("mtp.moe.latent_norm.weight", "norm", mp + ".routed_expert_norm.weight", DType::BF16, {D_lat}, {D_lat}, "weights.hmq", mb);
+        add_linear("mtp.moe.latent_up", "mtp_dense", mp + ".routed_expert_up_proj.weight", dt_lm5, D, D_lat, s_up, mb);
+        add_linear("mtp.moe.shared_w1", "mtp_dense", mp + ".shared_experts.w1.weight", dt_lm5, D_exp, D, s_ffn, mb);
+        add_linear("mtp.moe.shared_w2", "mtp_dense", mp + ".shared_experts.w2.weight", dt_w2, D, D_exp, 0u, mb);
+        add_mxfp4_experts("mtp.moe.", mp, "mtp_routed", mb);
+    }
+
+    // 4. Pixtral Vision Encoder -> vision.hmq (ALL lossless BF16 in both bf16 and 5b6b!)
+    if (!no_vision && cfg.vision_num_hidden_layers > 0) {
+        const int64_t patch_in = 3 * P * P;         // 588
+        const int64_t merge_in = Dv * M_sp * M_sp;  // 8192
+        add_copy("vision.patch_conv.weight", "vision", "vision_encoder.patch_conv.weight",
+                 DType::BF16, {Dv, 3, P, P}, {Dv, patch_in}, "vision.hmq", -1);
+        add_copy("vision.ln_pre.weight", "vision", "vision_encoder.ln_pre.weight",
+                 DType::BF16, {Dv}, {Dv}, "vision.hmq", -1);
+        for (int v = 0; v < cfg.vision_num_hidden_layers; ++v) {
+            const std::string sv = "vision_encoder.transformer.layers." + std::to_string(v);
+            const std::string dv = "vision.layers." + std::to_string(v) + ".";
+            add_copy(dv + "attention_norm.weight", "vision", sv + ".attention_norm.weight",
+                     DType::BF16, {Dv}, {Dv}, "vision.hmq", -1);
+            add_copy(dv + "ffn_norm.weight", "vision", sv + ".ffn_norm.weight",
+                     DType::BF16, {Dv}, {Dv}, "vision.hmq", -1);
+            add_fused_2d(dv + "qkv", "vision", DType::BF16, Dv, {
+                {sv + ".attention.wq.weight", Dv},
+                {sv + ".attention.wk.weight", Dv},
+                {sv + ".attention.wv.weight", Dv},
+            }, 0u, -1, "vision.hmq");
+            add_copy(dv + "wo", "vision", sv + ".attention.wo.weight",
+                     DType::BF16, {Dv, Dv}, {Dv, Dv}, "vision.hmq", -1);
+            add_fused_2d(dv + "w13", "vision", DType::BF16, Dv, {
+                {sv + ".feed_forward.w1.weight", Dv_ff},
+                {sv + ".feed_forward.w3.weight", Dv_ff},
+            }, 0u, -1, "vision.hmq");
+            add_copy(dv + "w2", "vision", sv + ".feed_forward.w2.weight",
+                     DType::BF16, {Dv, Dv_ff}, {Dv, Dv_ff}, "vision.hmq", -1);
+        }
+        add_copy("vision.pre_mm_projector_norm.weight", "vision", "pre_mm_projector_norm.weight",
+                 DType::BF16, {Dv}, {Dv}, "vision.hmq", -1);
+        add_copy("vision.patch_merger.weight", "vision", "patch_merger.merging_layer.weight",
+                 DType::BF16, {Dv, merge_in}, {Dv, merge_in}, "vision.hmq", -1);
+        add_copy("vision.adapter.w_in", "vision", "vision_language_adapter.w_in.weight",
+                 DType::BF16, {D, Dv}, {D, Dv}, "vision.hmq", -1);
+        add_copy("vision.adapter.w_out", "vision", "vision_language_adapter.w_out.weight",
+                 DType::BF16, {D, D}, {D, D}, "vision.hmq", -1);
+    }
+
+    // 5. Explicit accounting for skipped *.qscale_weight metadata (and omitted MTP/vision if flags set)
+    size_t skipped_qscale = 0;
+    std::vector<std::string> extras;
+    for (const auto& [name, meta] : src_tensors) {
+        if (consumed.find(name) != consumed.end()) continue;
+        if (ends_with(name, ".qscale_weight") && meta.dtype == DType::FP32) {
+            ++skipped_qscale;
+            continue;
+        }
+        if (no_mtp && starts_with(name, "mtp")) {
+            continue;
+        }
+        if (no_vision && (starts_with(name, "vision_encoder.") ||
+                          starts_with(name, "patch_merger.") ||
+                          starts_with(name, "pre_mm_projector_norm.") ||
+                          starts_with(name, "vision_language_adapter."))) {
+            continue;
+        }
+        extras.push_back(name);
+    }
+    if (!extras.empty()) {
+        std::sort(extras.begin(), extras.end());
+        std::ostringstream oss;
+        oss << "NemoChonk conversion plan coverage mismatch: " << extras.size()
+            << " unexpected source tensor(s) (first: " << extras.front() << ")";
+        throw std::runtime_error(oss.str());
+    }
+    if (out_skipped_qscale_count) {
+        *out_skipped_qscale_count = skipped_qscale;
+    }
+
+    // Sort deterministically by (dst_file, dst_name)
+    std::sort(plan.begin(), plan.end(), [](const NemoChonkConversionItem& a, const NemoChonkConversionItem& b) {
         if (a.dst_file != b.dst_file) return a.dst_file < b.dst_file;
         return a.dst_name < b.dst_name;
     });

@@ -11,7 +11,8 @@ HeavyMetal runs directly on Metal 4.1 NAX silicon with custom hand-tuned GPU ker
 ## Highlights
 
 - **Zero external runtime dependencies:** Pure C++20 + Objective-C++20 + Metal 4.1. No Python, no PyTorch, no Docker, no Node.js. `heavymetal.metallib` is embedded directly into the Mach-O binary so `hm` is completely standalone.
-- **Tri-architecture multi-model serving on one port:**
+- **Quad-architecture multi-model serving on one port:**
+  - **`NemoChonk-Nano-95B-A7B` (Mistral 5 Nano, Engine 8):** Flagship **`49.06 GiB`** GPU (`53.7 GiB` disk) calibrated `5b6b` HMQ ABI v2 hybrid (`40` fused blocks / `72` sublayers: `32×` `H=3` Householder GDP + `8×` DeepSeek Sparse Attention `16Q/1KV` with Lightning Indexer `top-2048` + `WideResidual S=3` + `512`-expert native OCP **MXFP4** MoE with bit-exact transposed `MXFP4_G32_T` **86.85%** sparse decode), lossless CPU-`mmap` BF16 `embed.bin` (`1.50 GiB`), lazy-loaded 30-layer BF16 **Pixtral Vision** (`3.11 GiB`, `2.6 ms` load), native **1M context** (`4-bit L=12` Trellis-KV in `~2.06 GiB` KV + `~1.16 GiB` indexer, or paged `Q8_0`), and native **MTP (`K=1..3`)** hitting **`130.5–149.6 tok/s`** at `C=1` and **`293.7 tok/s`** aggregate at `C=8` on M5 Max (`KL = 0.00836`, beating Official MXFP8 `0.00967`).
   - **`Dory2.0-4B` (`Dory2ForCausalLM`, Engine 7):** Ultra-compact **`3.36 GiB`** calibrated `5b6b` HMQ ABI v2 looped-recurrent hybrid (`14 in + 24 rec × K∈{1..4} + 14 out`, `H=3` Householder GDP + GQA + ReLU² sparse MLP) featuring `RHT128_LM5_G128` + inline 6-bit sparse `down_proj`, 4-tier per-request `effort_scales_loops` (`off`/`low` → `K=1`, `medium` → `K=2`, `high` → `K=3`, `xhigh` → `K=4`), and lossless multi-slot **`loop_draft` speculative decoding** (`K_draft=1 → K_target ∈ {3, 4}`, up to **`178.5 tok/s`** at `K=1` and **`95.3–100.4 tok/s`** at `K=4`/`K=3` over live HTTP on M5 Max).
   - **`Qwen4-35B-A3B` (Full, Lite & Low-RAM 3b):** 40-layer hybrid GDN + QSA MoE with lossless CPU-`mmap` BF16/4b PLE, `4-bit L=12` Trellis-KV (1M context in `5.67 GiB`), native MTP3 (`K=3`, up to `120.4 tok/s` @ `C=1` and `151.0 tok/s` @ `C=8` on M5 Max), and 27-layer BF16 Vision Tower (`cos = 0.999854` vs PyTorch FP32). Both Full and Lite profiles share the exact same `weights_base.hmq` buffer (`+0 B` extra RAM).
   - **`Edge0-8B-A1B` (`BailingMoeV3`, Engine 6):** Ultra-fast `4.17 GiB` 4-bit MoE (1B active parameters) with paged `Q8_0` MLA KV cache, 18-layer KDA recurrent state, LoRA adapters, and N-gram speculative drafting — ideal for low-latency text, autocomplete, and System-1 decisions.
@@ -21,7 +22,7 @@ HeavyMetal runs directly on Metal 4.1 NAX silicon with custom hand-tuned GPU ker
   - Incremental RFC-8259 JSON & JSON Schema PDA/DFA logit masking for `response_format` (`json_object`, `json_schema`) and real `tool_choice` (`auto`, `none`, `required`, forced function).
 - **Jev Decision Engine (`POST /v1/decide`) — System-1 classification with `+0 B` duplicate weights:**
   - Single-pass forward with **0 autoregressive decode steps** supporting `noul` (boolean), `choice` (2–16 options), and `rating` (discrete + continuous expected value $\mathbb{E}[r]$ for RAG reranking).
-  - Built-in probability calibration (`prior` with bounded LRU PMI prior cache, 2-way `permute` for 0% positional bias), selective S1 → S2 confidence escalation (`escalate_below`), and **Multimodal Vision Jev** (automatically routes `images` to `qwen4-35b-a3b-lite`).
+  - Built-in probability calibration (`prior` with bounded LRU PMI prior cache, 2-way `permute` for 0% positional bias), selective S1 → S2 confidence escalation (`escalate_below`), and **Multimodal Vision Jev** (automatically routes `images` to `nemochonk-nano` or `qwen4-35b-a3b-lite`).
 - **Smart Auto-Router (`"model": "auto"`):** Routes each request automatically across registered models using vision presence, context size, reasoning effort, loaded state, and battery/Eco policy (emitting `X-HeavyMetal-Routed-Model` and `X-HeavyMetal-Route-Reason`).
 - **Laptop-Native macOS System Service (`launchd` + `PowerMonitor` + `HeavyMetalBar.app`):**
   - Starts at **`0 GB` GPU RAM** (`start_idle: true`), auto-wakes on the first request, flushes L2 NVMe Prefix Cache and auto-unloads after idle timeout (`300s` on AC, `60s` on battery).
@@ -41,9 +42,10 @@ HeavyMetal runs directly on Metal 4.1 NAX silicon with custom hand-tuned GPU ker
 | `dory2-4b` (calibrated `5b6b` HMQ ABI v2) | `3.36 GiB` | `~6–13.8 GiB` | `16 GB+` |
 | `edge0-8b-a1b` (4-bit HMQ v1) | `4.17 GiB` | `~5–6 GiB` | `16 GB+` |
 | `qwen4-35b-a3b-3b` (3-bit RHT-64 Low-RAM) | `26.7 GiB` | `~15.6 GiB` GPU | `24–32 GB+` |
+| `nemochonk-nano` (Mistral 5 Nano `5b6b` + MXFP4 + Pixtral) | `53.7 GiB` | `49.6–54.9 GiB` GPU | `64–128 GB` |
 | `qwen4-35b-a3b-lite` (HMQ v2 `--lite-only`) | `~59 GiB` (`base` + `ple`) | `~26–35 GiB` | `64 GB+` |
 | `qwen4-35b-a3b` (Full HMQ v2 `6b8b`) | `67.59 GiB` | `~44–87 GiB` (up to 1M KV) | `96–128 GB` |
-| Multi-model (`qwen4` + `edge0` + `dory2`, lazy idle) | `75.1 GiB` | `0 GB` idle / LRU budget | `96–128 GB` |
+| Multi-model (`nemochonk` + `qwen4` + `edge0` + `dory2`, lazy idle) | `128.8 GiB` | `0 GB` idle / LRU budget | `96–128 GB` |
 
 ---
 
@@ -68,11 +70,14 @@ ctest --test-dir build --output-on-failure
 cmake --install build --prefix ~/.local
 ```
 
-> All **22/22** CTest suites pass cleanly on a fresh checkout without any downloaded weights (checkpoint-specific tests skip automatically unless `HM_TEST_QWEN4_DIR` / `HM_TEST_EDGE0_DIR` / `HM_TEST_DORY2_DIR` are set).
+> All **26/26** CTest suites pass cleanly on a fresh checkout without any downloaded weights (checkpoint-specific tests skip automatically unless `HM_TEST_QWEN4_DIR` / `HM_TEST_EDGE0_DIR` / `HM_TEST_DORY2_DIR` / `HM_TEST_NEMOCHONK_DIR` are set).
 
 ### 2. Pull Pre-Packaged HMQ Models (Zero BF16 Download)
 
 ```bash
+# Mistral 5 Nano NemoChonk-95B-A7B (53.7 GiB calibrated 5b6b + native MXFP4 + lazy Pixtral Vision + MTP)
+hm pull nemochonk
+
 # Dory2.0-4B (3.36 GiB calibrated 5b6b HMQ ABI v2 + BLAKE3 -> auto-registers with effort_scales_loops + loop_draft)
 hm pull dory2
 
@@ -93,6 +98,7 @@ hm init --models-dir ~/Models
 ```
 
 Pre-converted HMQ checkpoints with BLAKE3 checksums are hosted on Hugging Face:
+- [`thepiratelab/NemoChonk-Nano-95B-A7B-HMQ`](https://huggingface.co/thepiratelab/NemoChonk-Nano-95B-A7B-HMQ) (`53.7 GiB` disk / `49.1 GiB` GPU, calibrated `5b6b` + native MXFP4 + 1M Trellis-KV + MTP + lazy Pixtral 30L Vision)
 - [`thepiratelab/Dory2.0-4B-HMQ`](https://huggingface.co/thepiratelab/Dory2.0-4B-HMQ) (`3.36 GiB`, calibrated `5b6b` HMQ ABI v2, `effort_scales_loops` + `loop_draft`)
 - [`thepiratelab/Edge0-8B-A1B-HMQ`](https://huggingface.co/thepiratelab/Edge0-8B-A1B-HMQ) (`4.17 GiB`, HMQ v1 4-bit)
 - [`thepiratelab/Qwen4-35B-A3B-HMQ-3b`](https://huggingface.co/thepiratelab/Qwen4-35B-A3B-HMQ-3b) (`26.7 GiB`, 3-bit RHT-64 Low-RAM + 4-bit PLE)
@@ -214,6 +220,10 @@ curl -s http://localhost:8080/v1/decide \
 
 | Subsystem / Benchmark | Measured Result |
 |---|---:|
+| `NemoChonk-Nano-95B-A7B` (`5b6b`) `C=1` decode (`M=1` / native MTP `K=1..3`) | **`106.4 tok/s`** / **`130.5–149.6 tok/s`** (`KL = 0.00836`) |
+| `NemoChonk-Nano-95B-A7B` Continuous Batching (`C=4` / `C=8`) | **`283.4 tok/s`** / **`293.7 tok/s`** |
+| `NemoChonk-Nano-95B-A7B` Cold Prefill (`1K` / `4K` / `16K`, WY NAX) | **`2,046.9`** / **`1,934.6`** / **`1,702.0 tok/s`** |
+| `NemoChonk-Nano-95B-A7B` 4-bit `L=12` Trellis-KV + Pixtral 30L (`224`/`448`) | **`128.4–141.9 tok/s`** (`~2.06 GiB`/1M) · **`20.2`/`85.4 ms`** |
 | `Dory2.0-4B` (`5b6b`) live HTTP: `K=1` (`low`) / `K=2` (`medium`) GPU burst | **`178.5 tok/s`** / **`124.6 tok/s`** |
 | `Dory2.0-4B` (`5b6b`) live HTTP: `K=3` (`high`) / `K=4` (`xhigh`) `loop_draft` | **`100.4 tok/s`** / **`95.3 tok/s`** (`160 ms` wake) |
 | `Qwen4-35B-A3B` HMQ `6b8b` vs BF16 Teacher (`6×512`, 6 domains) | `KL = 0.03210` (`94.29%` Top-1, `99.87%` Top-5) |
@@ -232,13 +242,14 @@ curl -s http://localhost:8080/v1/decide \
 ## Running Tests
 
 ```bash
-# Run all 22 tests (checkpoint-dependent tests skip automatically if not configured)
+# Run all 26 tests (checkpoint-dependent tests skip automatically if not configured)
 ctest --test-dir build --output-on-failure
 
 # Run with local HMQ checkpoints enabled for full silicon verification
 HM_TEST_QWEN4_DIR=/path/to/Qwen4-35B-A3B-HMQ \
 HM_TEST_EDGE0_DIR=/path/to/Edge0-8B-A1B-HMQ \
 HM_TEST_DORY2_DIR=/path/to/Dory2.0-4B-HMQ \
+HM_TEST_NEMOCHONK_DIR=/path/to/NemoChonk-Nano-95B-A7B-HMQ \
 ctest --test-dir build --output-on-failure
 ```
 

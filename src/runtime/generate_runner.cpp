@@ -5,6 +5,7 @@
 #include "hm/config.hpp"
 #include "hm/dory_engine.hpp"
 #include "hm/engine.hpp"
+#include "hm/nemochonk_engine.hpp"
 #include "hm/version.hpp"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -30,14 +32,17 @@ void print_generate_usage(const char* argv0) {
                  "  --max-tokens <N>          Max generated tokens (default: 128)\n"
                  "  --temp <T>                Sampling temperature (0 = greedy, default: 0)\n"
                  "  --top-p <P>               Nucleus top-p (default: 0.95)\n"
+                 "  --min-p <P>               Relative min-p probability floor (default: 0)\n"
                  "  --top-k <K>               Top-k (default: 20)\n"
                  "  --max-seq <N>             KV cache max sequence length (default: 32768)\n"
                  "  --prefill-chunk <N>       Chunked prefill size (default: 512)\n"
-                 "  --kv <trellis|bf16>       KV cache backend for Qwen4 (default: trellis 4-bit L=12)\n"
+                 "  --kv <mode>               KV cache format: Qwen4 (trellis|bf16), NemoChonk (bf16|q8_0|trellis4b)\n"
+                 "  --mtp-k <0..3>            NemoChonk native MTP speculative depth (default: 2)\n"
+                 "  --reasoning-effort <lvl>  Reasoning effort with --chat (low|medium|high|max|off)\n"
                  "  --loops <1..4>            Dory 2.0 recurrent loops (alias: --num-loops, default: 2)\n"
                  "  --max-loops <1..4>        Dory 2.0 max allocated loops (default: 4)\n"
                  "  --kv-mode <mode>          Dory 2.0 KV cache mode: per_loop | last_loop (default: per_loop)\n"
-                 "  --kv-quant <dtype>        Dory 2.0 KV quant: bf16 | q8_0 (default: bf16)\n"
+                 "  --kv-quant <dtype>        KV quant: bf16 | q8_0 | trellis4b (NemoChonk)\n"
                  "  --medium-effort           Dory 2.0 efficient reasoning effort (with --chat)\n"
                  "  --fast-i8                 Use INT8 dynamic prefill\n"
                  "  --chat                    Render prompt via chat template (matches hm serve)\n"
@@ -101,11 +106,16 @@ int run_generate_cli(int argc, char** argv, const char* prog_name) {
     bool chat_mode = false;
     bool no_think = false;
     bool medium_effort = false;
+    std::optional<std::string> reasoning_effort;
     uint32_t dory_num_loops = 2;
     uint32_t dory_max_loops = 4;
     bool explicit_max_loops = false;
     Dory2KvMode dory_kv_mode = Dory2KvMode::PerLoop;
     DoryKvQuant dory_kv_quant = DoryKvQuant::BF16;
+    NemoChonkKvQuant nc_kv_quant = NemoChonkKvQuant::Q8_0_G64;
+    std::optional<std::string> raw_kv_quant;
+    std::optional<std::string> raw_kv;
+    uint32_t nc_mtp_k = 2;
     std::vector<std::string> image_paths;
     std::string dump_in, dump_out;
 
@@ -117,9 +127,21 @@ int run_generate_cli(int argc, char** argv, const char* prog_name) {
         else if (a == "--max-tokens" && i + 1 < argc) sp.max_tokens = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--temp" && i + 1 < argc) sp.temperature = std::stof(argv[++i]);
         else if (a == "--top-p" && i + 1 < argc) sp.top_p = std::stof(argv[++i]);
+        else if (a == "--min-p" && i + 1 < argc) sp.min_p = std::stof(argv[++i]);
         else if (a == "--top-k" && i + 1 < argc) {
             sp.top_k = std::atoi(argv[++i]);
             explicit_top_k = true;
+        }
+        else if (a == "--mtp-k" && i + 1 < argc) {
+            int k = std::atoi(argv[++i]);
+            if (k < 0 || k > 3) {
+                std::fprintf(stderr, "Invalid --mtp-k: %d (expected integer in [0, 3])\n", k);
+                return 2;
+            }
+            nc_mtp_k = static_cast<uint32_t>(k);
+        }
+        else if (a == "--reasoning-effort" && i + 1 < argc) {
+            reasoning_effort = argv[++i];
         }
         else if (a == "--max-seq" && i + 1 < argc) opts.max_seq_len = static_cast<uint32_t>(std::atoi(argv[++i]));
         else if (a == "--prefill-chunk" && i + 1 < argc) opts.prefill_chunk = static_cast<uint32_t>(std::atoi(argv[++i]));
@@ -149,20 +171,29 @@ int run_generate_cli(int argc, char** argv, const char* prog_name) {
         }
         else if (a == "--kv-quant" && i + 1 < argc) {
             std::string q = argv[++i];
-            if (!parse_dory_kv_quant(q, dory_kv_quant)) {
-                std::fprintf(stderr, "Unknown --kv-quant: %s (expected bf16 or q8_0)\n", q.c_str());
+            if (!parse_nemochonk_kv_quant(q, nc_kv_quant)) {
+                std::fprintf(stderr, "Unknown --kv-quant: %s (expected bf16, q8_0, or trellis4b)\n", q.c_str());
                 return 2;
             }
+            raw_kv_quant = q;
+            (void)parse_dory_kv_quant(q, dory_kv_quant);
         }
         else if (a == "--medium-effort") medium_effort = true;
         else if (a == "--kv" && i + 1 < argc) {
             std::string kv = argv[++i];
-            if (kv == "trellis") opts.use_trellis_kv = true;
-            else if (kv == "bf16") opts.use_trellis_kv = false;
-            else {
-                std::fprintf(stderr, "Unknown --kv mode: %s (expected trellis or bf16)\n", kv.c_str());
+            if (kv == "trellis") {
+                opts.use_trellis_kv = true;
+                nc_kv_quant = NemoChonkKvQuant::TrellisKv4b;
+            } else if (kv == "bf16" || kv == "BF16") {
+                opts.use_trellis_kv = false;
+                nc_kv_quant = NemoChonkKvQuant::BF16;
+            } else if (parse_nemochonk_kv_quant(kv, nc_kv_quant)) {
+                opts.use_trellis_kv = (nc_kv_quant == NemoChonkKvQuant::TrellisKv4b);
+            } else {
+                std::fprintf(stderr, "Unknown --kv mode: %s (expected bf16, q8_0, trellis, or trellis4b)\n", kv.c_str());
                 return 2;
             }
+            raw_kv = kv;
         }
         else if (a == "--fast-i8") opts.fast_i8_prefill = true;
         else if (a == "--chat") chat_mode = true;
@@ -199,7 +230,91 @@ int run_generate_cli(int argc, char** argv, const char* prog_name) {
 
     try {
         const HmqManifest manifest = HmqManifest::load_from_file(opts.model_dir / "manifest.json");
-        switch (manifest.architecture()) {
+        const ModelArchitecture arch = manifest.architecture();
+
+        // Validate architecture-specific --kv-quant / --kv options BEFORE initializing engine.
+        switch (arch) {
+            case ModelArchitecture::Dory2:
+                if (raw_kv_quant.has_value() && !parse_dory_kv_quant(*raw_kv_quant, dory_kv_quant)) {
+                    std::fprintf(stderr,
+                                 "[HeavyMetal] ERROR: Unsupported --kv-quant '%s' for Dory 2.0 (expected bf16 or q8_0)\n",
+                                 raw_kv_quant->c_str());
+                    return 2;
+                }
+                if (raw_kv.has_value()) {
+                    DoryKvQuant kv_tmp = dory_kv_quant;
+                    if (!parse_dory_kv_quant(*raw_kv, kv_tmp)) {
+                        std::fprintf(stderr,
+                                     "[HeavyMetal] ERROR: Unsupported --kv '%s' for Dory 2.0 (expected bf16 or q8_0)\n",
+                                     raw_kv->c_str());
+                        return 2;
+                    }
+                    if (!raw_kv_quant.has_value()) {
+                        dory_kv_quant = kv_tmp;
+                    }
+                }
+                break;
+            case ModelArchitecture::Qwen4Moe:
+                if (raw_kv_quant.has_value()) {
+                    NemoChonkKvQuant q_tmp = NemoChonkKvQuant::BF16;
+                    if (!parse_nemochonk_kv_quant(*raw_kv_quant, q_tmp) ||
+                        q_tmp == NemoChonkKvQuant::Q8_0_G64) {
+                        std::fprintf(stderr,
+                                     "[HeavyMetal] ERROR: Unsupported --kv-quant '%s' for Qwen4 (expected bf16 or trellis4b)\n",
+                                     raw_kv_quant->c_str());
+                        return 2;
+                    }
+                    opts.use_trellis_kv = (q_tmp == NemoChonkKvQuant::TrellisKv4b);
+                }
+                if (raw_kv.has_value()) {
+                    NemoChonkKvQuant kv_tmp = NemoChonkKvQuant::BF16;
+                    if (parse_nemochonk_kv_quant(*raw_kv, kv_tmp) &&
+                        kv_tmp == NemoChonkKvQuant::Q8_0_G64) {
+                        std::fprintf(stderr,
+                                     "[HeavyMetal] ERROR: Unsupported --kv '%s' for Qwen4 (expected bf16 or trellis)\n",
+                                     raw_kv->c_str());
+                        return 2;
+                    }
+                }
+                break;
+            case ModelArchitecture::BailingMoeV3:
+                if (raw_kv_quant.has_value()) {
+                    NemoChonkKvQuant q_tmp = NemoChonkKvQuant::BF16;
+                    if (!parse_nemochonk_kv_quant(*raw_kv_quant, q_tmp) ||
+                        q_tmp != NemoChonkKvQuant::BF16) {
+                        std::fprintf(stderr,
+                                     "[HeavyMetal] ERROR: Unsupported --kv-quant '%s' for Edge0/BailingMoeV3 (only bf16 is supported)\n",
+                                     raw_kv_quant->c_str());
+                        return 2;
+                    }
+                }
+                if (raw_kv.has_value()) {
+                    NemoChonkKvQuant kv_tmp = NemoChonkKvQuant::BF16;
+                    if (!parse_nemochonk_kv_quant(*raw_kv, kv_tmp) ||
+                        kv_tmp != NemoChonkKvQuant::BF16) {
+                        std::fprintf(stderr,
+                                     "[HeavyMetal] ERROR: Unsupported --kv '%s' for Edge0/BailingMoeV3 (only bf16 is supported)\n",
+                                     raw_kv->c_str());
+                        return 2;
+                    }
+                }
+                break;
+            case ModelArchitecture::NemoChonk:
+                if (raw_kv_quant.has_value()) {
+                    NemoChonkKvQuant q_tmp = nc_kv_quant;
+                    if (!parse_nemochonk_kv_quant(*raw_kv_quant, q_tmp)) {
+                        std::fprintf(stderr,
+                                     "[HeavyMetal] ERROR: Unsupported --kv-quant '%s' for NemoChonk (expected bf16, q8_0, or trellis4b)\n",
+                                     raw_kv_quant->c_str());
+                        return 2;
+                    }
+                }
+                break;
+            case ModelArchitecture::Unknown:
+                break;
+        }
+
+        switch (arch) {
             case ModelArchitecture::BailingMoeV3: {
                 BailingEngine engine;
                 engine.init(opts);
@@ -462,6 +577,139 @@ int run_generate_cli(int argc, char** argv, const char* prog_name) {
                              dcfg.default_num_loops, dcfg.max_loops,
                              st.prompt_tokens, st.prefill_ms, st.prefill_tok_per_sec(),
                              st.generated_tokens, st.decode_ms, st.decode_tok_per_sec());
+                return 0;
+            }
+            case ModelArchitecture::NemoChonk: {
+                NemoChonkEngineConfig ncfg;
+                ncfg.model_dir = opts.model_dir;
+                ncfg.metallib_path = opts.metallib_path;
+                ncfg.kv_quant = nc_kv_quant;
+                ncfg.max_seq = std::clamp<uint32_t>(opts.max_seq_len, 256u, 1048576u);
+                ncfg.max_slots = 1u;
+                ncfg.prefill_chunk = std::clamp<uint32_t>(opts.prefill_chunk, 64u, 2048u);
+                ncfg.enable_mtp = (nc_mtp_k > 0u);
+                ncfg.mtp_draft_k = nc_mtp_k;
+                ncfg.preload_vision = !image_paths.empty();
+                ncfg.load_tokenizer = true;
+
+                NemoChonkEngine engine;
+                engine.load(ncfg);
+                std::fprintf(stderr,
+                             "[HeavyMetal] Loaded %s (nemochonk, %s, kv=%s, mtp_k=%u) in %.2f ms | GPU: %s\n",
+                             opts.model_dir.filename().c_str(),
+                             quant_mode_name(engine.manifest().quant_mode).data(),
+                             std::string(nemochonk_kv_quant_name(ncfg.kv_quant)).c_str(),
+                             engine.has_mtp() ? nc_mtp_k : 0u,
+                             engine.loader().last_load_ms(),
+                             engine.metal_context().device_info().name.c_str());
+
+                if (!dump_in.empty()) {
+                    std::ifstream ifs(dump_in, std::ios::binary);
+                    if (!ifs) throw std::runtime_error("Cannot open dump input: " + dump_in);
+                    uint32_t R = 0, S = 0;
+                    ifs.read(reinterpret_cast<char*>(&R), 4);
+                    ifs.read(reinterpret_cast<char*>(&S), 4);
+                    std::ofstream ofs(dump_out, std::ios::binary);
+                    if (!ofs) throw std::runtime_error("Cannot open dump output: " + dump_out);
+                    const size_t vocab = static_cast<size_t>(engine.nemochonk_config().vocab_size);
+                    std::vector<int32_t> row_ids(S);
+                    std::vector<float> row_logits(size_t(S) * vocab);
+                    for (uint32_t r = 0; r < R; ++r) {
+                        ifs.read(reinterpret_cast<char*>(row_ids.data()), S * 4);
+                        engine.reset_slot(0u);
+                        engine.prefill_slot(0u, row_ids, {}, nullptr, nullptr, nullptr, row_logits.data());
+                        ofs.write(reinterpret_cast<const char*>(row_logits.data()),
+                                  static_cast<std::streamsize>(row_logits.size() * 4));
+                        std::fprintf(stderr, "\r[HeavyMetal] Eval row %u / %u", r + 1, R);
+                    }
+                    std::fprintf(stderr, "\n[HeavyMetal] Logits dumped to %s\n", dump_out.c_str());
+                    return 0;
+                }
+
+                if (!engine.has_tokenizer()) {
+                    throw std::runtime_error("NemoChonk model directory is missing tekken.json");
+                }
+
+                std::vector<int32_t> ids;
+                std::vector<NemoChonkImageInput> img_inputs;
+                if (chat_mode || !image_paths.empty()) {
+                    ChatTemplateRequest creq;
+                    creq.add_generation_prompt = true;
+                    creq.allow_local_file_images = true;
+                    if (no_think) creq.enable_thinking = false;
+                    if (reasoning_effort.has_value()) creq.reasoning_effort = *reasoning_effort;
+                    JsonValue user_msg = JsonValue::object();
+                    user_msg.set("role", JsonValue("user"));
+                    if (image_paths.empty()) {
+                        user_msg.set("content", JsonValue(prompt));
+                    } else {
+                        JsonValue parts = JsonValue::array();
+                        for (const auto& ip : image_paths) {
+                            JsonValue iu = JsonValue::object();
+                            iu.set("url", JsonValue("file://" + std::filesystem::absolute(ip).string()));
+                            JsonValue p = JsonValue::object();
+                            p.set("type", JsonValue("image_url"));
+                            p.set("image_url", std::move(iu));
+                            parts.push_back(std::move(p));
+                        }
+                        JsonValue tp = JsonValue::object();
+                        tp.set("type", JsonValue("text"));
+                        tp.set("text", JsonValue(prompt));
+                        parts.push_back(std::move(tp));
+                        user_msg.set("content", std::move(parts));
+                    }
+                    creq.messages.push_back(std::move(user_msg));
+                    auto rendered = Mistral5ChatRenderer::render_tokens(engine.tokenizer(), creq);
+                    ids = std::move(rendered.token_ids);
+                    bool effort_is_off = false;
+                    if (reasoning_effort.has_value()) {
+                        std::string low_eff = *reasoning_effort;
+                        for (char& ch : low_eff) {
+                            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                        }
+                        effort_is_off = (low_eff == "off" || low_eff == "none");
+                    }
+                    const bool explicit_off = no_think || effort_is_off;
+                    if (explicit_off &&
+                        engine.tokenizer().think_open_id() >= 0 &&
+                        engine.tokenizer().think_close_id() >= 0) {
+                        ids.push_back(engine.tokenizer().think_open_id());
+                        ids.push_back(engine.tokenizer().think_close_id());
+                    }
+                    img_inputs.reserve(rendered.preprocessed_images.size());
+                    for (const auto& prep : rendered.preprocessed_images) {
+                        img_inputs.push_back(NemoChonkImageInput::from_preprocessed(prep));
+                    }
+                } else {
+                    ids = engine.tokenizer().encode(prompt, /*add_bos=*/true, /*add_eos=*/false, /*parse_special=*/true);
+                }
+
+                if (!explicit_top_k) {
+                    sp.top_k = 0;
+                }
+                sp.stop_token_ids = engine.tokenizer().eos_ids();
+
+                std::vector<int32_t> gen_ids;
+                auto res = engine.generate(
+                    ids, sp, gen_ids,
+                    engine.has_mtp() ? nc_mtp_k : 0u,
+                    /*slot_id=*/0u,
+                    img_inputs,
+                    [](int32_t, std::string_view piece) {
+                        std::fwrite(piece.data(), 1, piece.size(), stdout);
+                        std::fflush(stdout);
+                    });
+                std::printf("\n");
+                std::fprintf(stderr,
+                             "[HeavyMetal] NemoChonk (kv=%s, mtp_k=%u, accept=%.1f%%) | "
+                             "Vision: %.1f ms | Prefill: %u tok in %.1f ms (%.1f tok/s) | "
+                             "Decode: %u tok in %.1f ms (%.1f tok/s)\n",
+                             std::string(nemochonk_kv_quant_name(ncfg.kv_quant)).c_str(),
+                             res.mtp_draft_k,
+                             res.mtp_acceptance_rate() * 100.0,
+                             res.stats.vision_ms,
+                             res.stats.prompt_tokens, res.stats.prefill_ms, res.stats.prefill_tok_per_sec(),
+                             res.stats.generated_tokens, res.stats.decode_ms, res.stats.decode_tok_per_sec());
                 return 0;
             }
             case ModelArchitecture::Unknown:

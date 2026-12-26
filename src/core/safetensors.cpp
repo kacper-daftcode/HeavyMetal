@@ -26,6 +26,8 @@ std::string read_file_str(const std::filesystem::path& p) {
 
 size_t dtype_elem_size(DType dt) {
     switch (dt) {
+        case DType::UINT8:
+            return 1;
         case DType::BF16:
         case DType::FP16:
             return 2;
@@ -62,10 +64,11 @@ void SafetensorsReader::close() {
 
 void SafetensorsReader::open(const std::filesystem::path& model_dir) {
     close();
-    const auto index_path = model_dir / "model.safetensors.index.json";
+    const auto hf_index_path = model_dir / "model.safetensors.index.json";
+    const auto mistral_index_path = model_dir / "consolidated.safetensors.index.json";
     std::vector<std::filesystem::path> shard_files;
 
-    if (std::filesystem::exists(index_path)) {
+    auto load_index = [&](const std::filesystem::path& index_path) {
         JsonValue idx = JsonValue::parse(read_file_str(index_path));
         const auto& wm = idx.at("weight_map").as_object();
         std::set<std::string> unique_files;
@@ -75,10 +78,19 @@ void SafetensorsReader::open(const std::filesystem::path& model_dir) {
         for (const auto& f : unique_files) {
             shard_files.push_back(model_dir / f);
         }
+    };
+
+    if (std::filesystem::exists(hf_index_path)) {
+        load_index(hf_index_path);
+    } else if (std::filesystem::exists(mistral_index_path)) {
+        load_index(mistral_index_path);
     } else if (std::filesystem::exists(model_dir / "model.safetensors")) {
         shard_files.push_back(model_dir / "model.safetensors");
+    } else if (std::filesystem::exists(model_dir / "consolidated.safetensors")) {
+        shard_files.push_back(model_dir / "consolidated.safetensors");
     } else {
-        throw std::runtime_error("No safetensors index or model.safetensors found in: " + model_dir.string());
+        throw std::runtime_error(
+            "No safetensors index or model/consolidated.safetensors found in: " + model_dir.string());
     }
 
     for (const auto& sp : shard_files) {

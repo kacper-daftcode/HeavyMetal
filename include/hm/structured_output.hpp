@@ -46,8 +46,9 @@ struct ToolChoiceSpec {
 };
 
 enum class ToolCallFormat : uint8_t {
-    Qwen4 = 0,   // <tool_call>\n<function=NAME>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call>
-    Bailing = 1, // <tool_call>NAME\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>\n</tool_call>
+    Qwen4 = 0,    // <tool_call>\n<function=NAME>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call>
+    Bailing = 1,  // <tool_call>NAME\n<arg_key>k</arg_key>\n<arg_value>v</arg_value>\n</tool_call>
+    Mistral5 = 2, // [TOOL_CALLS]NAME[ARGS]{...} (with [THINK]...[/THINK] reasoning tags)
 };
 
 // Parse OpenAI `response_format` JSON value:
@@ -179,7 +180,8 @@ public:
         ResponseFormatSpec response_format,
         ToolChoiceSpec tool_choice = {},
         ToolCallFormat tool_format = ToolCallFormat::Qwen4,
-        bool start_in_thinking = false
+        bool start_in_thinking = false,
+        const std::vector<JsonValue>* tools = nullptr
     );
 
     const ResponseFormatSpec& response_format() const noexcept { return response_format_; }
@@ -281,6 +283,17 @@ private:
     size_t prefix_pos_ = 0;
     bool saw_tool_call_close_ = false;
     std::string tool_tail_;
+
+    // Mistral 5 extensions (active only when tool_format_ == ToolCallFormat::Mistral5):
+    // - mistral_think_pending_: when start_in_thinking_ == true, allows optional leading [THINK]
+    //   (prompt ends at [/INST]) before entering post-thinking JSON/tool constraints.
+    // - mistral_saw_args_ / mistral_args_json_: tracks [TOOL_CALLS]name[ARGS]{...} JSON closure.
+    bool mistral_think_pending_ = false;
+    bool mistral_saw_args_ = false;
+    bool mistral_saw_name_char_ = false;
+    std::string mistral_tool_name_buf_;
+    std::vector<std::string> allowed_tool_names_;
+    std::optional<JsonSchemaConstraint> mistral_args_json_;
 };
 
 } // namespace hm

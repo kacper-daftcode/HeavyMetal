@@ -29,6 +29,8 @@ public:
     bool has_model(const std::string& id) override;
     bool uses_bailing_tool_format() const noexcept override;
     bool uses_bailing_tool_format_for_model(const std::string& model) const noexcept override;
+    bool uses_mistral5_format() const noexcept override;
+    bool uses_mistral5_format_for_model(const std::string& model) override;
     std::string resolve_model_for_request(
         const ChatCompletionRequest& req,
         std::string* out_reason = nullptr

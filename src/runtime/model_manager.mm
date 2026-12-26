@@ -8,6 +8,7 @@
 #include "hm/logging.hpp"
 #include "hm/metal_context.hpp"
 #include "hm/model_manager.hpp"
+#include "hm/nemochonk_server_backend.hpp"
 #include "hm/power_monitor.hpp"
 #include "hm/server_backend.hpp"
 
@@ -39,6 +40,7 @@ struct ModelManagerBackend::Impl {
         std::shared_ptr<LazyHeavyMetalHttpBackend> qwen;
         std::shared_ptr<LazyBailingHttpBackend> bailing;
         std::shared_ptr<LazyDory2HttpBackend> dory2;
+        std::shared_ptr<LazyNemoChonkHttpBackend> nemochonk;
         std::atomic<int64_t> last_used_ms{0};
 
         // Callers that are about to load or are using this model. Raised under budget_mu together
@@ -49,6 +51,7 @@ struct ModelManagerBackend::Impl {
             if (qwen) return qwen->unload_if_idle(reason, required_idle_ms);
             if (bailing) return bailing->unload_if_idle(reason, required_idle_ms);
             if (dory2) return dory2->unload_if_idle(reason, required_idle_ms);
+            if (nemochonk) return nemochonk->unload_if_idle(reason, required_idle_ms);
             return backend->unload_if_idle();
         }
     };
@@ -82,6 +85,7 @@ struct ModelManagerBackend::Impl {
             if (m->qwen) m->qwen->set_idle_timeout_sec(eff);
             if (m->bailing) m->bailing->set_idle_timeout_sec(eff);
             if (m->dory2) m->dory2->set_idle_timeout_sec(eff);
+            if (m->nemochonk) m->nemochonk->set_idle_timeout_sec(eff);
         }
     }
 
@@ -323,6 +327,13 @@ ModelManagerBackend::ModelManagerBackend(const AppConfig& app_cfg)
                 managed->backend = managed->dory2;
                 break;
             }
+            case ModelArchitecture::NemoChonk: {
+                managed->supports_vision = (manifest.vision_file_bytes > 0);
+                NemoChonkServerConfig ncfg = make_nemochonk_server_config(sc, mcfg);
+                managed->nemochonk = std::make_shared<LazyNemoChonkHttpBackend>(ncfg);
+                managed->backend = managed->nemochonk;
+                break;
+            }
             case ModelArchitecture::Unknown:
                 throw std::runtime_error("Unsupported model architecture in manifest: " + manifest.model_type);
         }
@@ -551,6 +562,17 @@ bool ModelManagerBackend::uses_bailing_tool_format_for_model(const std::string& 
     return impl_->models[it->second]->architecture == ModelArchitecture::BailingMoeV3;
 }
 
+bool ModelManagerBackend::uses_mistral5_format() const noexcept {
+    return impl_->models[impl_->default_idx]->architecture == ModelArchitecture::NemoChonk;
+}
+
+bool ModelManagerBackend::uses_mistral5_format_for_model(const std::string& model) {
+    if (model.empty()) return impl_->models[impl_->default_idx]->architecture == ModelArchitecture::NemoChonk;
+    auto it = impl_->alias_to_idx.find(model);
+    if (it == impl_->alias_to_idx.end()) return false;
+    return impl_->models[it->second]->architecture == ModelArchitecture::NemoChonk;
+}
+
 MetricsSnapshot ModelManagerBackend::get_metrics() {
     MetricsSnapshot agg{};
     agg.uptime_sec = std::chrono::duration<double>(
@@ -743,6 +765,7 @@ void ModelManagerBackend::shutdown() {
         if (m->bailing) m->bailing->shutdown();
         if (m->qwen) m->qwen->shutdown();
         if (m->dory2) m->dory2->shutdown();
+        if (m->nemochonk) m->nemochonk->shutdown();
     }
 }
 

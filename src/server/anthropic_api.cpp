@@ -596,6 +596,17 @@ ChatCompletionRequest anthropic_to_chat_completion_request(
             if (!ctk->is_object()) throw std::invalid_argument("'chat_template_kwargs' must be an object");
             parse_ctk(*ctk, "chat_template_kwargs.");
         }
+        if (const auto* mp = areq.raw_body.find("min_p"); mp && !mp->is_null()) {
+            if (!mp->is_number()) throw std::invalid_argument("'min_p' must be a number");
+            const double v = mp->as_double();
+            if (!std::isfinite(v) || v < 0.0 || v > 1.0) {
+                throw std::invalid_argument("'min_p' must be a finite number in [0, 1]");
+            }
+            creq.sampling.min_p = static_cast<float>(v);
+        }
+        if (const auto* rf = areq.raw_body.find("response_format"); rf && !rf->is_null()) {
+            creq.response_format = *rf;
+        }
         if (const auto* oc = areq.raw_body.find("output_config"); oc && !oc->is_null()) {
             if (!oc->is_object()) throw std::invalid_argument("'output_config' must be an object");
             if (const auto* eff = oc->find("effort"); eff && !eff->is_null()) {
@@ -616,6 +627,29 @@ ChatCompletionRequest anthropic_to_chat_completion_request(
                     }
                 } else {
                     creq.reasoning_effort = eff_str;
+                }
+            }
+            if (const auto* fmt = oc->find("format"); fmt && !fmt->is_null()) {
+                if (!fmt->is_object()) {
+                    throw std::invalid_argument("'output_config.format' must be an object");
+                }
+                const auto* ty = fmt->find("type");
+                if (ty && ty->is_string() && ty->as_string() == "json_schema") {
+                    const auto* sch = fmt->find("schema");
+                    if (!sch || (!sch->is_object() && !sch->is_bool())) {
+                        throw std::invalid_argument(
+                            "'output_config.format.schema' must be a JSON Schema object");
+                    }
+                    JsonValue js = JsonValue::object();
+                    js.set("name", JsonValue("output"));
+                    js.set("schema", *sch);
+                    js.set("strict", JsonValue(true));
+                    JsonValue rf_obj = JsonValue::object();
+                    rf_obj.set("type", JsonValue("json_schema"));
+                    rf_obj.set("json_schema", std::move(js));
+                    creq.response_format = std::move(rf_obj);
+                } else {
+                    creq.response_format = *fmt;
                 }
             }
         }
@@ -889,11 +923,39 @@ ChatCompletionRequest anthropic_to_chat_completion_request(
         }
     }
 
-    // Validate superset thinking settings and message normalization upfront
+    // Normalize reasoning_effort to lowercase and validate the valid superset across
+    // Qwen4 / Dory2 / Mistral5 upfront; strict architecture-specific validation runs post-routing.
+    if (creq.reasoning_effort.has_value()) {
+        for (char& ch : *creq.reasoning_effort) ch = ascii_lower(ch);
+    }
     {
-        const Dory2ThinkingControls ctrl = Dory2ChatRenderer::normalize_thinking_controls(
-            creq.enable_thinking, creq.reasoning_effort, creq.medium_effort);
-        creq.effective_reasoning_effort = ctrl.effective_reasoning_effort;
+        const bool mistral_superset_case =
+            creq.reasoning_effort.has_value() &&
+            (*creq.reasoning_effort == "minimal" ||
+             (*creq.reasoning_effort == "low" &&
+              creq.enable_thinking.has_value() && !*creq.enable_thinking));
+        if (mistral_superset_case) {
+            creq.effective_reasoning_effort = Mistral5ChatRenderer::normalize_reasoning_effort(
+                creq.enable_thinking, creq.reasoning_effort);
+        } else {
+            const Dory2ThinkingControls ctrl = Dory2ChatRenderer::normalize_thinking_controls(
+                creq.enable_thinking, creq.reasoning_effort, creq.medium_effort);
+            creq.effective_reasoning_effort = ctrl.effective_reasoning_effort;
+        }
+    }
+    ResponseFormatSpec rf_spec;
+    if (!creq.response_format.is_null()) {
+        rf_spec = parse_response_format(creq.response_format);
+    }
+    ToolChoiceSpec tc_spec;
+    if (!creq.tool_choice.is_null()) {
+        tc_spec = parse_tool_choice(creq.tool_choice, creq.tools.empty() ? nullptr : &creq.tools);
+    }
+    if (rf_spec.active() &&
+        (tc_spec.mode == ToolChoiceMode::Required || tc_spec.mode == ToolChoiceMode::ForcedFunction)) {
+        throw std::invalid_argument(
+            "Conflicting request parameters: 'response_format' / 'output_config.format' "
+            "cannot be combined with 'tool_choice' ('any' or forced tool)");
     }
     (void)Qwen4ChatRenderer::normalize_messages(creq.messages, creq.preserve_thinking, false);
 

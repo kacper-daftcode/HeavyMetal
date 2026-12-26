@@ -71,8 +71,10 @@ void ContinuousBatchScheduler::Slot::clear_for_reuse(uint32_t id) {
     last_anchor_seq_len = 0;
     sampling_params = SamplingParams{};
     max_thinking_tokens = 0;
+    think_open_token_id = -1;
     think_close_token_id = -1;
     in_thinking = false;
+    think_open_armed = false;
     thinking_tokens_used = 0;
     thinking_capped = false;
     mtp_enabled = true;
@@ -180,6 +182,17 @@ ContinuousBatchScheduler::~ContinuousBatchScheduler() {
     pending_cancels_.clear();
     published_slots_.clear();
     published_has_work_ = false;
+}
+
+void ContinuousBatchScheduler::set_prefix_cache(PrefixCache* prefix_cache) {
+    std::lock_guard<std::mutex> step_lk(step_mu_);
+    for (const auto& sl : slots_) {
+        if (sl.phase != SlotPhase::Empty) {
+            throw std::runtime_error(
+                "ContinuousBatchScheduler::set_prefix_cache requires all slots to be idle");
+        }
+    }
+    prefix_cache_ = prefix_cache;
 }
 
 bool ContinuousBatchScheduler::is_stop_token(const SamplingParams& p, int32_t tok) noexcept {
@@ -801,8 +814,16 @@ void ContinuousBatchScheduler::admit_pending_locked(
         free_slot->vision_spans = std::move(req.vision_spans);
         free_slot->sampling_params = std::move(req.sampling_params);
         free_slot->max_thinking_tokens = req.max_thinking_tokens;
+        free_slot->think_open_token_id = req.think_open_token_id;
         free_slot->think_close_token_id = req.think_close_token_id;
-        free_slot->in_thinking = (req.max_thinking_tokens > 0u && req.think_close_token_id >= 0);
+        const bool think_budget_active = (req.max_thinking_tokens > 0u && req.think_close_token_id >= 0);
+        if (think_budget_active && req.think_open_token_id >= 0) {
+            free_slot->in_thinking = false;
+            free_slot->think_open_armed = true;
+        } else {
+            free_slot->in_thinking = think_budget_active;
+            free_slot->think_open_armed = false;
+        }
         free_slot->thinking_tokens_used = 0;
         free_slot->thinking_capped = false;
         const bool is_decision = !req.decision_candidate_tokens.empty();
@@ -1162,6 +1183,7 @@ void ContinuousBatchScheduler::run_prefill_step(
                                out.last_topk_ids.size() == out.last_topk_vals.size());
     const bool use_gpu_topk_z = (slot.sampling_params.temperature > 0.0f && !has_penalties &&
                                  slot.sampling_params.top_k == 0 &&
+                                 slot.sampling_params.min_p <= 0.0f &&
                                  out.last_exp_sum > 0.0f &&
                                  !out.last_topk_ids.empty() &&
                                  out.last_topk_ids.size() == out.last_topk_vals.size());
@@ -1255,7 +1277,14 @@ void ContinuousBatchScheduler::run_prefill_step(
         return;
     }
 
-    if (slot.in_thinking) {
+    if (slot.think_open_armed) {
+        slot.think_open_armed = false;
+        if (tok0 == slot.think_open_token_id) {
+            slot.in_thinking = true;
+        } else {
+            slot.in_thinking = false;
+        }
+    } else if (slot.in_thinking) {
         if (tok0 == slot.think_close_token_id) {
             slot.in_thinking = false;
         } else {
@@ -1359,7 +1388,8 @@ void ContinuousBatchScheduler::run_decode_batch_step(
     if (allow_burst && batch_slot_ids.size() == 1u && backend_->max_single_slot_burst_k() >= 2u) {
         Slot& sl = slots_[batch_slot_ids[0]];
         const bool has_pen = (sl.sampling_params.presence_penalty != 0.0f ||
-                              sl.sampling_params.repetition_penalty != 1.0f);
+                              sl.sampling_params.repetition_penalty != 1.0f ||
+                              sl.sampling_params.min_p > 0.0f);
         const bool ok_sampling = !has_pen &&
                                  (sl.sampling_params.temperature <= 0.0f ||
                                   (sl.sampling_params.top_k >= 0 && sl.sampling_params.top_k <= 64));
@@ -1710,6 +1740,7 @@ void ContinuousBatchScheduler::run_decode_batch_step(
                 }
             }
         } else if (has_gpu_topk_bufs && sl.sampling_params.top_k == 0 &&
+                   sl.sampling_params.min_p <= 0.0f &&
                    sl.sampling_params.top_p > 0.0f && sl.sampling_params.top_p < 1.0f &&
                    out->target_exp_sums.size() >= size_t(K + 1u)) {
             pre_p_storage.resize(size_t(K + 1u));
@@ -1747,6 +1778,7 @@ void ContinuousBatchScheduler::run_decode_batch_step(
         // Check if B0c (exact O(64) full-softmax with GPU Z) applies: K == 0 or deterministic 1-hot N-gram drafts!
         bool can_b0c = (has_gpu_topk_bufs && target_id_map == nullptr &&
                         sl.sampling_params.top_k == 0 &&
+                        sl.sampling_params.min_p <= 0.0f &&
                         !(sl.sampling_params.top_p > 0.0f && sl.sampling_params.top_p < 1.0f) &&
                         out->target_exp_sums.size() >= size_t(K + 1u));
         if (can_b0c && K > 0u) {

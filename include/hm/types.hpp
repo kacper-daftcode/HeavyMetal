@@ -22,6 +22,8 @@ inline constexpr uint32_t kRhtLm5GroupSize = 128;         // Dory2 RHT-128 LM5 g
 inline constexpr uint32_t kRhtLm5GroupBytes = 80;         // 128 weights * 5b = 640b = 80 B = lo4 (64 B) + hi1 (16 B) = 5 x uint4
 inline constexpr uint32_t kAffine6TInlineTileRows = 256;  // 4 x 64 output rows per inline transposed tile
 inline constexpr uint32_t kAffine6TInlineTileBytes = 208; // 192 B (4 x 48 B lo4+hi2) + 16 B (4 x AffineScaleBias)
+inline constexpr uint32_t kMxfp4GroupSize = 32;           // Native OCP MXFP4 (E2M1 + E8M0 per 32 weights)
+inline constexpr uint32_t kMxfp4GroupBytes = 16;          // 32 E2M1 nibbles packed = 16 B = 1 x uint4 (+ 1 B E8M0 scale)
 
 // Raw IEEE-754 bfloat16 representation (upper 16 bits of float32)
 struct bf16_t {
@@ -73,8 +75,11 @@ enum class DType : uint8_t {
     RHT_LM3_G64 = 10,     // 1D Hadamard-64 + 3-bit Gaussian Lloyd-Max: 24 B (lo2 16B + hi1 8B) + 2 B BF16 scale / 64 weights
     RHT_LM2_G64 = 11,     // 1D Hadamard-64 + 2-bit Gaussian Lloyd-Max: 16 B (lo2 16B) + 2 B BF16 scale / 64 weights
     AFFINE4_G128 = 12,    // Interleaved 4-bit affine g=128 per row: 64 B nibbles + 4 B BF16 (scale, bias) = 68 B/row (PLE)
-    RHT128_LM5_G128 = 13, // Dory2 ABI v2: 1D Hadamard-128 + 5-bit Gaussian Lloyd-Max: 80 B (lo4 64B + hi1 16B) + 2 B FP16 scale / 128 weights
-    AFFINE6_G64_T_INLINE = 14, // Dory2 ABI v2: Transposed inline-scale 6-bit affine g=64 along N: K x (N/256) x 208 B
+    RHT128_LM5_G128 = 13, // Dory2/NemoChonk ABI v2: 1D Hadamard-128 + 5-bit Gaussian Lloyd-Max: 80 B (lo4 64B + hi1 16B) + 2 B FP16 scale / 128 weights
+    AFFINE6_G64_T_INLINE = 14, // Dory2/NemoChonk ABI v2: Transposed inline-scale 6-bit affine g=64 along N: K x (N/256) x 208 B
+    MXFP4_G32 = 15,       // Native OCP MXFP4: row-major [..., N, K/2] packed E2M1 uint8 + [..., N, K/32] E8M0 uint8 scales
+    MXFP4_G32_T = 16,     // Bit-exact transposed neuron-major OCP MXFP4: [..., K, N/2] packed E2M1 uint8 + [..., K/32, N] E8M0 uint8 scales (sparse w2)
+    UINT8 = 17,           // Raw uint8 (e.g. packed MXFP4 safetensors bytes & E8M0 scales)
 };
 
 inline std::string_view dtype_name(DType dt) noexcept {
@@ -94,6 +99,9 @@ inline std::string_view dtype_name(DType dt) noexcept {
         case DType::AFFINE4_G128: return "affine4_g128";
         case DType::RHT128_LM5_G128: return "rht128_lm5_g128";
         case DType::AFFINE6_G64_T_INLINE: return "affine6_g64_t_inline";
+        case DType::MXFP4_G32: return "mxfp4_g32";
+        case DType::MXFP4_G32_T: return "mxfp4_g32_t";
+        case DType::UINT8: return "u8";
     }
     return "unknown";
 }
@@ -114,6 +122,9 @@ inline bool parse_dtype(std::string_view s, DType& out) noexcept {
     if (s == "affine4_g128") { out = DType::AFFINE4_G128; return true; }
     if (s == "rht128_lm5_g128") { out = DType::RHT128_LM5_G128; return true; }
     if (s == "affine6_g64_t_inline") { out = DType::AFFINE6_G64_T_INLINE; return true; }
+    if (s == "mxfp4_g32") { out = DType::MXFP4_G32; return true; }
+    if (s == "mxfp4_g32_t") { out = DType::MXFP4_G32_T; return true; }
+    if (s == "u8" || s == "U8") { out = DType::UINT8; return true; }
     return false;
 }
 

@@ -74,10 +74,15 @@ struct InferenceRequest {
     std::vector<int32_t> prompt_ids;
     std::vector<VisionSpan> vision_spans;
     SamplingParams sampling_params{};
-    // Optional thinking token budget: when > 0 and think_close_token_id >= 0,
-    // the slot starts inside <think> and forces think_close_token_id once
-    // max_thinking_tokens thinking tokens have been emitted without closing.
+    // Optional thinking token budget: when > 0 and think_close_token_id >= 0:
+    //   - If think_open_token_id < 0 (Qwen4/Dory2 where prompt ends with <think>),
+    //     the slot starts inside thinking and forces think_close_token_id once
+    //     max_thinking_tokens thinking tokens have been emitted without closing.
+    //   - If think_open_token_id >= 0 (Mistral 5 where prompt ends at [/INST] and
+    //     [THINK] is optional), the slot starts armed and enters thinking ONLY if
+    //     generated token 0 == think_open_token_id (not counting [THINK] itself).
     uint32_t max_thinking_tokens = 0; // 0 = unlimited
+    int32_t think_open_token_id = -1;
     int32_t think_close_token_id = -1;
     bool mtp_enabled = true;
     uint32_t mtp_draft_k = 3;
@@ -400,6 +405,10 @@ public:
     // Returns true if the request was found and cancelled.
     bool cancel_request(uint64_t request_id);
 
+    // Synchronously swap or detach the PrefixCache pointer (must be called only when idle).
+    // Serialized under step_mu_ so in-flight steps never observe a dangling pointer.
+    void set_prefix_cache(PrefixCache* prefix_cache);
+
     // Synchronously apply all pending cancellations and finalize every cancelled active slot
     // and queued request, releasing backend slots & KV pages cleanly before invoking terminal
     // callbacks outside all mutexes (used during shutdown after stopping the worker thread).
@@ -453,8 +462,10 @@ private:
 
         SamplingParams sampling_params{};
         uint32_t max_thinking_tokens = 0;
+        int32_t think_open_token_id = -1;
         int32_t think_close_token_id = -1;
         bool in_thinking = false;
+        bool think_open_armed = false;
         uint32_t thinking_tokens_used = 0;
         bool thinking_capped = false;
         bool mtp_enabled = true;
